@@ -35,8 +35,13 @@
  * never fabricates one when the read fails.
  * @module supermemory/client/session-badge
  */
-import { createElement as h, useEffect, useState, type ReactElement } from 'react'
-import type { PanelApi, SessionBadge } from './panel-page.tsx'
+import { createElement as h, useCallback, useEffect, useRef, useState, type ReactElement } from 'react'
+import type { PanelApi } from './panel-page.tsx'
+import {
+  NEGATIVE_BADGE_TTL_MS, applyBadgeRead, isDurableBadge, nextRetryDelay,
+  peekBadgeEntry, shouldRevalidate, subscribeBadge, takeBadgeDirty, writeBadgeEntry,
+} from './badge-cache.ts'
+export { invalidateBadge } from './badge-cache.ts'
 
 /** Props of the sidebar branch badge (shell-provided sessionId + locale t). */
 export interface SupermemorySessionBadgeProps {
@@ -68,63 +73,25 @@ function installCss(): void {
   document.head.append(style)
 }
 
-/**
- * Module-level cache keyed by session id. Membership changes only when a topic
- * set gains/loses a member or is archived, and rows unmount while scrolling or
- * filtering, so one read per id keeps the sidebar cheap.
- *
- * R18 需求③ (根因): the old cache stored ANY successful answer forever. A session
- * that was a hub at read time stayed `{kind:'hub'}` in the cache even after it
- * became a topic-set branch (dispatch adds the member seconds later), so the
- * sidebar badge never appeared until a page refresh dropped the module. The fix
- * is asymmetric on purpose:
- * - `branch` is durable: membership is already true and only a real archive
- *   changes it (and a reload/re-scan re-reads it anyway);
- * - every NEGATIVE observation expires with a short TTL — R31 需求② widened
- *   that set from `hub` to `hub` AND `none`, because both are "not a member
- *   YET": a `hub` becomes the set's root member (「话题集」 badge) moments
- *   after its set is created, and a `none` branch-* id gets its member row
- *   seconds after its dispatch. A cached negative must not outlive that race,
- *   or the badge stays missing/invisible until a page refresh.
- */
-interface BadgeCacheEntry {
-  badge: SessionBadge
-  at: number
-}
-const badgeCache = new Map<string, BadgeCacheEntry>()
-/** Negative (`hub`/`none`) answers expire fast; a later dispatch may add the member. */
-const HUB_BADGE_TTL_MS = 8000
-/** Mounted rows subscribe here so invalidateBadge() updates them immediately. */
-const listeners = new Set<() => void>()
 
-function readBadgeCache(sessionId: string): SessionBadge | undefined {
-  const entry = badgeCache.get(sessionId)
-  if (!entry) return undefined
-  if (entry.badge.kind === 'branch') return entry.badge
-  return Date.now() - entry.at < HUB_BADGE_TTL_MS ? entry.badge : undefined
-}
-
-/**
- * Drop the cached membership for one session (or every session) and re-render
- * the mounted badges.
- *
- * Called after a panel hub refresh and after a dispatch receipt: both are
- * moments when a session may have just joined a topic set.
- */
-export function invalidateBadge(sessionId?: string): void {
-  if (sessionId) badgeCache.delete(sessionId)
-  else badgeCache.clear()
-  for (const listener of [...listeners]) {
-    try {
-      listener()
-    } catch { /* one broken row must not block the others */ }
-  }
-}
 
 /**
  * Render the badge for one session row.
+ *
+ * 需求⑤ state machine (stale-while-revalidate):
+ *   1. the module cache is the single source of truth: every render derives the
+ *      badge from `peekBadgeEntry(sessionId)`, so a row REUSED for a different
+ *      session can never show the previous id's badge;
+ *   2. an effect re-reads only when `shouldRevalidate` says so (dirty / absent /
+ *      stale `none`); a positive cached badge keeps rendering during the read;
+ *   3. a failed (or `unknown`) read keeps the cache entry and arms ONE bounded
+ *      retry timer; every timer is cleared on unmount, on a new re-read and on
+ *      a sessionId change, so no timer or promise can leak or cross rows;
+ *   4. a stale `none` arms a timer for its TTL expiry and then re-reads, so a
+ *      backfilled `none→hub` upgrades WITHOUT remounting the row.
  * @returns the badge for a topic-set branch / topic-set hub / plugin hub,
- * null for an unclassified session (`none`) or an unreadable row.
+ * null for an explicit `none`, an `unknown` with no earlier value, or a row
+ * whose first read is still in flight (never a fabricated badge).
  */
 export function SupermemorySessionBadge(props: SupermemorySessionBadgeProps): ReactElement | null {
   installCss()
@@ -132,40 +99,85 @@ export function SupermemorySessionBadge(props: SupermemorySessionBadgeProps): Re
   // (keys shown raw) instead of throwing, like new-session.tsx.
   const t = typeof props.t === 'function' ? props.t : (key: string): string => key
   const { api, sessionId } = props
-  const [badge, setBadge] = useState<SessionBadge | undefined>(() => readBadgeCache(sessionId))
-  // Bumped by invalidateBadge(); forces the read effect to look again.
-  const [revision, setRevision] = useState(0)
+  // The committed badge lives in the module cache; `tick` only asks React to
+  // re-read it. This is what makes an invalidation unable to blank the row.
+  const [, setTick] = useState(0)
+  const bump = useCallback((): void => { setTick((value) => value + 1) }, [])
+  // Consecutive failures of the CURRENT session's re-read chain (reset when the
+  // row switches session ids, so a reused row never inherits a retry budget).
+  const retryRef = useRef<{ sessionId: string; failures: number }>({ sessionId, failures: 0 })
+
+  // Re-render when this row is invalidated (targeted or global). No state is
+  // cleared here: the cached badge keeps rendering.
   useEffect(() => {
-    const listener = (): void => {
-      setBadge(readBadgeCache(sessionId))
-      setRevision((value) => value + 1)
+    const listener = (target?: string): void => {
+      if (!target || target === sessionId) bump()
     }
-    listeners.add(listener)
-    return () => { listeners.delete(listener) }
-  }, [sessionId])
+    return subscribeBadge(listener)
+  }, [sessionId, bump])
+
+  // Re-read / re-arm: runs on mount, on sessionId change, and on every bump.
   useEffect(() => {
-    let alive = true
-    try {
-      const cached = readBadgeCache(sessionId)
-      if (cached !== undefined) {
-        setBadge(cached)
-        return () => { alive = false }
+    let cancelled = false
+    let timer: ReturnType<typeof setTimeout> | undefined
+    const arm = (delay: number): void => {
+      if (cancelled) return
+      timer = setTimeout(() => { if (!cancelled) bump() }, Math.max(1, delay))
+    }
+    const state = retryRef.current.sessionId === sessionId
+      ? retryRef.current
+      : (retryRef.current = { sessionId, failures: 0 })
+
+    const entry = peekBadgeEntry(sessionId)
+    const dirty = takeBadgeDirty(sessionId)
+    if (!shouldRevalidate({ entry, dirty, now: Date.now() })) {
+      // Fresh positive evidence, or a fresh `none`: render from cache and arm
+      // the negative-TTL re-check so none→hub upgrades without a remount.
+      if (entry && !isDurableBadge(entry.badge)) {
+        arm(entry.at + NEGATIVE_BADGE_TTL_MS - Date.now())
       }
+      return () => { cancelled = true; if (timer !== undefined) clearTimeout(timer) }
+    }
+
+    const fail = (): void => {
+      // No bump here: a bump would immediately re-read and, once the retry
+      // budget is exhausted, loop forever. The armed timer is the only retry
+      // path; with no timer the row simply keeps its last value until the next
+      // invalidation (a panel refresh is the natural escape hatch).
+      state.failures += 1
+      const delay = nextRetryDelay(state.failures)
+      if (delay !== undefined) arm(delay)
+    }
+    try {
       void api.sessionBadge(sessionId).then(
         (result) => {
-          badgeCache.set(sessionId, { badge: result, at: Date.now() })
-          if (alive) setBadge(result)
+          if (cancelled) return
+          const outcome = applyBadgeRead(peekBadgeEntry(sessionId), result, Date.now())
+          if (outcome.entry) {
+            writeBadgeEntry(sessionId, outcome.entry)
+            state.failures = 0
+          } else {
+            // `unknown` / rejection: keep the previous entry, retry bounded.
+            fail()
+            return
+          }
+          bump()
         },
-        () => { /* an unreadable row stays unmarked: never fabricate a badge */ },
+        () => { if (!cancelled) fail() },
       )
     } catch {
       // A broken API surface must never take a sidebar row down.
+      fail()
     }
-    return () => { alive = false }
-  }, [api, sessionId, revision])
-  // R31 需求②: `none` (a branch with no set yet, an unclassifiable id) and a
-  // failed read render nothing — an explicit "no badge", not a hub.
-  if (!badge || badge.kind === 'none') return null
+    return () => { cancelled = true; if (timer !== undefined) clearTimeout(timer) }
+  }, [api, sessionId, bump])
+
+  // Derived during render: switching sessionId reads the NEW id's cache entry,
+  // so a reused row cannot inherit the previous session's badge.
+  const badge = peekBadgeEntry(sessionId)?.badge
+  // 需求⑤: `unknown` == "could not read, keep the last value"; with no earlier
+  // value there is nothing honest to show. `none` stays an explicit no-badge.
+  if (!badge || badge.kind === 'none' || badge.kind === 'unknown') return null
   const isBranch = badge.kind === 'branch'
   const isHub = badge.kind === 'hub'
   // A press on the badge must not activate the session through the row own

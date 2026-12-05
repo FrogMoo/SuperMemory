@@ -12,6 +12,10 @@
  * @module supermemory/retrieval
  */
 import { keywordsOf } from './extract.ts'
+import {
+  clipCodepoints, collapseWhitespace, firstClause, firstTitleLine,
+  isQualityAutoTag, tagKey, textFormatKey, truncateCodepoints,
+} from './metadata-quality.ts'
 
 /** Hard caps shared by stores, UIs, and export. */
 export const TITLE_MAX = 48
@@ -70,19 +74,32 @@ export function assessConclusion(input: string): ConclusionAssessment {
 
 /**
  * Derive a human title from a body when the caller supplied none.
- * The first sentence/clause is used (Chinese full stop, semicolon, newline),
- * trimmed to {@link TITLE_MAX} characters, so old-style `memory_remember`
- * calls still produce a scannable index.
+ *
+ * M1（Q01/A1）: the order of operations is the fix.
+ * 1. **先取第一个非空行**（`\r?\n` 切行）——旧实现先压空白，换行句界永久消失，
+ *    首行信息被后续内容稀释；
+ * 2. 剥行首 Markdown 标记与列表编号（`#`、`>`、`- `、`1.`）；
+ * 3. 压空白；
+ * 4. 取首个句/分句（中文标点直接切；ASCII 标点要求后面是空白，`v1.2.3` 不被切坏）；
+ * 5. 按 **Unicode 码点** 裁剪到 {@link TITLE_MAX}，超长以省略号收尾（不会切开代理对）；
+ * 6. 空输入回落到 fallback（同样按码点裁剪，与正文路径同一套规则）。
  */
 export function deriveTitle(body: string, fallback = ''): string {
-  const clean = String(body ?? '').replace(/\s+/g, ' ').trim()
-  if (!clean) return fallback.slice(0, TITLE_MAX)
-  const clause = clean.split(/[。！？；;.!?\n]/)[0]?.trim() || clean
-  const base = clause.length <= TITLE_MAX ? clause : `${clause.slice(0, TITLE_MAX - 1)}…`
-  return base
+  const line = firstTitleLine(body)
+  const clause = firstClause(line) || line
+  const title = clipCodepoints(clause, TITLE_MAX)
+  if (title) return title
+  // fallback 与正文标题走同一条裁剪路径（旧实现直接 slice，可能切开代理对）。
+  return clipCodepoints(collapseWhitespace(String(fallback ?? '')), TITLE_MAX)
 }
 
-/** Normalise whatever a caller passed as tags (array, comma text, undefined). */
+/**
+ * Normalise whatever a caller passed as tags (array, comma text, undefined).
+ *
+ * M1（Q02）: dedupe is **case-insensitive** (`Git` / `git` / `GIT` are one tag)
+ * while the FIRST spelling is kept for display; every tag is truncated by
+ * Unicode code points, and the cap stays {@link TAG_MAX}.
+ */
 export function normalizeTags(input: unknown): string[] {
   const raw = Array.isArray(input)
     ? input
@@ -90,36 +107,106 @@ export function normalizeTags(input: unknown): string[] {
       ? input.split(/[,，、;；|\s]+/)
       : []
   const out: string[] = []
+  const seen = new Set<string>()
   for (const entry of raw) {
-    const tag = String(entry ?? '').trim().replace(/^#+/, '')
+    const tag = collapseWhitespace(String(entry ?? '')).replace(/^#+/, '').trim()
     if (!tag) continue
-    const capped = tag.slice(0, TAG_LENGTH_MAX)
-    if (out.includes(capped)) continue
+    // 超长标签硬截断（不加省略号：标签是索引，不是句子）。
+    const capped = truncateCodepoints(tag, TAG_LENGTH_MAX)
+    const key = tagKey(capped)
+    if (!key || seen.has(key)) continue
+    seen.add(key)
     out.push(capped)
     if (out.length >= TAG_MAX) break
   }
   return out
 }
 
+/** 显式标签之外最多补位几条正文关键词（「少而准」，不硬凑数量）。 */
+const AUTO_FILL_MAX = 3
+/** 完全没有显式标签时，正文关键词最多取几条作为索引。 */
+const AUTO_ONLY_MAX = 8
+
 /**
- * The record's tag list: the caller's tags when it supplied any, otherwise the
- * auto-extracted keywords of the body.
+ * The record's tag list: the caller's explicit tags first, then a BOUNDED number
+ * of high-quality body keywords.
  *
- * Deliberately NOT a union: the point of the title + tags + body shape is that
- * the tag space stays a human-chosen index. Mixing CJK bigrams into explicitly
- * tagged records made every record look tagged with noise ("新记", "记忆", …)
- * and pushed real tags out of the display. Records with no tags at all still
- * fall back to the body vocabulary, so old flows stay findable.
+ * M1（Q02）: the old rule was all-or-nothing — any explicit tag suppressed the
+ * body vocabulary entirely, so a single hand-written tag left the index nearly
+ * empty. The new rule is asymmetric on purpose:
+ * - explicit tags always win and are never filtered (the caller knows best);
+ * - body keywords may fill up to {@link AUTO_FILL_MAX} extra slots, and only if
+ *   they pass {@link isQualityAutoTag} (no round/dispatch/group identifiers,
+ *   no single characters, no pure numbers);
+ * - there is **no minimum count**: a record with one good tag keeps one tag —
+ *   「少而准」beats「硬凑 3–8 个」;
+ * - with no explicit tags at all the body vocabulary is the index (capped at
+ *   {@link AUTO_ONLY_MAX}).
  */
 export function mergeTags(tags: string[], autoKeywords: string[]): string[] {
   const explicit = normalizeTags(tags)
-  return explicit.length > 0 ? explicit : normalizeTags(autoKeywords)
+  const out = [...explicit]
+  const seen = new Set(explicit.map((tag) => tagKey(tag)))
+  const limit = explicit.length > 0 ? Math.min(TAG_MAX, explicit.length + AUTO_FILL_MAX) : Math.min(TAG_MAX, AUTO_ONLY_MAX)
+  for (const keyword of autoKeywords) {
+    if (out.length >= limit) break
+    const rawTag = collapseWhitespace(String(keyword ?? '')).replace(/^#+/, '').trim()
+    if (!rawTag || !isQualityAutoTag(rawTag)) continue
+    const capped = truncateCodepoints(rawTag, TAG_LENGTH_MAX)
+    const key = tagKey(capped)
+    if (!key || seen.has(key)) continue
+    // 与已有标签互为子串时不重复收录（「构建」不跟在「构建命令」后面）。
+    if (out.some((tag) => {
+      const existing = tagKey(tag)
+      return existing.includes(key) || key.includes(existing)
+    })) continue
+    seen.add(key)
+    out.push(capped)
+  }
+  return out
 }
 
-/** Tags of a free-form body, normalised (used when a record carries none). */
-export function tagsOfBody(body: string): string[] {
-  return normalizeTags(keywordsOf(body))
+  /** 短事实阈值：正文不到这么多码点时，不做自动关键词补位（避免正文复述）。 */
+const SHORT_FACT_MAX = 16
+
+/**
+ * Tags of a free-form body, normalised (used when a record carries none).
+ *
+ * M1（Q02）: the body vocabulary is an INDEX, so only quality auto tags pass
+ * (no round/dispatch identifiers, no single characters, no pure numbers).
+ *
+ * 短事实守卫：关键词就是整段正文时（正文只有一个词/一句），它不构成索引——
+ * 正文本身已经可被检索，把它再记成标签只是「正文复述」，还会让短事实的
+ * 标签看起来像正文的拷贝（与 Q01/A4-1 的 title===text 同源）。
+ *
+ * R63 integration: shortFactGuard:false is for TOPIC-SET text (title + summary),
+ * not a memory body. A set is a container whose own title is part of the index;
+ * treating the union as a "short fact" left a new set index-less, which
+ * contradicts "omitted tags are derived from title/body". Memory bodies keep the
+ * guard (the default).
+ */
+export function tagsOfBody(body: string, options: { shortFactGuard?: boolean } = {}): string[] {
+  const guard = options.shortFactGuard !== false
+  const bodyKey = textFormatKey(body)
+  // 短事实（≤ {@link SHORT_FACT_MAX} 码点）：正文本身就是一个短语，拆词得到的「标签」
+  // 只是把正文再复述一遍，不构成索引——直接不补位（显式标签不受影响）。
+  if (guard && Array.from(bodyKey).length < SHORT_FACT_MAX) return []
+  return normalizeTags(keywordsOf(body).filter((tag) => {
+    if (!isQualityAutoTag(tag)) return false
+    return tagKey(tag) !== bodyKey
+  }))
 }
+
+/**
+ * M1（Q01/A4-1）: the short-fact guard the recall scorer will use — when the
+ * title is just a restatement of the body, the title must not be scored twice.
+ *
+ * Exported here (the retrieval-shape module) so the recall side has one import
+ * point; the rule itself lives in `metadata-quality.ts` as a pure function and
+ * is covered by `scripts/memory-metadata-smoke.mjs`. Wiring it into
+ * `recall.ts` is a separate change (this task deliberately does not edit it).
+ */
+export { isTitleRedundant, titleSignalWeight } from './metadata-quality.ts'
 
 /**
  * The card line every UI and the model-facing render share.

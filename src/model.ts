@@ -25,6 +25,103 @@ export interface ModelDeps {
 interface LlmRuntimeLike {
   listProviders(): Array<{ id: string; name: string }>
   listModels(provider: string): Promise<Array<{ provider: string; id: string; name: string }>>
+  /**
+   * R61: exact-route metadata (host LlmRuntime.resolveModelInfo). Optional so an
+   * older host degrades to "unknown", never to a fabricated effort list.
+   */
+  resolveModelInfo?(provider: string, model: string, signal?: AbortSignal): Promise<unknown>
+}
+
+/** One adapter-owned reasoning effort. */
+export interface ReasoningEffortInfo {
+  id: string
+  name: string
+  description?: string
+}
+
+/** Selectable reasoning efforts of one exact provider/model route. */
+export interface ModelReasoningInfo {
+  efforts: ReasoningEffortInfo[]
+  defaultEffort?: string
+}
+
+/** The host LLM runtime, or undefined when the service is absent. */
+function llmRuntime(ctx: Context): LlmRuntimeLike | undefined {
+  try {
+    return (ctx as unknown as { get?(name: string): unknown }).get?.('llm') as LlmRuntimeLike | undefined
+  } catch {
+    return undefined
+  }
+}
+
+/**
+ * R61: ask the host for the reasoning efforts of one exact model route.
+ *
+ * `undefined` means "metadata unavailable" (older host / adapter without the
+ * seam). An EMPTY efforts array is a real answer: the model exposes no selectable
+ * effort, so a non-empty override must be rejected rather than faked.
+ */
+export async function resolveModelReasoning(ctx: Context, provider: string, model: string): Promise<ModelReasoningInfo | undefined> {
+  const llm = llmRuntime(ctx)
+  if (!llm || typeof llm.resolveModelInfo !== 'function') return undefined
+  if (!provider || !model) return undefined
+  try {
+    const info = await llm.resolveModelInfo(provider, model)
+    const reasoning = (info as { reasoning?: { efforts?: unknown[]; defaultEffort?: unknown } } | undefined)?.reasoning
+    if (!reasoning) return { efforts: [] }
+    const efforts: ReasoningEffortInfo[] = []
+    for (const raw of reasoning.efforts ?? []) {
+      if (!raw || typeof raw !== 'object') continue
+      const row = raw as { id?: unknown; name?: unknown; description?: unknown }
+      const id = String(row.id ?? '').trim()
+      if (!id) continue
+      efforts.push({
+        id,
+        name: String(row.name ?? id),
+        ...(typeof row.description === 'string' && row.description ? { description: row.description } : {}),
+      })
+    }
+    return {
+      efforts,
+      ...(typeof reasoning.defaultEffort === 'string' && reasoning.defaultEffort ? { defaultEffort: reasoning.defaultEffort } : {}),
+    }
+  } catch {
+    return undefined
+  }
+}
+
+/** Validation outcome of one explicit reasoning effort. */
+export type ReasoningValidation =
+  | { ok: true; info?: ModelReasoningInfo }
+  | { ok: false; message: string; allowed: string[] }
+
+/**
+ * Reject an effort the exact route does not expose. Empty effort always passes
+ * (it means "the model's own default"). Unknown metadata also passes: the plugin
+ * must not claim a model list it could not read, and the request itself remains
+ * the final authority.
+ */
+export async function validateReasoningEffort(ctx: Context, selection: ModelSelection): Promise<ReasoningValidation> {
+  const effort = String(selection.reasoningEffort ?? '').trim()
+  if (!effort) return { ok: true }
+  const info = await resolveModelReasoning(ctx, selection.provider, selection.model)
+  if (!info) return { ok: true }
+  const allowed = info.efforts.map((row) => row.id)
+  if (allowed.length === 0) {
+    return {
+      ok: false,
+      allowed,
+      message: '模型 ' + selection.provider + '/' + selection.model + ' 未暴露可选择的思考强度；请留空使用模型默认强度。',
+    }
+  }
+  if (!allowed.includes(effort)) {
+    return {
+      ok: false,
+      allowed,
+      message: '模型 ' + selection.provider + '/' + selection.model + ' 不支持思考强度「' + effort + '」；可用：' + allowed.join(' / ') + '。',
+    }
+  }
+  return { ok: true, info }
 }
 
 /** The hub agent's current selection, when readable. */
@@ -125,8 +222,12 @@ export async function applyModelSelection(
   deps: ModelDeps,
   target: { topicSetId?: string; branchSessionId?: string },
   selection: ModelSelection,
-): Promise<{ applied: string; live: boolean }> {
+): Promise<{ applied: string; live: boolean; error?: string }> {
   const { ctx, store, logger } = deps
+  // R61: never persist/apply an effort this exact route does not expose. The
+  // UI also validates, but the tool path must not depend on the UI.
+  const validated = await validateReasoningEffort(ctx, selection)
+  if (!validated.ok) return { applied: '', live: false, error: validated.message }
   let live = false
   if (target.branchSessionId) {
     const agent = ctx.agents.get(target.branchSessionId as never)
@@ -141,6 +242,8 @@ export async function applyModelSelection(
     }
     if (owner) {
       await updateMember(store, owner, target.branchSessionId, { model: `${selection.provider}/${selection.model}`, modelOverridden: true })
+      // R61: keep the effort beside the route; '' clears a previous override.
+      await updateMember(store, owner, target.branchSessionId, { reasoningEffort: selection.reasoningEffort ?? '' })
     }
     return { applied: target.branchSessionId, live }
   }
@@ -153,6 +256,9 @@ export async function applyModelSelection(
       const agent = ctx.agents.get(member.sessionId as never)
       if (agent) { agent.model.select(selection as never); live = true }
       await updateMember(store, target.topicSetId, member.sessionId, { model: `${selection.provider}/${selection.model}` })
+      // R61: the set-default members carry the effort too (a resumed branch
+      // follows the member row, not the set).
+      await updateMember(store, target.topicSetId, member.sessionId, { reasoningEffort: selection.reasoningEffort ?? '' })
     }
     return { applied: target.topicSetId, live }
   }

@@ -18,11 +18,24 @@
  */
 import type { Context } from '@deepseek-ai/cordis'
 import { queryWeights, rawScore, tokenize } from './recall.ts'
+import { isTitleRedundant } from './metadata-quality.ts'
 import type { RecallOptions } from './recall.ts'
 import { TAG_MAX, TITLE_MAX, deriveTitle, normalizeTags } from './retrieval.ts'
+import { isGenericTerm } from './retrieval-vocab.ts'
 import type { Memory, MemoryCollection } from './schema.ts'
 import { newId } from './store.ts'
 import { askLlmJson, type LlmJsonDeps } from './llm-json.ts'
+
+/** 集合打分档位：legacy 原样保留（回滚），balanced/strict 用去偏规则。 */
+export type CollectionProfile = 'legacy' | 'balanced' | 'strict'
+
+/** B4 建议初值（**未校准**；离线回放后再定，不声称已校准）。 */
+export const DEBIASED_TIER_HIGH_SCORE = 2.4
+export const DEBIASED_TIER_MEDIUM_SCORE = 1
+export const STRICT_TIER_HIGH_SCORE = 3.2
+
+/** B5 集合标题类目后缀（仅 balanced/strict 的新建/迁移使用）。 */
+export const COLLECTION_CATEGORY_SUFFIX = '（记忆集合）'
 
 /** The fields a collection match reads (entry side or collection side). */
 export interface MemoryShape {
@@ -114,12 +127,75 @@ function tokenSet(text: string | undefined): Set<string> {
   return new Set(tokenize(String(text ?? '')))
 }
 
-/** Bounded overlap: |A∩B| / min(|A|,|B|) — a subset counts fully. */
+/** Bounded overlap: |A∩B| / min(|A|,|B|) — a subset counts fully (legacy). */
 function overlapRatio(left: Set<string>, right: Set<string>): number {
   if (left.size === 0 || right.size === 0) return 0
   let hit = 0
   for (const token of left) if (right.has(token)) hit += 1
   return hit / Math.min(left.size, right.size)
+}
+
+/** B1: |A∩B| / max(|A|,|B|) — a single generic tag can no longer score 1.0. */
+function overlapRatioMax(left: Set<string>, right: Set<string>): number {
+  if (left.size === 0 || right.size === 0) return 0
+  let hit = 0
+  for (const token of left) if (right.has(token)) hit += 1
+  return hit / Math.max(left.size, right.size)
+}
+
+/** B2: generic terms never count as a matching dimension. */
+function specificTokens(text: string | undefined): Set<string> {
+  const out = new Set<string>()
+  for (const token of tokenize(String(text ?? ''))) if (!isGenericTerm(token)) out.add(token)
+  return out
+}
+
+function specificTagSet(tags: readonly string[] | undefined): Set<string> {
+  const out = new Set<string>()
+  for (const tag of normalizeTags(tags)) {
+    const lowered = tag.toLowerCase()
+    if (!isGenericTerm(lowered)) out.add(lowered)
+    for (const token of tokenize(lowered)) if (!isGenericTerm(token)) out.add(token)
+  }
+  return out
+}
+
+export interface ShapeScoreDetail {
+  score: number
+  title: number
+  tags: number
+  body: number
+  dimensions: number
+}
+
+/** Q01 / B1-B3: title ×4 / tags ×3 / body ×1 with max denominator + generic filter. */
+export function shapeScoreDetail(entry: MemoryShape, collection: MemoryShape): ShapeScoreDetail {
+  const title = overlapRatioMax(specificTokens(entry.title), specificTokens(collection.title))
+  const tags = overlapRatioMax(specificTagSet(entry.keywords), specificTagSet(collection.keywords))
+  // Short fact: title is a copy of the body; do not count the same content twice.
+  const body = isTitleRedundant(entry.title, entry.summary ?? '')
+    ? 0
+    : overlapRatioMax(specificTokens(entry.summary), specificTokens(collection.summary))
+  const dimensions = [title, tags, body].filter((value) => value > 0).length
+  return { score: 4 * title + 3 * tags + 1 * body, title, tags, body, dimensions }
+}
+
+/** Debiased score (0-8, same nominal range as legacy; thresholds re-based below). */
+export function shapeScoreDebiased(entry: MemoryShape, collection: MemoryShape): number {
+  return shapeScoreDetail(entry, collection).score
+}
+
+/** Q01 / B3-B4: high requires >=2 non-zero dimensions; single dimension never high. */
+export function tierOfDebiasedScore(score: number, dimensions: number, profile: CollectionProfile = 'balanced'): CollectionTier {
+  if (!(score > 0) || dimensions <= 0) return 'low'
+  if (score >= (profile === 'strict' ? STRICT_TIER_HIGH_SCORE : DEBIASED_TIER_HIGH_SCORE) && dimensions >= 2) return 'high'
+  if (score >= DEBIASED_TIER_MEDIUM_SCORE && dimensions >= 2) return 'medium'
+  return 'low'
+}
+
+/** Pick the profile-correct similarity function (legacy stays byte-identical). */
+export function shapeScoreForProfile(entry: MemoryShape, collection: MemoryShape, profile: CollectionProfile = 'legacy'): number {
+  return profile === 'legacy' ? shapeScore(entry, collection) : shapeScoreDebiased(entry, collection)
 }
 
 /** Tag overlap: exact (case-insensitive) tag hits, falling back to token overlap. */
@@ -173,9 +249,16 @@ export function matchCollections(
   query: string,
   limit = 3,
   minScore = 0,
+  options: { profile?: CollectionProfile } = {},
 ): CollectionMatch[] {
-  const weights = queryWeights(query)
+  const profile = options.profile ?? 'legacy'
+  const rawWeights = queryWeights(query)
+  if (rawWeights.size === 0) return []
+  const weights = profile === 'legacy'
+    ? rawWeights
+    : new Map([...rawWeights].filter(([token]) => !isGenericTerm(token)))
   if (weights.size === 0) return []
+  const specificDistinct = [...weights.keys()].length
   const matches: CollectionMatch[] = []
   for (const [collectionId, row] of collections) {
     if (row.status === 'archived') continue
@@ -183,13 +266,35 @@ export function matchCollections(
     const tagBag = foldCounts((row.keywords ?? []).join(' '))
     const bodyBag = foldCounts(row.summary ?? '')
     let score = 0
+    let shared = 0
+    let dimensions = 0
+    let titleHit = 0
+    let tagHit = 0
+    let bodyHit = 0
     for (const [token, weight] of weights) {
-      score += weight * 4 * Math.min(titleBag.get(token) ?? 0, 2)
-      score += weight * 3 * Math.min(tagBag.get(token) ?? 0, 2)
-      score += weight * 1 * Math.min(bodyBag.get(token) ?? 0, 2)
+      const titleCount = titleBag.get(token) ?? 0
+      const tagCount = tagBag.get(token) ?? 0
+      const bodyCount = bodyBag.get(token) ?? 0
+      if (titleCount + tagCount + bodyCount === 0) continue
+      shared += 1
+      if (titleCount > 0) { titleHit += 1; score += weight * 4 * Math.min(titleCount, 2) }
+      if (tagCount > 0) { tagHit += 1; score += weight * 3 * Math.min(tagCount, 2) }
+      if (bodyCount > 0) { bodyHit += 1; score += weight * 1 * Math.min(bodyCount, 2) }
     }
+    if (titleHit > 0) dimensions += 1
+    if (tagHit > 0) dimensions += 1
+    if (bodyHit > 0) dimensions += 1
     if (score <= minScore) continue
-    matches.push({ collectionId, title: row.title, keywords: [...(row.keywords ?? [])], score, tier: tierOfScore(score) })
+    if (profile !== 'legacy') {
+      // Collection matching needs at least two valid dimensions / shared terms;
+      // one generic tag must not pull a whole collection into the result.
+      if (shared < 2 || dimensions < 2) continue
+      if (specificDistinct < 2) continue
+    }
+    matches.push({
+      collectionId, title: row.title, keywords: [...(row.keywords ?? [])], score,
+      tier: profile === 'legacy' ? tierOfScore(score) : tierOfDebiasedScore(score, dimensions, profile),
+    })
   }
   matches.sort((a, b) => b.score - a.score)
   return matches.slice(0, Math.max(1, Math.min(limit, 8)))
@@ -199,14 +304,20 @@ export function matchCollections(
 export function bestCollectionFor(
   entry: MemoryShape,
   collections: Array<[string, MemoryCollection]>,
+  profile: CollectionProfile = 'legacy',
 ): CollectionMatch | null {
   let best: CollectionMatch | null = null
   for (const [collectionId, row] of collections) {
     if (row.status === 'archived') continue
-    const score = shapeScore(entry, { title: row.title, keywords: row.keywords, summary: row.summary })
+    const collection = { title: row.title, keywords: row.keywords, summary: row.summary }
+    const detail = shapeScoreDetail(entry, collection)
+    const score = profile === 'legacy' ? shapeScore(entry, collection) : detail.score
     if (score <= 0) continue
+    const tier = profile === 'legacy' ? tierOfScore(score) : tierOfDebiasedScore(score, detail.dimensions, profile)
+    // Debiased scoring requires two dimensions before a collection is reused.
+    if (profile !== 'legacy' && tier === 'low') continue
     if (!best || score > best.score) {
-      best = { collectionId, title: row.title, keywords: [...(row.keywords ?? [])], score, tier: tierOfScore(score) }
+      best = { collectionId, title: row.title, keywords: [...(row.keywords ?? [])], score, tier }
     }
   }
   return best
@@ -240,22 +351,42 @@ export function recallEntriesWithCollections(
   query: string,
   options: RecallOptions,
   collectionLimit = 3,
+  collectionOptions: {
+    /** legacy = old expansion + min denominator; balanced/strict = reorder only. */
+    profile?: CollectionProfile
+    /** Same-collection cap inside one result set (default 3 in balanced). */
+    collectionCap?: number
+    /** Boost weight; only reorders, never expands. */
+    boost?: number
+  } = {},
 ): { items: CollectionRecallItem[]; collections: CollectionMatch[] } {
+  const profile = collectionOptions.profile ?? 'legacy'
   const weights = queryWeights(query)
   if (weights.size === 0) return { items: [], collections: [] }
-  const matched = matchCollections(collections, query, collectionLimit)
+  const matched = matchCollections(collections, query, collectionLimit, 0, { profile })
   const boost = new Map<string, CollectionMatch>()
   for (const match of matched) boost.set(match.collectionId, match)
   const items: CollectionRecallItem[] = []
+  const perCollection = new Map<string, number>()
+  const cap = Math.max(1, collectionOptions.collectionCap ?? (profile === 'legacy' ? 99 : 3))
+  const boostWeight = profile === 'legacy' ? COLLECTION_BOOST : Math.max(0, Math.min(1, collectionOptions.boost ?? 0.5))
   for (const [memoryId, memory] of memories) {
     if (memory.status !== 'active') continue
     const direct = rawScore(memory, weights)
     const collection = memory.collectionId ? boost.get(memory.collectionId) : undefined
-    const contextual = collection !== undefined
+    // legacy allowed a direct=0 entry to ride a high collection; balanced must
+    // never expand the candidate pool (Q10 "集合 boost 只重排不扩张").
+    const contextual = profile === 'legacy'
+      && collection !== undefined
       && (direct > 0 || collection.score >= TIER_HIGH_SCORE)
     if (direct < options.minScore && !contextual) continue
+    if (profile !== 'legacy' && collection !== undefined) {
+      const used = perCollection.get(collection.collectionId) ?? 0
+      if (used >= cap) continue
+      perCollection.set(collection.collectionId, used + 1)
+    }
     const contextScore = collection ? Math.min(collection.score, COLLECTION_BOOST_CAP) : 0
-    const combined = direct + COLLECTION_BOOST * contextScore
+    const combined = direct + boostWeight * contextScore
     items.push({
       memoryId,
       title: memory.title ?? '',
@@ -293,12 +424,34 @@ export interface CollectionAssignment {
   score: number
 }
 
+/** The write-side policy every collection-creating surface must share (R63). */
+export interface CollectionWritePolicy {
+  profile: CollectionProfile
+  titleStyle: 'legacy' | 'category'
+}
+
+/**
+ * R63 (Q01/Q18): map the configured retrieval profile onto the collection WRITE
+ * policy. 'legacy' is the ONLY rollback: every other profile uses the debiased
+ * score and category-style titles. Callers that create collections (tools,
+ * panel, webui console, maintenance/auto-extract) all resolve it here so a new
+ * memory cannot land with a different quality depending on the entrance.
+ */
+export function collectionWritePolicy(profile: CollectionProfile | undefined): CollectionWritePolicy {
+  const resolved: CollectionProfile = profile ?? 'balanced'
+  return { profile: resolved, titleStyle: resolved === 'legacy' ? 'legacy' : 'category' }
+}
+
 export interface ResolveCollectionOptions {
   /** Explicit collection id (must exist in this workspace). */
   collectionId?: string
   /** Explicit collection title: matched when similar, else created with that title. */
   collection?: string
   now?: number
+  /** Q01: legacy keeps the old min-denominator score; balanced/strict use debiased. */
+  profile?: CollectionProfile
+  /** B5: category-style titles for collections created by this call. */
+  titleStyle?: 'legacy' | 'category'
   /**
    * R27 需求④.3: 大模型判定归属的可选依赖。不传（或 ctx 不可用）= 纯相似度
    * 启发式，行为与本模块早期版本完全一致。
@@ -346,18 +499,21 @@ export function rankCollectionsFor(
   entry: MemoryShape,
   collections: Array<[string, MemoryCollection]>,
   limit = COLLECTION_CANDIDATE_LIMIT,
+  profile: CollectionProfile = 'legacy',
 ): CollectionCandidate[] {
   const ranked: CollectionCandidate[] = []
   for (const [collectionId, row] of collections) {
     if (row.status === 'archived') continue
-    const score = shapeScore(entry, { title: row.title, keywords: row.keywords, summary: row.summary })
+    const collection = { title: row.title, keywords: row.keywords, summary: row.summary }
+    const detail = shapeScoreDetail(entry, collection)
+    const score = profile === 'legacy' ? shapeScore(entry, collection) : detail.score
     ranked.push({
       collectionId,
       title: row.title,
       keywords: [...(row.keywords ?? [])],
       summary: clip(row.summary ?? '', COLLECTION_SUMMARY_CLIP),
       score,
-      tier: tierOfScore(score),
+      tier: profile === 'legacy' ? tierOfScore(score) : tierOfDebiasedScore(score, detail.dimensions, profile),
     })
   }
   ranked.sort((a, b) => b.score - a.score)
@@ -535,6 +691,8 @@ export async function resolveCollectionForEntry(
     return { collectionId: '', title: '', tier: 'low', created: false, explicit: false, score: 0 }
   }
   const collections = listCollections(store, workspaceKey)
+  const profile = options.profile ?? 'legacy'
+  const titleStyle = options.titleStyle ?? 'legacy'
 
   if (options.collectionId) {
     const found = collections.find(([id]) => id === options.collectionId)
@@ -558,7 +716,7 @@ export async function resolveCollectionForEntry(
     if (exact) {
       return { collectionId: exact[0], title: exact[1].title, tier: 'explicit', created: false, explicit: true, score: 1 }
     }
-    const similar = bestCollectionFor({ ...shape, title: options.collection }, collections)
+    const similar = bestCollectionFor({ ...shape, title: options.collection }, collections, profile)
     if (similar && similar.tier !== 'low') {
       return { collectionId: similar.collectionId, title: similar.title, tier: 'medium', created: false, explicit: true, score: similar.score }
     }
@@ -569,7 +727,7 @@ export async function resolveCollectionForEntry(
 
   // R27 需求④.3: 大模型判定「加到某个已有集合，还是新建一个」。候选按现有
   // 相似度预排序后交给模型；无候选集合时启发式同样只能新建，不必烧 token。
-  const ranked = rankCollectionsFor(shape, collections)
+  const ranked = rankCollectionsFor(shape, collections, COLLECTION_CANDIDATE_LIMIT, profile)
   if (ranked.length > 0) {
     const decision = await decideCollectionWithLlm(options.deps, shape, ranked)
     if (decision?.kind === 'reuse') {
@@ -600,16 +758,62 @@ export async function resolveCollectionForEntry(
     }
   }
 
-  const match = bestCollectionFor(shape, collections)
+  const match = bestCollectionFor(shape, collections, profile)
   if (match && match.tier !== 'low') {
     return {
       collectionId: match.collectionId, title: match.title, tier: match.tier,
       created: false, explicit: false, score: match.score,
     }
   }
-  const record = newCollectionRecord(workspaceKey, shape.title ?? '', shape.keywords ?? [], shape.summary ?? '', now)
+  const createdTitle = titleStyle === 'category'
+    ? collectionCategoryTitle(shape.keywords, shape.title ?? '')
+    : (shape.title ?? '')
+  const record = newCollectionRecord(workspaceKey, createdTitle, shape.keywords ?? [], shape.summary ?? '', now)
   const id = await putCollection(store, record)
   return { collectionId: id, title: record.title, tier: match ? match.tier : 'low', created: true, explicit: false, score: match?.score ?? 0 }
+}
+
+/**
+ * B5: category-style collection title. Prefer the dominant NON-generic tag (少而准),
+ * fall back to the entry title; never copy a whole memory sentence as the title.
+ */
+export function collectionCategoryTitle(tags: readonly string[] | undefined, fallbackTitle: string): string {
+  const explicit = normalizeTags(tags)
+    .map((tag) => tag.trim())
+    .filter((tag) => tag && !isGenericTerm(tag.toLowerCase()))
+  const lead = explicit[0] || deriveTitle(fallbackTitle, '记忆')
+  const clipped = lead.slice(0, Math.max(1, TITLE_MAX - COLLECTION_CATEGORY_SUFFIX.length))
+  return clipped.endsWith(COLLECTION_CATEGORY_SUFFIX) ? clipped : clipped + COLLECTION_CATEGORY_SUFFIX
+}
+
+/** One proposed collection title (dry-run only; writes nothing). */
+export interface CollectionTitleProposal {
+  collectionId: string
+  title: string
+  proposedTitle: string
+  reason: string
+}
+
+/**
+ * Q01 / B5 + Q05: dry-run for the legacy collection titles. It only proposes
+ * category-style titles; applying them is a separate, explicit batch migration.
+ */
+export function planCollectionTitleDryRun(
+  store: CollectionStore,
+  workspaceKey: string,
+): CollectionTitleProposal[] {
+  const out: CollectionTitleProposal[] = []
+  for (const [collectionId, row] of listCollections(store, workspaceKey)) {
+    const proposed = collectionCategoryTitle(row.keywords, row.title)
+    if (proposed === row.title) continue
+    out.push({
+      collectionId,
+      title: row.title,
+      proposedTitle: proposed,
+      reason: row.keywords.length > 0 ? '标签可类目化' : '无标签，按标题类目化',
+    })
+  }
+  return out
 }
 
 /** Touch a collection's updatedAt (a new entry was appended). */
@@ -679,12 +883,18 @@ function clusterFlatMemories(flat: Array<[string, Memory]>): Cluster[] {
   return clusters
 }
 
-/** 簇的集合标题：主导标签 + 「记忆」，无标签时用条目标题。 */
+/** 簇的集合标题：主导标签 + 「记忆」，无标签时用条目标题（legacy）。 */
 function clusterTitle(cluster: Cluster): string {
   const tags = cluster.tags
   if (tags.length > 0) return `${tags[0]} 记忆`
   const first = cluster.entries[0]?.[1]
   return deriveTitle(first?.title || first?.text || '', '记忆集合')
+}
+
+/** B5: category style for migrations (dominant non-generic tag + suffix). */
+function clusterCategoryTitle(cluster: Cluster): string {
+  const first = cluster.entries[0]?.[1]
+  return collectionCategoryTitle(cluster.tags, first?.title || first?.text || '')
 }
 
 /**
@@ -696,6 +906,7 @@ export async function migrateFlatMemories(
   store: CollectionStore,
   workspaceKey: string,
   now = Date.now(),
+  options: { titleStyle?: 'legacy' | 'category' } = {},
 ): Promise<MigrationResult> {
   const table = store.memoryCollections
   if (!table) return { collections: 0, entries: 0 }
@@ -711,7 +922,7 @@ export async function migrateFlatMemories(
   let created = 0
   let assigned = 0
   for (const cluster of clusterFlatMemories(flat)) {
-    const title = clusterTitle(cluster)
+    const title = options.titleStyle === 'category' ? clusterCategoryTitle(cluster) : clusterTitle(cluster)
     const keywords = normalizeTags(cluster.tags).slice(0, TAG_MAX)
     const summary = String(cluster.entries[0]?.[1].text ?? '').trim()
     // 已有同名集合就并进去（迁移可重复执行，不制造重复集合）。

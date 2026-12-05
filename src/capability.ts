@@ -38,6 +38,8 @@ import { newId, workspaceKeyOf, type Store } from './store.ts'
 import { BUILTIN_CAPABILITIES } from './builtin-capabilities.ts'
 import { charCount, clipAtBoundary } from './clip.ts'
 import { injectionTitle } from './injection-titles.ts'
+import { tokenize } from './recall.ts'
+import { isGenericTerm } from './retrieval-vocab.ts'
 import { CAPABILITY_ROUTING_RULES } from './route.ts'
 import { resolveRole } from './role.ts'
 import {
@@ -1250,6 +1252,52 @@ export interface CapabilityIndexInput {
   enabled?: boolean
   kind?: string
   status?: string
+  loadCount?: number
+  runCount?: number
+  lastUsedAt?: number
+}
+
+function specificQueryTokens(query: string | undefined): Set<string> {
+  const out = new Set<string>()
+  for (const token of tokenize(String(query ?? ''))) if (!isGenericTerm(token)) out.add(token)
+  return out
+}
+
+/** P0-2: capability relevance by query, never alphabetical order. */
+export function capabilityIndexRelevance(row: CapabilityIndexInput, query: string | undefined): number {
+  const tokens = specificQueryTokens(query)
+  if (tokens.size === 0) return 0
+  const titleBag = new Set(tokenize(row.title ?? ''))
+  const nameBag = new Set(tokenize((row.name ?? '').replace(/[-_]/g, ' ')))
+  const descBag = new Set(tokenize(row.description ?? ''))
+  const scopeBag = new Set(tokenize(row.scope ?? ''))
+  let score = 0
+  for (const token of tokens) {
+    if (titleBag.has(token)) score += 4
+    else if (nameBag.has(token)) score += 3
+    else if (scopeBag.has(token)) score += 2
+    else if (descBag.has(token)) score += 1
+  }
+  return score
+}
+
+/**
+ * P0-2 / Q11: sort by query relevance, then executable-first and recent use.
+ * No query = executable-first + usage (still not alphabetical).
+ */
+export function sortCapabilityIndexRows(rows: CapabilityIndexInput[], query?: string): CapabilityIndexInput[] {
+  const tokens = specificQueryTokens(query)
+  return [...rows].sort((left, right) => {
+    const leftScore = capabilityIndexRelevance(left, query)
+    const rightScore = capabilityIndexRelevance(right, query)
+    if (leftScore !== rightScore) return rightScore - leftScore
+    const executable = (row: CapabilityIndexInput): number => row.entry && row.runnable !== false ? 1 : 0
+    if (executable(left) !== executable(right)) return executable(right) - executable(left)
+    const usage = (row: CapabilityIndexInput): number => (row.runCount ?? 0) * 2 + (row.loadCount ?? 0)
+    if (usage(left) !== usage(right)) return usage(right) - usage(left)
+    if (tokens.size === 0) return left.name.localeCompare(right.name)
+    return left.name.localeCompare(right.name)
+  })
 }
 
 /**
@@ -1289,12 +1337,15 @@ export function capabilityIndexBadge(row: CapabilityIndexInput): string {
 export function renderCapabilityIndex(rows: CapabilityIndexInput[], options: {
   maxItems?: number
   budget?: number
+  /** Query used for relevance ordering (prestep passes the user request). */
+  query?: string
 } = {}): { text: string; included: number; omitted: number; truncated: boolean } {
   const maxItems = Math.max(1, Math.min(options.maxItems ?? CAPABILITY_INDEX_MAX, CAPABILITY_INDEX_MAX))
   const budget = Math.max(160, options.budget ?? CAPABILITY_INDEX_BUDGET)
-  const eligible = rows
-    .filter((row) => row.enabled !== false && row.status !== 'retired' && row.kind !== 'proposal')
-    .sort((left, right) => left.name.localeCompare(right.name))
+  const eligible = sortCapabilityIndexRows(
+    rows.filter((row) => row.enabled !== false && row.status !== 'retired' && row.kind !== 'proposal'),
+    options.query,
+  )
   if (eligible.length === 0) return { text: '', included: 0, omitted: 0, truncated: false }
   const header = injectionTitle('capability') + '（仅中枢/分支会话注入；正文按需读取）'
   // R55: the hub reads this card to DECIDE, then dispatches the execution; the

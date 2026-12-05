@@ -13,6 +13,8 @@
  * 取词从「逐字双字滑窗」改为「功能字切段取词」。
  * @module supermemory/extract
  */
+import { isNoiseTag } from './metadata-quality.ts'
+
 export interface ExtractedFact {
   text: string
   keywords: string[]
@@ -42,12 +44,64 @@ const STOP_WORDS = new Set([
  * 「本任/务是/是并」式碎片，切段取词至少保证每个关键词落在一个词的内部。
  */
 const CJK_STOP_CHARS = new Set([...'的了和是在与及或等之于为以对这那又还就都也只再没不很被把将从向让其呢吗吧呀啊哦之乎者也'])
-/** 段长上限：更长的段按前几个字截断（避免把整句当一个标签）。 */
-const CJK_SEGMENT_MAX = 4
+/**
+ * M1（Q03）: 段长上限从 4 提到 8。旧实现把所有 ≥4 字的段一律砍成「前 4 字」，
+ * 像「记忆版本控制」会被截成「记忆版本」——一个并不存在的词。先按语义边界
+ * （功能字 + 标点 + 拉丁/数字）切段，段本身 ≤8 码点时整段保留；只有确实过长
+ * （>8 码点，通常是整句无标点）才截到 8，不再是「一刀切 4 字」。
+ */
+const CJK_PHRASE_MAX = 8
 /** CJK 关键词只从前 N 个汉字里取（限制来源，长文不无限产出标签）。 */
 const CJK_SOURCE_CHARS = 120
 /** CJK 关键词数量上限。 */
 const CJK_KEYWORD_MAX = 8
+
+/**
+ * 把正文里的 CJK 连续段切出来（M1/Q03）。
+ *
+ * 与旧实现的差别：旧实现先 `match(/[\u4e00-\u9fff]/g)` 把标点与拉丁字母全部
+ * 丢掉再拼接，于是「……是 X，先装依赖」和下一句会被粘成一段，切词跨句。
+ * 这里按**原文顺序**扫描，遇到功能字 / 标点 / 拉丁 / 数字就断段，跨句碎片
+ * 因此在源头消失；同时统计频次用于排序（专有词即使只出现一次也会保留，
+ * 频次只影响先后，不是入选门槛）。
+ */
+function cjkSegments(text: string): Array<{ value: string; count: number; first: number }> {
+  const stats = new Map<string, { value: string; count: number; first: number }>()
+  const chars = Array.from(String(text ?? ''))
+  let segment = ''
+  let seenChars = 0
+  let order = 0
+  const flush = (): void => {
+    if (segment) {
+      const codepoints = Array.from(segment)
+      if (codepoints.length >= 2) {
+        // >8 码点的段通常是整句无标点：保留前 8 个码点，不再「4 字一刀切」。
+        const value = codepoints.length > CJK_PHRASE_MAX ? codepoints.slice(0, CJK_PHRASE_MAX).join('') : segment
+        const existing = stats.get(value)
+        if (existing) existing.count += 1
+        else {
+          stats.set(value, { value, count: 1, first: order })
+          order += 1
+        }
+      }
+    }
+    segment = ''
+  }
+  for (const char of chars) {
+    if (seenChars >= CJK_SOURCE_CHARS) break
+    const isCjk = /[\u4e00-\u9fff]/.test(char)
+    if (isCjk) {
+      seenChars += 1
+      if (CJK_STOP_CHARS.has(char)) flush()
+      else segment += char
+      continue
+    }
+    // 非 CJK 字符（标点/拉丁/数字/空白）都是段边界——跨句碎片由此消失。
+    flush()
+  }
+  flush()
+  return [...stats.values()]
+}
 
 /**
  * 派发/续跑的包装文本与元数据：这些行是插件自己的信封，不是用户结论。
@@ -110,23 +164,36 @@ function isNonConclusion(clean: string): boolean {
 export function keywordsOf(text: string): string[] {
   const body = String(text ?? '')
   const latin: string[] = []
+  const seenLatin = new Set<string>()
   const lower = body.toLowerCase()
   for (const m of lower.matchAll(/[a-z0-9_+#.\-]{2,}/g)) {
-    if (!STOP_WORDS.has(m[0])) latin.push(m[0])
+    const word = m[0]
+    if (STOP_WORDS.has(word)) continue
+    // M1（Q02）: 轮次/派发/分支/版本这类标识不是检索词，直接不进入标签候选。
+    if (isNoiseTag(word)) continue
+    if (seenLatin.has(word)) continue
+    seenLatin.add(word)
+    latin.push(word)
   }
-  const chars = (body.match(/[\u4e00-\u9fff]/g) ?? []).slice(0, CJK_SOURCE_CHARS)
-  const cjk: string[] = []
-  let segment = ''
-  const flush = (): void => {
-    if (segment.length >= 2) cjk.push(segment.slice(0, CJK_SEGMENT_MAX))
-    segment = ''
+  // M1（Q03）: 语义边界切段 + 频次排序 + 短段被长段吸收（去冗）。
+  // 专有词即使只出现一次也会保留——频次只决定排序，不是入选门槛。
+  const segments = cjkSegments(body)
+  const kept: Array<{ value: string; count: number; first: number }> = []
+  for (const segment of segments) {
+    if (STOP_WORDS.has(segment.value)) continue
+    if (isNoiseTag(segment.value)) continue
+    kept.push(segment)
   }
-  for (const char of chars) {
-    if (CJK_STOP_CHARS.has(char)) flush()
-    else segment += char
-  }
-  flush()
-  return [...new Set([...latin.slice(0, 12), ...cjk.slice(0, CJK_KEYWORD_MAX)])].slice(0, 24)
+  // 短段被包含它的长段吸收（「构建」不再跟「构建命令」并列出现）。
+  const absorbed = kept.filter((segment) => !kept.some((other) =>
+    other !== segment
+    && Array.from(other.value).length > Array.from(segment.value).length
+    && other.value.includes(segment.value)))
+  const cjk = absorbed
+    .sort((left, right) => (right.count - left.count) || (left.first - right.first))
+    .slice(0, CJK_KEYWORD_MAX)
+    .map((segment) => segment.value)
+  return [...new Set([...latin.slice(0, 12), ...cjk])].slice(0, 24)
 }
 
 /**

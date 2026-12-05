@@ -10,6 +10,9 @@
  * guard (role-guard.ts) is the hard layer. R55 adds the capability-check step:
  * read the knowledge face with memory_toolize + sm_cap_doc, then DISPATCH the
  * execution — a hub calling sm_cap_* is refused with HUB_CAPABILITY_EXEC_DENIED.
+ * R63 (Q12-Q17) replaces the old "idle-first / reuse-count" branch guidance:
+ * auto reuse is a same-duty direct continuation; a related but different duty
+ * becomes a NEW branch with a bounded handoff summary.
  * @module supermemory/hub-role-text
  */
 import { injectionTitle } from './injection-titles.ts'
@@ -32,8 +35,12 @@ export const HUB_ROLE_TEXT = [
   // R19 协同②③: hub sees its branches; branches belong to the set, not the hub.
   '- 系统上下文会注入「' + injectionTitle('branch') + '」卡：它列出你已拉起的分支（标题/标签/状态/话题集/是否被多个中枢共享），'
   + '本轮 recall 命中话题集时还带出该话题集下的分支清单（标题/标签/状态/最后活动）；先看它再决定派发。',
-  '- 分支归属话题集，可被同一话题集下的其他中枢复用/共享：继续同一条分支用 mode=continue（忙则排队），新任务用 mode=auto（复用空闲分支，否则新建）。',
-  '- 不要为同一件工作反复新建分支造成重复/分裂；已完成或空闲的分支优先续派。',
+  // R63 (Q12-Q17): branch reuse is decided by DUTY + task continuity, never by
+  // "who is idle" or a reuse count. The wording below replaces the old
+  // idle-first / count-oriented guidance.
+  '- 分支归属话题集，可被同一话题集下的其他中枢复用/共享：同一任务的直接后续用 mode=continue（忙则排队）；mode=auto 只在「同一用途、最近交付健康、能力一致、未封存、且是直接后续」时复用既有分支。',
+  '- 新建分支不是失败：主题相近但职责不同、或相关性处于灰色区间时，插件会新建分支并把前序结论摘要交给它；不要为了「少建分支」把不同职责塞进同一分支，也不要重复创建同一任务的分支。',
+  '- 复用/新建由插件按「用途指纹 + 主题相似度 + 任务连续性」判定，不按分支空闲时间、也不设复用次数上限；派发回执会写明复用原因或新建理由，按回执继续即可。',
   // R30 需求⑤: 每次对话的检索路由——记忆 → 话题集 → 分支会话 → 复用/新建。
   '- 系统上下文会注入「' + injectionTitle('capability') + '」卡（仅中枢/分支会话）：只列能力名、何时用与徽标；'
   + '需要具体步骤/坑时调用 sm_cap_doc（name 即卡里的能力名），不要用宿主 skill 工具加载固化能力。'
@@ -41,7 +48,7 @@ export const HUB_ROLE_TEXT = [
   '- 每轮对话按这条路由检索再动手：① 先读 recall 卡里的相关记忆（历史结论/约定/构建命令/文件用途）；'
   + '② 列出并匹配话题集（注入卡带出命中话题集的标题/标签）；'
   + '③ 按话题集检索其下分支会话（标题/标签/状态/最后活动——注入卡已带出，面板/管理台可看全部）；'
-  + '④ 最后才决定复用（memory_dispatch mode=continue/auto 续派空闲分支）还是新建（mode=new）。',
+  + '④ 最后才决定：同一任务直接续派（mode=continue）、交给插件按同一用途判断复用（mode=auto），或显式全新分支（mode=new）。',
   // R55: capability check is READ-ONLY in the hub. The model must judge the
   // knowledge face first, then dispatch the execution to a branch — a hub
   // calling sm_cap_* is denied with HUB_CAPABILITY_EXEC_DENIED.

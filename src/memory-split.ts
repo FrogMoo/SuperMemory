@@ -14,6 +14,8 @@
  */
 import { askLlmJson, type LlmJsonDeps } from './llm-json.ts'
 import { MEMORY_TEXT_MAX, TITLE_MAX, assessConclusion, deriveTitle, normalizeTags } from './retrieval.ts'
+import { keywordsOf } from './extract.ts'
+import { isQualityAutoTag } from './metadata-quality.ts'
 
 /** Hard cap of atomic entries one write may become. */
 export const MEMORY_SPLIT_MAX = 5
@@ -75,13 +77,21 @@ export function normalizeSplitResult(
     const key = text.toLowerCase()
     if (seen.has(key)) continue
     seen.add(key)
-    const tags = normalizeTags(record.tags)
+    const explicitTags = normalizeTags(record.tags)
+    // M1（Q06）: a split entry that carries no tags of its own must NOT inherit
+    // the WHOLE caller/group tag list — that stamps every atomic fact with tags
+    // that may describe only one of them. The atomic body's own vocabulary comes
+    // first, but only when it is a real index (≥2 high-quality keywords): a
+    // single keyword is not enough to describe the entry, and in that case the
+    // caller's tags remain the better (and historically expected) fallback.
+    const bodyTags = normalizeTags(keywordsOf(text).filter((tag) => isQualityAutoTag(tag)))
+    const tags = explicitTags.length > 0
+      ? explicitTags
+      : bodyTags.length >= 2
+        ? bodyTags
+        : normalizeTags(fallback.tags)
     const title = String(record.title ?? '').trim().slice(0, TITLE_MAX) || deriveTitle(text)
-    out.push({
-      title,
-      tags: tags.length > 0 ? tags : normalizeTags(fallback.tags),
-      text,
-    })
+    out.push({ title, tags, text })
     if (out.length >= Math.max(1, max)) break
   }
   return out.length > 0 ? out : undefined

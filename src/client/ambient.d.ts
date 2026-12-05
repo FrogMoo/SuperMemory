@@ -18,6 +18,9 @@ declare module 'react' {
   export function useEffect(effect: () => void | (() => void), deps?: readonly unknown[]): void
   export function useMemo<T>(factory: () => T, deps: readonly unknown[]): T
   export function useCallback<T>(callback: T, deps: readonly unknown[]): T
+  // 需求⑤: the badge row keeps its retry budget in a ref so a re-render or a
+  // sessionId switch does not reset or leak it. The shell's React provides it.
+  export function useRef<T>(initial: T): { current: T }
 }
 
 declare namespace React {

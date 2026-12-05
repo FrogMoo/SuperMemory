@@ -20,6 +20,7 @@
  * questions.ts 的 questionsOf 同一套容错。
  * @module supermemory/memory-versions
  */
+import { textFormatKey, titleFormatKey } from './metadata-quality.ts'
 import type { Memory, MemoryVersion } from './schema.ts'
 import { newId } from './store.ts'
 
@@ -122,7 +123,18 @@ export interface UpdateMemoryResult {
 }
 
 function sameText(left: string | undefined, right: string | undefined): boolean {
-  return String(left ?? '').trim().toLowerCase() === String(right ?? '').trim().toLowerCase()
+  // M1（Q04）: 空白（含换行/全角空格）与大小写的差异是**纯格式变化**，不构成新的
+  // 内容版本——与标题判定用同一套归一（titleFormatKey / textFormatKey）。
+  return textFormatKey(left) === textFormatKey(right)
+}
+
+/**
+ * M1（Q04）: 标题比较走格式归一键（压空白 + 去首尾 + 大小写折叠），
+ * `contentChanged` 与 `memoryContentUnchanged` 共用，
+ * 因此「只改大小写 / 只多一个尾空格」不会再产生一次正式升版。
+ */
+function sameTitle(left: string | undefined, right: string | undefined): boolean {
+  return titleFormatKey(left) === titleFormatKey(right)
 }
 
 function sameTags(left: readonly string[] | undefined, right: readonly string[] | undefined): boolean {
@@ -136,7 +148,7 @@ function sameTags(left: readonly string[] | undefined, right: readonly string[] 
 /** 内容是否变化（正文/标题/标签/集合任一不同即算变化，集合变更也记入历史）。 */
 function contentChanged(memory: Memory, patch: UpdateMemoryPatch): boolean {
   if (patch.text !== undefined && !sameText(memory.text, patch.text)) return true
-  if (patch.title !== undefined && (patch.title ?? '') !== (memory.title ?? '')) return true
+  if (patch.title !== undefined && !sameTitle(memory.title, patch.title)) return true
   if (patch.tags !== undefined && !sameTags(memory.keywords, patch.tags)) return true
   if (patch.collectionId !== undefined && (patch.collectionId ?? '') !== (memory.collectionId ?? '')) return true
   if (patch.key !== undefined && (patch.key ?? '') !== (memory.key ?? '')) return true
@@ -154,7 +166,7 @@ export function memoryContentUnchanged(
   patch: { title?: string; text?: string; tags?: readonly string[] },
 ): boolean {
   if (patch.text !== undefined && !sameText(memory.text, patch.text)) return false
-  if (patch.title !== undefined && (patch.title ?? '') !== (memory.title ?? '')) return false
+  if (patch.title !== undefined && !sameTitle(memory.title, patch.title)) return false
   if (patch.tags !== undefined && !sameTags(memory.keywords, patch.tags)) return false
   return true
 }

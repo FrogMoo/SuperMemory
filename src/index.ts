@@ -38,6 +38,8 @@ import { injectionTitle } from './injection-titles.ts'
 import { backfillHubRecords } from './role.ts'
 import { ROLE_GUARD_VERSION, roleGuardDecision } from './role-guard.ts'
 import { mergeLockedHubPolicies } from './hub-policy.ts'
+// R62: boot-time lazy repair of live plugin-owned hubs that lost their model.
+import { repairPluginHubModels } from './hub-model-repair.ts'
 import './services.ts'
 import './source.ts'
 
@@ -61,6 +63,22 @@ export interface Config {
     halfLifeDays: number
     maxChars: number
     injectStyle: 'gentle' | 'plain'
+    /** R63: legacy rollback vs balanced/strict layered retrieval. */
+    profile: 'legacy' | 'balanced' | 'strict'
+    /** When legacy is active, compute balanced alongside and only log the diff. */
+    shadow: boolean
+    /** Conditional rerank; default disabled + shadow, never sends body. */
+    rerank: {
+      enabled: boolean
+      shadow: boolean
+      topK: number
+      timeoutMs: number
+      minCandidates: number
+      tieRatio: number
+      minQueryTokens: number
+      sendBody: boolean
+      vetoBelow: number
+    }
     /** R52: compact capability index card for hub/branch sessions. */
     capabilityIndex: {
       enabled: boolean
@@ -157,6 +175,20 @@ export const Config: Schema<Config> = Schema.object({
     maxChars: Schema.natural().description('recall 卡片字符上限').default(2400),
     injectStyle: Schema.union([Schema.const('gentle'), Schema.const('plain')])
       .description('注入语气：gentle 温和起步 / plain 直陈').default('gentle'),
+    profile: Schema.union([Schema.const('legacy'), Schema.const('balanced'), Schema.const('strict')])
+      .description('R63 检索档位：legacy=旧行为可回滚 / balanced=BM25+三道门+abstain（默认）/ strict=更严索引门').default('balanced'),
+    shadow: Schema.boolean().description('R63：legacy 档位下同时计算 balanced 并只记录诊断（灰度和回滚观察用）').default(false),
+    rerank: Schema.object({
+      enabled: Schema.boolean().description('R63：条件 rerank（默认关；只有候选歧义时调用，失败保持规则顺序）').default(false),
+      shadow: Schema.boolean().description('R63：rerank 先 shadow（只记录会怎么改，不改变注入顺序）').default(true),
+      topK: Schema.natural().description('rerank 候选白名单上限（默认 8）').default(8),
+      timeoutMs: Schema.natural().description('rerank 超时毫秒（默认 3000；超时保持 L1 顺序）').default(3000),
+      minCandidates: Schema.natural().description('触发 rerank 的最少候选数（默认 4）').default(4),
+      tieRatio: Schema.number().description('前两名分差比例阈值（默认 0.25，表示歧义时触发）').default(0.25),
+      minQueryTokens: Schema.natural().description('查询至少多少 token 时触发 rerank（默认 6）').default(6),
+      sendBody: Schema.boolean().description('R63：是否把候选正文前 200 字发给模型（默认否，只发 id/标题/标签/集合）').default(false),
+      vetoBelow: Schema.natural().description('相关性低于该值即否决（0-3，默认 1 = 只否决 0；2/3 更严格）').default(1),
+    }).description('条件 rerank 参数（默认关闭且 shadow；无模型时确定性走规则）').default({}),
     capabilityIndex: Schema.object({
       enabled: Schema.boolean().description('R52：中枢/分支会话注入「可用能力」索引卡（默认开；正文用 sm_cap_doc 按需读取，不进入 available_skills）').default(true),
       maxItems: Schema.natural().description('能力索引卡最多几条（默认 8，硬上限 8）').default(8),
@@ -283,6 +315,9 @@ export async function apply(ctx: Context, config: Config) {
         maxItems: config.recall.maxItems,
         minScore: config.recall.minScore,
         halfLifeDays: config.recall.halfLifeDays,
+        profile: config.recall.profile,
+        shadow: config.recall.shadow,
+        rerank: config.recall.rerank,
       },
     })
     ctx.effect(() => disposeTools, 'supermemory: tools')
@@ -350,6 +385,9 @@ export async function apply(ctx: Context, config: Config) {
     halfLifeDays: config.recall.halfLifeDays,
     maxChars: config.recall.maxChars,
     injectStyle: config.recall.injectStyle,
+    profile: config.recall.profile,
+    shadow: config.recall.shadow,
+    rerankPolicy: config.recall.rerank,
     capabilityIndex: config.recall.capabilityIndex,
     repeat: config.recall.repeat,
     tracker,
@@ -447,6 +485,8 @@ export async function apply(ctx: Context, config: Config) {
     toolizeMinDistinctTools: config.maintenance.toolizeMinDistinctTools,
     nearMissHint: config.maintenance.nearMissHint,
     recycleIdleToolDays: config.maintenance.recycleIdleToolDays,
+    // R63: auto-extracted facts follow the configured collection write policy.
+    collectionProfile: config.recall.profile,
   }, logger), 'supermemory: maintenance')
 
   const commandDeps: CommandsDeps = {
@@ -459,13 +499,15 @@ export async function apply(ctx: Context, config: Config) {
   ctx.effect(() => attachCommands(ctx, commandDeps), 'supermemory: commands')
 
   // §1.5: host-side panel data channel for the (deferred) sidebar client half.
-  ctx.effect(() => attachPanel(ctx, store), 'supermemory: panel')
+  ctx.effect(() => attachPanel(ctx, store, { collectionProfile: config.recall.profile }), 'supermemory: panel')
 
   // Plan A: visual memory console (no client bundle).
   ctx.effect(() => attachWebui(ctx, store, {
     enabled: config.ui?.enabled ?? true,
     token: config.ui?.token ?? '',
     carrier: config.ui?.carrier ?? 'own',
+    // R63: the console's collection writes use the same policy as every tool.
+    collectionProfile: config.recall.profile,
   }, logger), 'supermemory: web-console')
 
   ctx.effect(() => ctx.systemPrompt.section({
@@ -537,6 +579,19 @@ export async function apply(ctx: Context, config: Config) {
       .then(() => migrateHubSessionRecords({ ctx, store, logger, workspaceKeys: knownWorkspaceKeys(store) }))
       .catch((error) => {
         logger.warn('supermemory: hub record migration failed: ' + String(error).slice(0, 160))
+      })
+      // R62: after the hub records exist, give every LIVE plugin-owned hub the
+      // durable model it was missing (idempotent, bounded, live-only). Cold hubs
+      // are repaired lazily by the send/resume guard instead of being resumed.
+      .then(() => {
+        const repaired = repairPluginHubModels({ ctx, store, logger })
+        if (repaired.repaired > 0) {
+          logger.info('supermemory: model repair pass: ' + repaired.repaired + ' live hub(s) repaired — '
+            + repaired.details.join('；'))
+        }
+        if (repaired.failed.length > 0) {
+          logger.warn('supermemory: model repair pass had ' + repaired.failed.length + ' failure(s)')
+        }
       })
     // R59 Phase 1b: the old R42 pending-title hook is RETIRED. The naming
     // service owns cold ids now (session_titles deferred + the new marker's

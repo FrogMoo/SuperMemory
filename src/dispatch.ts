@@ -13,7 +13,8 @@ import type { Dispatch, TopicSet } from './schema.ts'
 import type { Store } from './store.ts'
 import { newId, workspaceKeyOf } from './store.ts'
 import {
-  createTopicSet, getRouting, getTopicSet, rankMembers, setRouting, touchTopicSet, updateMember,
+  createTopicSet, getRouting, getTopicSet, rankMembers, recordBranchAcquisition, setRouting,
+  touchTopicSet, updateMember,
 } from './topicsets.ts'
 import {
   findVerifyTopicSet, matchTopicSetForTask, renderTopicSetConfirm, verifyTopicSetTitle,
@@ -27,8 +28,20 @@ import { syncDispatchTitle } from './session-title/durable.ts'
 import { applySessionTitle } from './session-title/gate.ts'
 import { dispatchSource } from './chat-card.ts'
 import { hubSelection, type ModelSelection } from './model.ts'
-import { defaultModelFor } from './model-defaults.ts'
+// R62: the single model-resolution entry + the branch guard.
+import {
+  ModelUnavailableError, agentCwdOf, describeSelection, ensureAgentModel, isModelUnavailable,
+  noModelMessage, resolveModelForSession, type ModelResolution,
+} from './model-resolve.ts'
 import { branchTagsFor, branchTitleFor } from './branch-meta.ts'
+// R63 (Q12-Q17): relevance-driven branch lifecycle (pure decision + bounded handoff).
+import {
+  candidateFactsFor, derivePurpose, evaluateReuse, renderAcquireNote, serializeDiagnostics,
+  type PurposeProfile, type ReuseDiagnostics,
+} from './branch-purpose.ts'
+import {
+  buildHandoffSummary, latestDeliveredContextChars, renderHandoffBlock, type HandoffSummary,
+} from './branch-handoff.ts'
 import { groupComplete, groupEpisodeSummaries, groupRelayExists, groupRelayText, newGroupId } from './group.ts'
 import { attachBranchToWorkspace } from './workspace.ts'
 import { noteTopicSetActivated } from './topic-shape.ts'
@@ -37,6 +50,11 @@ import { buildDispatchScript } from './script-delegation.ts'
 import { isOpenDispatch } from './hub-branches.ts'
 import { recordHubSession, resolveRole } from './role.ts'
 import { DISPATCH_NEXT_ACTION } from './round-end.ts'
+import { reportBranchFailure, type ObserveDeps } from './observe.ts'
+import {
+  branchErrorPatch, classifyBranchError, extractBranchError, groupStopBlock, type BranchErrorInfo,
+} from './model-errors.ts'
+import { openModelBlockingQuestion } from './questions.ts'
 
 export interface DispatchConfig {
   enabled: boolean
@@ -49,6 +67,75 @@ export interface DispatchDeps {
   logger: { warn: (msg: string) => void; info: (msg: string) => void }
   /** R24 test seam: host message factory (默认经 host 锚加载 @deepseek-ai/dsh-llm)。 */
   createMessage?: typeof CreateUserMessage
+}
+
+/** R63: per-group acquisition counts for the group receipt (hub-visible). */
+function renderGroupAcquireSummary(
+  store: Store,
+  receipts: Array<{ result: DispatchResult }>,
+): string {
+  const counts = { reused: 0, continued: 0, new: 0, forked: 0 }
+  let unknown = 0
+  for (const row of receipts) {
+    const dispatchId = row.result.dispatchId
+    if (!dispatchId) {
+      unknown += 1
+      continue
+    }
+    const record = store.dispatches.get(dispatchId)
+    const action = record?.acquireAction
+    if (action === 'reused' || action === 'continued' || action === 'new' || action === 'forked') counts[action] += 1
+    else unknown += 1
+  }
+  const parts: string[] = []
+  if (counts.reused > 0) parts.push('自动复用 ' + counts.reused)
+  if (counts.continued > 0) parts.push('显式继续 ' + counts.continued)
+  if (counts.forked > 0) parts.push('fork ' + counts.forked)
+  if (counts.new > 0) parts.push('新建 ' + counts.new)
+  if (unknown > 0) parts.push('未获取分支 ' + unknown)
+  return parts.length > 0 ? '分支获取：' + parts.join(' / ') : '分支获取：见各任务结果'
+}
+
+/** R63: hub-visible note of the durable acquisition decision of one dispatch. */
+function acquireNoteFor(store: Store, dispatchId: string | undefined): string {
+  if (!dispatchId) return ''
+  const row = store.dispatches.get(dispatchId)
+  if (!row) return ''
+  const base = renderAcquireNote(row.acquireAction, row.acquireReason)
+  if (!base) return ''
+  // The tool output schema is a shared-file concern; the relevance numbers ride
+  // the human-readable receipt instead (machine data is on the dispatch row).
+  try {
+    const diagnostics = JSON.parse(String(row.acquireDiagnostics ?? '{}')) as {
+      candidatesConsidered?: number
+      topicTier?: string
+      continuityTier?: string
+      chosen?: { topic?: number; continuity?: number; reuseCount?: number }
+    }
+    const considered = Number(diagnostics.candidatesConsidered) || 0
+    if (considered === 0) return base
+    const chosen = diagnostics.chosen
+    if (chosen && typeof chosen.topic === 'number' && typeof chosen.continuity === 'number') {
+      return base + '（候选 ' + considered + ' · 主题 ' + chosen.topic.toFixed(2)
+        + ' / 连续 ' + chosen.continuity.toFixed(2) + ' · 复用 ' + (Number(chosen.reuseCount) || 0) + ' 次）'
+    }
+    const topic = String(diagnostics.topicTier ?? 'low')
+    const continuity = diagnostics.continuityTier ? ' / 连续 ' + String(diagnostics.continuityTier) : ''
+    return base + '（候选 ' + considered + ' · 主题 ' + topic + continuity + '）'
+  } catch {
+    return base
+  }
+}
+
+/** ObserveDeps view for the failure relay (no settle loop is started). */
+function observeDepsFor(deps: DispatchDeps): ObserveDeps {
+  return {
+    ctx: deps.ctx,
+    store: deps.store,
+    logger: deps.logger,
+    config: { enabled: true, maxTokensPolicy: 'fail' },
+    ...(deps.createMessage ? { createMessage: deps.createMessage as never } : {}),
+  }
 }
 
 interface ToolExec {
@@ -74,8 +161,24 @@ export interface DispatchResult {
   candidates?: Array<{ id: string; title: string; score: number }>
   reason?: string
   /** R19 协同①: one row per task of a parallel group (receipts are observable). */
-  branches?: Array<{ branchSessionId?: string; task: string; status: 'dispatched' | 'error' | 'need-confirm' }>
+  branches?: Array<{ branchSessionId?: string; task: string; status: 'dispatched' | 'error' | 'need-confirm'; action?: AcquireActionCode }>
+  /**
+   * R63 (plan §10.5): STRUCTURED acquisition outcome of the dispatch. The reason
+   * text keeps its historical "action:reason" form for backward compatibility;
+   * the fields below make the same decision machine-readable without parsing it.
+   */
+  action?: AcquireActionCode
+  /** Present only when an existing branch was reused/continued. */
+  reused?: { branchSessionId: string; reuseCount: number; purposeMatch: boolean }
+  /** The two relevance dimensions are reported separately, never merged. */
+  dimensions?: { topicSimilarity: SimilarityTierCode; continuity: SimilarityTierCode }
+  candidatesConsidered?: number
+  rejected?: Array<{ branchSessionId: string; why: string }>
 }
+
+/** The acquisition actions a receipt can name (see branch-purpose.ts). */
+export type AcquireActionCode = 'reused' | 'continued' | 'new' | 'forked'
+type SimilarityTierCode = 'high' | 'mid' | 'low'
 
 /** Live branch registry: sessionId → AgentHandle-ish { agent, dispose }. */
 export interface BranchHandle {
@@ -95,16 +198,84 @@ async function messageFactory(): Promise<typeof CreateUserMessage> {
   return createMessage
 }
 
-/** Parse the "provider/model" text stored on a topic-set member. */
-export function parseMemberModel(raw: string | undefined): ModelSelection | undefined {
+/**
+ * Parse the "provider/model" text stored on a topic-set member, plus the optional
+ * R61 reasoning-effort field stored beside it. A member override must keep BOTH
+ * or a resumed branch silently falls back to the model's default effort.
+ */
+export function parseMemberModel(raw: string | undefined, reasoningEffort?: string): ModelSelection | undefined {
   if (!raw) return undefined
   const slash = raw.indexOf('/')
   if (slash <= 0 || slash === raw.length - 1) return undefined
-  return { provider: raw.slice(0, slash), model: raw.slice(slash + 1) }
+  return {
+    provider: raw.slice(0, slash),
+    model: raw.slice(slash + 1),
+    ...(reasoningEffort ? { reasoningEffort } : {}),
+  }
 }
 
 function agentCwd(agent: unknown): string | undefined {
   return (agent as { session?: { header?: { cwd?: string } } })?.session?.header?.cwd
+}
+
+/** R61: apply an explicit route to a live branch and persist the override. */
+async function applyBranchModelOverride(
+  ctx: Context,
+  store: Store,
+  topicSetId: string,
+  branchSessionId: string,
+  selection: ModelSelection,
+): Promise<void> {
+  try {
+    const agent = ctx.agents.get(branchSessionId as never)
+    agent?.model.select(selection as never)
+  } catch { /* a host-owned agent may not accept the selection; the wake still proceeds */ }
+  try {
+    await updateMember(store, topicSetId, branchSessionId, {
+      model: selection.provider + '/' + selection.model,
+      reasoningEffort: selection.reasoningEffort ?? '',
+      modelOverridden: true,
+    })
+  } catch { /* membership is best-effort */ }
+}
+
+/**
+ * R62: the branch guard used by every acquisition path.
+ *
+ * An agent that already records a route is kept as-is; a missing one is filled
+ * from the precedence chain and persisted; when NOTHING resolves the dispatch
+ * must fail BEFORE a turn starts — the host would otherwise fail that turn as
+ * UNKNOWN with no route (the very symptom this round removes).
+ */
+function ensureBranchAgent(
+  ctx: Context,
+  store: Store,
+  logger: { info: (msg: string) => void; warn: (msg: string) => void },
+  agent: unknown,
+  facts: {
+    topicSetDefault?: ModelSelection | undefined
+    memberOverride?: ModelSelection | undefined
+    explicit?: ModelSelection | undefined
+    hubModel?: ModelSelection | undefined
+    cwd?: string | undefined
+  },
+): void {
+  const ensured = ensureAgentModel(
+    { ctx, store },
+    {
+      agent,
+      kind: 'branch',
+      ...(facts.cwd ? { cwd: facts.cwd } : {}),
+      ...(facts.topicSetDefault ? { topicSetDefault: facts.topicSetDefault } : {}),
+      ...(facts.memberOverride ? { memberOverride: facts.memberOverride } : {}),
+      ...(facts.explicit ? { explicit: facts.explicit } : {}),
+      ...(facts.hubModel ? { hubSelection: facts.hubModel } : {}),
+    },
+  )
+  if (!ensured.ok) throw new ModelUnavailableError(ensured.message ?? noModelMessage('branch'))
+  if (ensured.action === 'applied' && ensured.selection) {
+    logger.info('supermemory: branch model ← ' + describeSelection(ensured.selection) + '（来源：' + String(ensured.source) + '）')
+  }
 }
 
 /**
@@ -286,6 +457,16 @@ export async function runDispatch(
     forceNewTopicSet?: boolean
     /** R23: 'verify' routes the dispatch into the workspace's 「<目录名> · 验证」 set. */
     kind?: 'verify'
+    /**
+     * R63 (Q12-Q17): explicit duty declaration. Not exposed as a tool parameter
+     * yet (tools.ts is a shared file); the integration list in the R63 report
+     * adds memory_dispatch.purpose, which runDispatch already accepts.
+     */
+    purpose?: string
+    /** R61: explicit route for a redispatch/continuation (internal; not a tool param). */
+    model?: ModelSelection
+    /** R61: internal continuation bypasses the pending-model-question gate. */
+    bypassModelBlock?: boolean
   },
   exec: ToolExec,
 ): Promise<DispatchResult> {
@@ -296,6 +477,20 @@ export async function runDispatch(
     return { status: 'error', message: '无法确定中枢会话或工作区（agent 会话缺少 cwd），已拒绝派发。' }
   }
   const workspaceKey = workspaceKeyOf(cwd)
+  // R61: a pending blocking model/quota decision stops NEW dispatches. The
+  // error relay + question already reached the hub; silently dispatching more
+  // work onto the same exhausted route is exactly what the user banned.
+  if (!args.bypassModelBlock) {
+    const pending = openModelBlockingQuestion(store, workspaceKey)
+    if (pending) {
+      return {
+        status: 'error',
+        message: '存在未裁决的模型/额度错误（问题 ' + pending.id + '，派发 ' + (pending.question.dispatchId ?? '?')
+          + '）。请先用 memory_questions 汇总询问用户；裁决后用 memory_resume 带 provider/model（可选 reasoningEffort）继续原分支，或明确停止后再派发。',
+        reason: 'model-blocked',
+      }
+    }
+  }
 
   // ---- resolve the task text first: an empty task must never create a set ----
   const firstTask = (args.task ?? args.tasks?.[0] ?? '').trim()
@@ -405,12 +600,34 @@ export async function runDispatch(
     const groupMode: 'auto' | 'fork' | 'new' = mode === 'fork' ? 'fork' : mode === 'new' ? 'new' : 'auto'
     const claimed = new Set<string>()
     const receipts: Array<{ task: string; result: DispatchResult }> = []
+    // R61: a deterministic model/quota error stops further members of THIS
+    // group. Remaining tasks are recorded as explicitly skipped members so the
+    // single group relay still accounts for every task honestly.
+    let blocked: { category: string; message: string; source: string } | undefined
     for (const task of tasks) {
       let result: DispatchResult
+      if (blocked) {
+        const skippedId = await recordGroupBlocked(deps, {
+          topicSetId, task, hubSessionId, groupId,
+          category: blocked.category,
+          message: blocked.message,
+          source: blocked.source,
+        })
+        receipts.push({
+          task,
+          result: {
+            status: 'error', dispatchId: skippedId, groupId, topicSetId,
+            message: '未派发：并行组前序成员发生确定性模型错误，等待用户裁决。',
+          },
+        })
+        continue
+      }
       try {
         result = await dispatchOne(deps, {
           topicSetId, topicSet, task, cwd, hubSessionId, hubModel, composition, capabilities,
           mode: groupMode, kind: args.kind, groupId, excludeBranches: claimed,
+          ...(args.purpose ? { purpose: args.purpose } : {}),
+          ...(args.model ? { modelOverride: args.model } : {}),
         })
       } catch (error) {
         // One task must not abort the group: record it as a failed member so
@@ -424,6 +641,11 @@ export async function runDispatch(
         }
       }
       if (result.branchSessionId) claimed.add(result.branchSessionId)
+      // A pre-start/wake failure already recorded its error fields; stop the
+      // rest of the group when it is deterministic.
+      const row = result.dispatchId ? store.dispatches.get(result.dispatchId) : undefined
+      const block = row ? groupStopBlock(row) : undefined
+      if (block) blocked = { ...block, source: String(result.dispatchId) }
       receipts.push({ task, result })
     }
     const ok = receipts.filter((row) => row.result.status === 'dispatched').length
@@ -439,9 +661,12 @@ export async function runDispatch(
         ...(row.result.branchSessionId ? { branchSessionId: row.result.branchSessionId } : {}),
         task: row.task,
         status: row.result.status,
+        // R63: each group member names how its branch was acquired.
+        ...(row.result.action ? { action: row.result.action } : {}),
       })),
       message: ok > 0
-        ? `已派发 ${ok}/${tasks.length} 个分支任务（组 ${groupId}，每个任务独占一个分支并行执行）；`
+        ? `已派发 ${ok}/${tasks.length} 个分支任务（组 ${groupId}，每个任务独占一个分支并行执行；`
+          + renderGroupAcquireSummary(store, receipts) + '）；'
           + '全部到达终态后只回送一次汇总，失败成员会单独标注。'
           + (topicSetSource === 'explicit' || topicSetSource === 'sticky'
             ? ''
@@ -452,13 +677,22 @@ export async function runDispatch(
 
   const task = firstTask
   if (!task) return { status: 'error', message: 'task 不能为空。' }
-  const one = await dispatchOne(deps, { topicSetId, topicSet, task, cwd, hubSessionId, hubModel, composition, capabilities, mode, kind: args.kind })
+  const one = await dispatchOne(deps, {
+    topicSetId, topicSet, task, cwd, hubSessionId, hubModel, composition, capabilities, mode, kind: args.kind,
+    ...(args.purpose ? { purpose: args.purpose } : {}),
+    ...(args.model ? { modelOverride: args.model } : {}),
+  })
+  // R63: the receipt explains WHY the branch was reused or created.
+  const acquireNote = acquireNoteFor(store, one.dispatchId)
   if (one.status === 'dispatched' && topicSetSource !== 'explicit' && topicSetSource !== 'sticky') {
     // R23: the receipt names the set it landed in, so the hub can relay it.
     const how = topicSetSource === 'reused' ? '复用'
       : topicSetSource === 'verify' ? '验证集'
         : topicSetSource === 'force-new' ? '强制新建' : '自动新建'
-    return { ...one, message: `已派发到分支 ${one.branchSessionId ?? ''}（${how}话题集『${topicSet.title}』）；完成后结果会主动送回本会话。` }
+    return { ...one, message: `已派发到分支 ${one.branchSessionId ?? ''}（${how}话题集『${topicSet.title}』）${acquireNote}；完成后结果会主动送回本会话。` }
+  }
+  if (one.status === 'dispatched' && acquireNote) {
+    return { ...one, message: `已派发到分支 ${one.branchSessionId ?? ''}${acquireNote}；完成后结果会主动送回本会话。` }
   }
   return one
 }
@@ -477,6 +711,7 @@ async function recordGroupFailure(
   // R30 需求④: even a failed member carries the branch title/tags mapping, so a
   // retry (or the panel's branch rows) keeps one identity vocabulary.
   const topicSet = deps.store.topicsets.get(input.topicSetId)
+  const info = classifyBranchError({ stage: 'group-member', extracted: extractBranchError(input.error) })
   try {
     await deps.store.dispatches.put(dispatchId, {
       topicSetId: input.topicSetId,
@@ -491,11 +726,62 @@ async function recordGroupFailure(
       tags: branchTagsFor({ topicTags: topicSet?.keywords, task: input.task }),
       // No capability was ever granted to a member that failed before acquisition.
       capability: '',
+      ...branchErrorPatch(info),
+      createdAt: now,
+      updatedAt: now,
+    })
+    const row = deps.store.dispatches.get(dispatchId)
+    if (row) await reportBranchFailure(observeDepsFor(deps), dispatchId, row, info, { deliver: true })
+  } catch (error) {
+    deps.logger.warn(`supermemory: group failure record failed: ${String(error).slice(0, 160)}`)
+  }
+  return dispatchId
+}
+
+/**
+ * R61: record a group task that was NOT dispatched because an earlier member
+ * hit a deterministic model/quota error. It is terminal so the single group
+ * relay still accounts for every task; the real error stays on the source row.
+ */
+async function recordGroupBlocked(
+  deps: DispatchDeps,
+  input: {
+    topicSetId: string
+    task: string
+    hubSessionId: string
+    groupId: string
+    category: string
+    message: string
+    source: string
+  },
+): Promise<string> {
+  const dispatchId = newId('dsp')
+  const now = Date.now()
+  const topicSet = deps.store.topicsets.get(input.topicSetId)
+  const reason = '前序成员 ' + input.source + ' 发生确定性模型错误（' + input.category + '）；未派发本任务。'
+  try {
+    await deps.store.dispatches.put(dispatchId, {
+      topicSetId: input.topicSetId,
+      groupId: input.groupId,
+      branchSessionId: '',
+      task: input.task,
+      hubSessionId: input.hubSessionId,
+      startSeq: 0,
+      status: 'failed',
+      turnEndReason: 'model-blocked',
+      title: branchTitleFor(input.task),
+      tags: branchTagsFor({ topicTags: topicSet?.keywords, task: input.task }),
+      capability: '',
+      errorStage: 'group-blocked',
+      errorCategory: input.category,
+      errorMessage: reason + (input.message ? ' 源错误：' + input.message : ''),
+      errorRetryable: false,
+      errorAt: now,
       createdAt: now,
       updatedAt: now,
     })
   } catch (error) {
-    deps.logger.warn(`supermemory: group failure record failed: ${String(error).slice(0, 160)}`)
+    deps.logger.warn(`supermemory: group blocked record failed: ${String(error).slice(0, 160)}`)
   }
   return dispatchId
 }
@@ -516,15 +802,29 @@ async function dispatchOne(
     mode: 'auto' | 'continue' | 'fork' | 'new'
     /** R23: the dispatch's nature ('verify' rides the branch tags). */
     kind?: 'verify'
+    /** R63: explicit duty declaration (integration: memory_dispatch.purpose). */
+    purpose?: string
     groupId?: string
     /** R19 协同①: branches already claimed by this group (never reuse them). */
     excludeBranches?: Set<string>
+    /** R61: explicit route for a user-decided continuation. */
+    modelOverride?: ModelSelection
   },
 ): Promise<DispatchResult> {
   const { ctx, store, logger } = deps
   // `kind: taskKind` — the function's own `kind` below is the acquisition kind
   // ('root' | 'fork'); the input's is the dispatch nature ('verify').
-  const { topicSetId, topicSet, task, cwd, hubSessionId, hubModel, composition, capabilities, mode, kind: taskKind, groupId, excludeBranches } = input
+  const { topicSetId, topicSet, task, cwd, hubSessionId, hubModel, composition, capabilities, mode, kind: taskKind, groupId, excludeBranches, modelOverride, purpose: explicitPurpose } = input
+
+  // R63: derive the NEW task's duty BEFORE recording; the dispatch row carries
+  // it (panel/relay/next dispatches can read one durable vocabulary).
+  const taskPurpose = derivePurpose({
+    task,
+    ...(taskKind ? { kind: taskKind } : {}),
+    capability: capabilities.profile,
+    topicTags: topicSet.keywords,
+    ...(explicitPurpose ? { explicit: explicitPurpose } : {}),
+  })
 
   const dispatchId = newId('dsp')
   const now = Date.now()
@@ -545,6 +845,13 @@ async function dispatchOne(
     // R33 需求⑦: the granted capability rides the dispatch row so a relay card
     // can name it without reverse-engineering the tag snapshot.
     capability: capabilities.profile,
+    // R63: the task's duty + how the branch was acquired (filled after acquire).
+    purpose: taskPurpose.label,
+    purposeKey: taskPurpose.key,
+    purposeKind: taskPurpose.kind,
+    // R61: trace the requested route on the dispatch row (optional fields).
+    ...(modelOverride ? { model: modelOverride.provider + '/' + modelOverride.model } : {}),
+    ...(modelOverride?.reasoningEffort ? { reasoningEffort: modelOverride.reasoningEffort } : {}),
     createdAt: now,
     updatedAt: now,
   }
@@ -558,21 +865,59 @@ async function dispatchOne(
     source: 'dispatch',
   })
 
-  // ---- acquire the branch ----
+  // ---- acquire the branch (R63: relevance-driven decision) ----
   let branchSessionId: string
   let handle: BranchHandle | undefined
   let kind: 'root' | 'fork' = 'root'
+  let acquisition: AcquisitionOutcome | undefined
   try {
     const acquired = await acquireBranch(deps, {
-      topicSetId, topicSet, task, cwd, mode, hubModel, composition, capabilities,
+      topicSetId, topicSet, task, cwd, mode, hubModel, composition, capabilities, taskPurpose,
       ...(excludeBranches && excludeBranches.size > 0 ? { exclude: excludeBranches } : {}),
+      ...(modelOverride ? { modelOverride } : {}),
     })
+    acquisition = acquired
     branchSessionId = acquired.sessionId
     handle = acquired.handle
     kind = acquired.kind
   } catch (error) {
-    await store.dispatches.update(dispatchId, (r) => ({ ...r, status: 'failed', updatedAt: Date.now() }))
-    return { status: 'error', dispatchId, ...(groupId ? { groupId } : {}), message: `分支获取失败：${String(error).slice(0, 200)}` }
+    // R61: a pre-branch failure must still reach the hub with the REAL error
+    // (provider/model unknown here, but code/message/stage are known) and a
+    // blocking question when it is deterministic.
+    // R62: "no provider/model" is a deterministic ROUTE problem, not an unknown
+    // failure — report it as model-route with the actionable message so the hub
+    // raises the right blocking question instead of relaying UNKNOWN.
+    const route = resolveModelForSession(
+      { ctx, store },
+      {
+        explicit: modelOverride,
+        ...(topicSet.defaultModel ? { topicSetDefault: topicSet.defaultModel } : {}),
+        kind: 'branch',
+        workspaceKey: workspaceKeyOf(cwd),
+        ...(hubModel ? { hubSelection: hubModel } : {}),
+      },
+    )
+    const info: BranchErrorInfo = isModelUnavailable(error)
+      ? {
+          stage: 'branch-acquire',
+          category: 'model-route',
+          code: 'MODEL_UNAVAILABLE',
+          message: String((error as Error).message ?? error).slice(0, 2000),
+          retryable: false,
+          deterministic: true,
+          action: 'ask-user',
+          ...(route.selection ? { provider: route.selection.provider, model: route.selection.model } : {}),
+        }
+      : classifyBranchError({ stage: 'branch-acquire', extracted: extractBranchError(error) })
+    const failedRecord: Dispatch = { ...record, status: 'failed', ...branchErrorPatch(info), updatedAt: Date.now() }
+    await store.dispatches.update(dispatchId, (r) => ({ ...r, status: 'failed', ...branchErrorPatch(info), updatedAt: Date.now() }))
+    await reportBranchFailure(observeDepsFor(deps), dispatchId, failedRecord, info, { deliver: true })
+    return {
+      status: 'error',
+      dispatchId,
+      ...(groupId ? { groupId } : {}),
+      message: isModelUnavailable(error) ? String((error as Error).message ?? error) : `分支获取失败：${String(error).slice(0, 200)}`,
+    }
   }
 
   await store.dispatches.update(dispatchId, (r) => ({
@@ -581,8 +926,24 @@ async function dispatchOne(
     // §2.2: startSeq is the BRANCH log position this dispatch's input starts from
     startSeq: (ctx.sessions.get(branchSessionId as never) as { seq?: number } | undefined)?.seq ?? 0,
     status: 'dispatched',
+    // R63: the acquisition outcome + bounded relevance diagnostics (durable).
+    ...(acquisition
+      ? {
+          purpose: acquisition.taskPurpose.label,
+          purposeKey: acquisition.taskPurpose.key,
+          purposeKind: acquisition.taskPurpose.kind,
+          acquireAction: acquisition.action,
+          acquireReason: acquisition.reason,
+          acquireDiagnostics: serializeDiagnostics(acquisition.diagnostics),
+          ...(acquisition.handoff ? { handoff: acquisition.handoff.text.slice(0, 600) } : {}),
+        }
+      : {}),
     updatedAt: Date.now(),
   }))
+  if (acquisition) {
+    logger.info('supermemory: dispatch ' + dispatchId + ' branch acquire ' + acquisition.action
+      + ':' + acquisition.reason + ' → ' + branchSessionId)
+  }
 
   // ---- membership + naming + workspace visibility ----
   // Bookkeeping only: a failed member write must not lose the dispatch that is
@@ -609,6 +970,29 @@ async function dispatchOne(
   } catch (error) {
     logger.warn(`supermemory: branch naming failed for ${branchSessionId}: ${String(error).slice(0, 160)}`)
   }
+  // R63: member bookkeeping — a NEW/forked branch stamps its stable purpose;
+  // a reused branch keeps the established duty (backfill only). The reuse counter
+  // is OBSERVATION ONLY (Q15 final decision: never a gate, no cap).
+  if (acquisition) {
+    try {
+      const branchPurpose = acquisition.branchPurpose
+      await recordBranchAcquisition(store, topicSetId, branchSessionId, {
+        action: acquisition.action,
+        capability: capabilities.profile,
+        ...(acquisition.contextChars && acquisition.contextChars > 0 ? { contextChars: acquisition.contextChars } : {}),
+        purpose: {
+          purpose: branchPurpose.label,
+          purposeKey: branchPurpose.key,
+          purposeKind: branchPurpose.kind,
+          purposeScope: branchPurpose.scope,
+          purposeDeliverable: branchPurpose.deliverable,
+        },
+        stampPurpose: acquisition.action === 'new' || acquisition.action === 'forked',
+      })
+    } catch (error) {
+      logger.warn('supermemory: branch purpose bookkeeping failed: ' + String(error).slice(0, 160))
+    }
+  }
   try {
     await attachBranchToWorkspace(ctx, branchSessionId, cwd, logger)
   } catch (error) {
@@ -632,6 +1016,9 @@ async function dispatchOne(
       // is relayed back to (the dispatch record's hubSessionId is the target).
       hubSessionId,
     })
+    // R63 (Q14): a NEW branch created for a related-but-different duty gets a
+    // bounded conclusion summary; a reused branch never inherits the log.
+    const handoffBlock = acquisition?.handoff ? renderHandoffBlock(acquisition.handoff) : ''
     // R32 需求③: the branch's first message keeps source.kind 'user' (R25 recency)
     // but carries the dispatch marker, so the plugin's client card can render it
     // as the SAME collapsible card as a hub→branch relay without losing the
@@ -641,8 +1028,9 @@ async function dispatchOne(
       content: [{
         type: 'text',
         text: groupId
-          ? `${script}\n\n本任务是并行组 ${groupId} 的一员：只负责这一个任务；全部成员到达终态后由中枢统一汇总，不要等待其他分支。`
-          : script,
+          ? script + (handoffBlock ? '\n\n' + handoffBlock : '')
+            + `\n\n本任务是并行组 ${groupId} 的一员：只负责这一个任务；全部成员到达终态后由中枢统一汇总，不要等待其他分支。`
+          : script + (handoffBlock ? '\n\n' + handoffBlock : ''),
       }],
       // R25: 派发输入以 kind 'user' 落账——宿主会话列表的 recency（lastPromptAt）
       // 只对 user/message 且 source.kind === 'user' 刷新，复用/续跑的分支因此能
@@ -674,7 +1062,17 @@ async function dispatchOne(
     logger.info(`supermemory: branch ${branchSessionId.slice(0, 20)} followup queued at seq ${String(seqBefore ?? 'unknown')}; observation settles the turn`)
   } catch (error) {
     logger.warn(`supermemory: branch followup threw: ${String(error).slice(0, 300)}`)
-    await store.dispatches.update(dispatchId, (r) => ({ ...r, status: 'failed', updatedAt: Date.now() }))
+    // R61: wake failures (quota/billing checked at wake time, bad route) are
+    // reported with the real error; the branch EXISTS, so a user-chosen model
+    // can continue it later via memory_resume.
+    const info = classifyBranchError({
+      stage: 'branch-wake',
+      extracted: extractBranchError(error),
+      ...(modelOverride ? { route: modelOverride } : {}),
+    })
+    const failedRecord: Dispatch = { ...record, branchSessionId, status: 'failed', ...branchErrorPatch(info), updatedAt: Date.now() }
+    await store.dispatches.update(dispatchId, (r) => ({ ...r, status: 'failed', ...branchErrorPatch(info), updatedAt: Date.now() }))
+    await reportBranchFailure(observeDepsFor(deps), dispatchId, failedRecord, info, { deliver: true })
     return { status: 'error', dispatchId, ...(groupId ? { groupId } : {}), branchSessionId, message: `分支唤醒失败：${String(error).slice(0, 200)}` }
   }
 
@@ -682,6 +1080,33 @@ async function dispatchOne(
   return {
     dispatchId, branchSessionId, status: 'dispatched', topicSetId,
     nextAction: DISPATCH_NEXT_ACTION,
+    // R63 (plan §10.5): the hub-visible, STRUCTURED acquisition outcome. The
+    // "action:reason" text stays for backward compatibility (existing receipts
+    // and the smoke contract already read it), while action/reused/dimensions/
+    // candidates let the hub explain WHY without parsing that string.
+    ...(acquisition ? {
+      action: acquisition.action,
+      reason: acquisition.action + ':' + acquisition.reason,
+      ...(acquisition.action === 'reused' || acquisition.action === 'continued'
+        ? {
+            reused: {
+              branchSessionId,
+              reuseCount: Number(acquisition.reuseCount) || 0,
+              purposeMatch: Boolean(acquisition.diagnostics.purposeMatch),
+            },
+          }
+        : {}),
+      ...(acquisition.diagnostics.topicTier && acquisition.diagnostics.continuityTier
+        ? {
+            dimensions: {
+              topicSimilarity: acquisition.diagnostics.topicTier,
+              continuity: acquisition.diagnostics.continuityTier,
+            },
+          }
+        : {}),
+      candidatesConsidered: acquisition.diagnostics.candidatesConsidered,
+      rejected: acquisition.diagnostics.rejected.slice(0, 8),
+    } : {}),
     ...(groupId ? { groupId } : {}),
   }
 }
@@ -737,16 +1162,69 @@ export function busyBranches(store: Store): Set<string> {
   return busy
 }
 
+/** One successful acquisition plus the R63 relevance decision it came from. */
+interface AcquisitionOutcome {
+  sessionId: string
+  handle?: BranchHandle
+  kind: 'root' | 'fork'
+  action: 'reused' | 'new' | 'forked' | 'continued'
+  reason: string
+  /** The NEW task's duty (written on the dispatch row). */
+  taskPurpose: PurposeProfile
+  /** The branch's stable duty (stamped on a new member, backfilled on reuse). */
+  branchPurpose: PurposeProfile
+  reuseCount?: number
+  diagnostics: ReuseDiagnostics
+  handoff?: HandoffSummary
+  /** Bounded context observation of the reused branch (chars, 0 = unknown). */
+  contextChars?: number
+}
+
+/** Re-scope a decision's diagnostics to the outcome that actually happened. */
+function decisionDiagnostics(diagnostics: ReuseDiagnostics, action: string, reason: string): ReuseDiagnostics {
+  return { ...diagnostics, action, reason }
+}
+
 /**
- * Branch acquisition order (§1.3): live handle → live registry agent → resume;
- * `fork` builds a seeded child from the parent's last completed turn.
- * Model resolution: topicset default → hub's current selection (so a branch
- * without a set default follows the hub) → deployment default.
+ * R63 (Q16): a LIVE branch keeps a host scope from its previous grant, so a
+ * reuse must re-apply the currently granted capability profile. Best-effort:
+ * an older host/fake context reports 'unsupported' and the script contract still
+ * states the boundary (never throws, never blocks the dispatch).
+ */
+function reapplyCapabilitiesForReuse(
+  ctx: Context,
+  agent: unknown,
+  capabilities: ResolvedCapability,
+  logger: { warn: (msg: string) => void; info?: (msg: string) => void },
+): void {
+  try {
+    const tools = (ctx as unknown as { tools?: unknown }).tools
+    const applied = applyCapabilities(tools, agent, capabilities, logger)
+    if (applied.status === 'applied' && applied.denied.length > 0) {
+      logger.info?.('supermemory: capability re-applied on live branch reuse ('
+        + capabilities.profile + ', ' + applied.denied.length + ' tools denied)')
+    } else if (applied.status === 'failed') {
+      logger.warn('supermemory: capability re-apply on live reuse failed: ' + String(applied.message ?? '').slice(0, 160))
+    }
+  } catch (error) {
+    logger.warn('supermemory: capability re-apply on live reuse threw: ' + String(error).slice(0, 160))
+  }
+}
+
+/**
+ * Branch acquisition order (R63): the pure reuse decision (branch-purpose.ts)
+ * decides WHICH branch, if any; this function only executes it.
  *
- * R19 协同①③: the plan above decides WHICH branches are eligible; this function
- * only executes it. `auto` therefore never forks (that split a set-owned branch
- * instead of continuing it) and never merges into a busy branch; only explicit
- * `continue` queues behind one.
+ *  - auto: hard gates (busy / health / capability / sealed / purpose) then a
+ *    same-duty continuation reuses; everything else creates a NEW branch with a
+ *    bounded handoff summary when the task was related but not a continuation.
+ *  - continue: explicit user intent bypasses the new-task gates (busy queues)
+ *    and tries the ranked candidates in order.
+ *  - fork: explicit prefix inheritance only; a failed fork falls back to NEW and
+ *    never silently merges the task into an unrelated idle branch.
+ *  - new: always a fresh branch.
+ *
+ * Model resolution and live/resume mechanics are unchanged from R62.
  */
 async function acquireBranch(
   deps: DispatchDeps,
@@ -759,90 +1237,260 @@ async function acquireBranch(
     hubModel?: ModelSelection
     composition: HubComposition
     capabilities: ResolvedCapability
+    /** R63: the new task's derived duty (purpose gate + scoring). */
+    taskPurpose: PurposeProfile
     /** R19 协同①: branches claimed by the current group (skip them). */
     exclude?: Set<string>
+    /** R61: explicit route (user-chosen continuation) wins over every default. */
+    modelOverride?: ModelSelection
   },
-): Promise<{ sessionId: string; handle?: BranchHandle; kind: 'root' | 'fork' }> {
+): Promise<AcquisitionOutcome> {
   const { ctx, store, logger } = deps
-  const { topicSetId, topicSet, task, cwd, mode, hubModel, composition, capabilities, exclude } = input
-  // R41 需求①b: branch default sits BETWEEN the topic-set default and the
-  // hub's current selection — an explicit per-set/per-branch override still wins.
-  const branchDefault = defaultModelFor(store, workspaceKeyOf(cwd), 'branch')
-  const agentOptions = topicSet.defaultModel ?? branchDefault ?? hubModel
-  const plan = branchCandidates(
-    topicSet, task, mode, busyBranches(store), exclude,
-    (sessionId) => resolveRole(store, { id: sessionId }).role === 'hub',
+  const { topicSetId, topicSet, task, cwd, mode, hubModel, composition, capabilities, taskPurpose, exclude, modelOverride } = input
+  // R62 (P0): ONE resolution entry for branches too. Explicit override >
+  // persisted member override (per candidate, below) > topic-set default >
+  // workspace branch default > the hub's current selection > the HOST default.
+  const workspaceKey = workspaceKeyOf(cwd)
+  const route = resolveModelForSession(
+    { ctx, store },
+    {
+      explicit: modelOverride,
+      ...(topicSet.defaultModel ? { topicSetDefault: topicSet.defaultModel } : {}),
+      kind: 'branch',
+      workspaceKey,
+      ...(hubModel ? { hubSelection: hubModel } : {}),
+    },
   )
-
-  // A fork needs a parent member. With an empty topic set (or no ranked member)
-  // there is nothing to fork from, so fall through to a fresh branch instead of
-  // dereferencing an absent member.
-  if (mode === 'fork' && plan.forkParent) {
-    const forked = await forkFromParent(ctx, plan.forkParent.sessionId, cwd, topicSet.defaultModel ?? branchDefault, composition, capabilities, logger)
-    if (forked) return { ...forked, kind: 'fork' as const }
+  const agentOptions = route.selection
+  const now = Date.now()
+  const busy = busyBranches(store)
+  const isHubMember = (sessionId: string): boolean => resolveRole(store, { id: sessionId }).role === 'hub'
+  const plan = branchCandidates(topicSet, task, mode, busy, exclude, isHubMember)
+  // R63: for an AUTO decision, busy members are excluded from acquisition by the
+  // pure plan but still participate in the DIAGNOSTICS — so the receipt can say
+  // "the related branch is busy" instead of a vague "no candidate". They are
+  // never eligible for reuse.
+  const busyDiagnostics = mode === 'auto'
+    ? topicSet.members.filter((member) => busy.has(member.sessionId)
+      && !(exclude?.has(member.sessionId) ?? false)
+      && !isHubMember(member.sessionId)
+      && !plan.candidates.some((candidate) => candidate.sessionId === member.sessionId))
+    : []
+  const candidates = [...plan.candidates, ...busyDiagnostics]
+    .map((member) => candidateFactsFor(store, topicSet, member, now))
+  const decision = evaluateReuse({
+    mode,
+    task,
+    taskPurpose,
+    requestedCapability: capabilities.profile,
+    topicSet,
+    now,
+  }, candidates)
+  logger.info('supermemory: branch acquire decision ' + decision.action + ':' + decision.reason
+    + ' (mode=' + mode + ', candidates=' + decision.diagnostics.candidatesConsidered
+    + ', eligible=' + decision.diagnostics.eligible + ')')
+  // R63 (Q17): age/context are OBSERVATIONS — warn, never gate.
+  const observed = decision.diagnostics.warnings.filter((warning) =>
+    warning !== 'health-unknown-legacy' && warning !== 'capability-unknown-legacy')
+  if (observed.length > 0) {
+    logger.warn('supermemory: branch reuse observation (non-blocking): ' + observed.join(', '))
   }
 
-  for (const target of plan.candidates) {
+  const createFresh = async (
+    action: 'new',
+    reason: string,
+    handoff?: HandoffSummary,
+  ): Promise<AcquisitionOutcome> => {
+    // R62: a fresh branch has NO recorded selection to fall back on — refuse the
+    // dispatch with the actionable reason instead of creating a bare agent.
+    if (!agentOptions) throw new ModelUnavailableError(noModelMessage('branch', '创建分支会话'))
+    const sessionId = newId('branch')
+    const handle = await ctx.agents.create({
+      sessionId: sessionId as never,
+      meta: { cwd, ...(composition.presetId ? { agentPreset: composition.presetId } : {}) },
+      setup: compositionSetup(ctx, composition, logger, capabilities),
+      agentOptions: { ...agentOptions },
+    })
+    // R62: persist the route so the branch survives a bare resume later.
+    ensureBranchAgent(ctx, store, logger, handle.agent, {
+      cwd,
+      ...(topicSet.defaultModel ? { topicSetDefault: topicSet.defaultModel } : {}),
+      ...(modelOverride ? { explicit: modelOverride } : {}),
+      ...(hubModel ? { hubModel } : {}),
+    })
+    const branch: BranchHandle = { agent: handle.agent, dispose: () => handle.dispose() }
+    branchHandles.set(sessionId, branch)
+    return {
+      sessionId,
+      handle: branch,
+      kind: 'root',
+      action,
+      reason,
+      taskPurpose,
+      branchPurpose: taskPurpose,
+      diagnostics: decisionDiagnostics(decision.diagnostics, action, reason),
+      ...(handoff ? { handoff } : {}),
+      contextChars: 0,
+    }
+  }
+
+  // ---- explicit fork: inherit a prefix, otherwise create (never merge) ----
+  if (mode === 'fork') {
+    if (plan.forkParent) {
+      const forked = await forkFromParent(ctx, store, plan.forkParent.sessionId, cwd, agentOptions, composition, capabilities, logger)
+      if (forked) {
+        return {
+          ...forked,
+          kind: 'fork',
+          action: 'forked',
+          reason: 'fork-explicit',
+          taskPurpose,
+          branchPurpose: taskPurpose,
+          diagnostics: decisionDiagnostics(decision.diagnostics, 'forked', 'fork-explicit'),
+          contextChars: 0,
+        }
+      }
+      return createFresh('new', 'fork-failed-new')
+    }
+    return createFresh('new', 'fork-no-parent')
+  }
+
+  // ---- existing-branch attempts (reuse / explicit continue) ----
+  const attemptOrder = mode === 'continue'
+    ? decision.order
+    : (decision.action === 'reuse' ? decision.reuseOrder : [])
+  for (const picked of attemptOrder) {
+    const target = picked.facts.member
+    const branchPurpose = picked.facts.purpose ?? taskPurpose
+    const contextChars = latestDeliveredContextChars(store, target.sessionId)
+    const action: 'reused' | 'continued' = mode === 'continue' ? 'continued' : 'reused'
+    const reason = decision.reason
     // live handle held by this plugin
     const held = branchHandles.get(target.sessionId)
-    if (held) return { sessionId: target.sessionId, handle: held, kind: target.kind }
-    // Live registry agent (e.g. the user opened this branch session in the
-    // GUI, or a topic-set session was created through the panel). It is
-    // host-owned, so it must be driven without being disposed — and the caller
-    // REQUIRES a handle: returning none made dispatchOne dereference undefined
-    // and fail the dispatch with a TypeError.
+    if (held) {
+      // R61: a user-chosen continuation must apply to a LIVE branch too.
+      if (modelOverride) await applyBranchModelOverride(ctx, store, topicSetId, target.sessionId, modelOverride)
+      // R62: self-heal a live branch that has no route (a pre-R62 branch), and
+      // refuse the dispatch when nothing resolves rather than waking it.
+      ensureBranchAgent(ctx, store, logger, held.agent, {
+        cwd,
+        ...(topicSet.defaultModel ? { topicSetDefault: topicSet.defaultModel } : {}),
+        ...(modelOverride ? { explicit: modelOverride } : {}),
+        ...(hubModel ? { hubModel } : {}),
+      })
+      // R63 (Q16): re-apply the granted profile on LIVE reuse.
+      reapplyCapabilitiesForReuse(ctx, held.agent, capabilities, logger)
+      return {
+        sessionId: target.sessionId,
+        handle: held,
+        kind: target.kind,
+        action,
+        reason,
+        taskPurpose,
+        branchPurpose,
+        reuseCount: Number(target.reuseCount) || 0,
+        diagnostics: decisionDiagnostics(decision.diagnostics, action, reason),
+        contextChars,
+      }
+    }
+    // Live registry agent (e.g. the user opened this branch session in the GUI,
+    // or a topic-set session was created through the panel). Host-owned: driven
+    // without being disposed, and the caller requires a handle.
     const live = ctx.agents.get(target.sessionId as never)
     if (live) {
+      if (modelOverride) await applyBranchModelOverride(ctx, store, topicSetId, target.sessionId, modelOverride)
+      ensureBranchAgent(ctx, store, logger, live, {
+        cwd,
+        ...(topicSet.defaultModel ? { topicSetDefault: topicSet.defaultModel } : {}),
+        ...(modelOverride ? { explicit: modelOverride } : {}),
+        ...(hubModel ? { hubModel } : {}),
+      })
+      // R63 (Q16): re-apply the granted profile on LIVE reuse.
+      reapplyCapabilitiesForReuse(ctx, live, capabilities, logger)
       await updateMember(store, topicSetId, target.sessionId, { status: 'live' })
       return {
         sessionId: target.sessionId,
         handle: { agent: live, dispose: async () => { /* host-owned: never disposed here */ } },
         kind: target.kind,
+        action,
+        reason,
+        taskPurpose,
+        branchPurpose,
+        reuseCount: Number(target.reuseCount) || 0,
+        diagnostics: decisionDiagnostics(decision.diagnostics, action, reason),
+        contextChars,
       }
     }
     // resume the persisted session
     try {
-      // A per-member model override (panel / `/memory model branch`) only exists
+      // A per-member model override (panel / /memory model branch) only exists
       // as durable text: it must WIN on resume, otherwise the recorded override
       // silently degrades to the topic-set default.
-      const memberModel = parseMemberModel(target.model)
-      const resumeOptions = memberModel ?? agentOptions
+      const memberModel = parseMemberModel(target.model, target.reasoningEffort)
+      // R62 precedence: explicit user override > persisted member override >
+      // topic-set/workspace/hub/host chain (the same resolver as creation).
+      const resumeOptions = memberModel
+        ? resolveModelForSession(
+            { ctx, store },
+            {
+              explicit: modelOverride,
+              memberOverride: memberModel,
+              ...(topicSet.defaultModel ? { topicSetDefault: topicSet.defaultModel } : {}),
+              kind: 'branch',
+              workspaceKey,
+              ...(hubModel ? { hubSelection: hubModel } : {}),
+            },
+          ).selection ?? memberModel
+        : agentOptions
       const handle = await ctx.agents.resume({
         resumeSessionId: target.sessionId as never,
         ...(resumeOptions ? { agentOptions: { ...resumeOptions } } : {}),
         setup: compositionSetup(ctx, composition, logger, capabilities),
       })
+      // R62: a resumed session may record no selection and get no default from
+      // its own log — persist one now, or fail before the wake starts.
+      ensureBranchAgent(ctx, store, logger, handle.agent, {
+        cwd,
+        ...(topicSet.defaultModel ? { topicSetDefault: topicSet.defaultModel } : {}),
+        ...(memberModel ? { memberOverride: memberModel } : {}),
+        ...(modelOverride ? { explicit: modelOverride } : {}),
+        ...(hubModel ? { hubModel } : {}),
+      })
       const branch: BranchHandle = { agent: handle.agent, dispose: () => handle.dispose() }
       branchHandles.set(target.sessionId, branch)
       await updateMember(store, topicSetId, target.sessionId, { status: 'live' })
-      return { sessionId: target.sessionId, handle: branch, kind: target.kind }
+      return {
+        sessionId: target.sessionId,
+        handle: branch,
+        kind: target.kind,
+        action,
+        reason,
+        taskPurpose,
+        branchPurpose,
+        reuseCount: Number(target.reuseCount) || 0,
+        diagnostics: decisionDiagnostics(decision.diagnostics, action, reason),
+        contextChars,
+      }
     } catch (error) {
-      logger.warn(`supermemory: resume ${target.sessionId} failed: ${String(error).slice(0, 160)}`)
-      // try the next candidate: one unreadable persisted branch must not turn
-      // a reusable-work dispatch into a brand-new branch if a sibling is idle.
+      logger.warn('supermemory: resume ' + target.sessionId + ' failed: ' + String(error).slice(0, 160))
+      // try the next candidate: one unreadable persisted branch must not turn a
+      // reusable-work dispatch into a brand-new branch if a sibling is idle.
     }
   }
 
-  // fresh session: the hub's preset is named in the header (a creation fact)
-  // and mounted during setup, so the branch composes the same tool set.
-  const sessionId = newId('branch')
-  const handle = await ctx.agents.create({
-    sessionId: sessionId as never,
-    meta: { cwd, ...(composition.presetId ? { agentPreset: composition.presetId } : {}) },
-    setup: compositionSetup(ctx, composition, logger, capabilities),
-    ...(agentOptions ? { agentOptions: { ...agentOptions } } : {}),
-  })
-  const branch: BranchHandle = { agent: handle.agent, dispose: () => handle.dispose() }
-  branchHandles.set(sessionId, branch)
-  return { sessionId, handle: branch, kind: 'root' as const }
+  // A related-but-not-continuable task gets a bounded conclusion summary.
+  const handoff = decision.handoffFrom ? buildHandoffSummary(store, decision.handoffFrom) : undefined
+  const reason = attemptOrder.length > 0 ? 'resume-failed-new' : decision.reason
+  return createFresh('new', reason, handoff)
 }
 
 /** Fork a seeded child from the parent's last completed-turn prefix (§1.3). */
 async function forkFromParent(
   ctx: Context,
+  store: Store,
   parentSessionId: string,
   cwd: string,
-  defaultModel: TopicSet['defaultModel'],
+  route: ModelSelection | undefined,
   composition: HubComposition,
   capabilities: ResolvedCapability,
   logger: { warn: (msg: string) => void },
@@ -880,8 +1528,24 @@ async function forkFromParent(
         ...(composition.presetId ? { agentPreset: composition.presetId } : {}),
       },
       setup: compositionSetup(ctx, composition, logger, capabilities),
-      ...(defaultModel ? { agentOptions: { ...defaultModel } } : {}),
+      ...(route ? { agentOptions: { ...route } } : {}),
     })
+    // R62: keep a route the seed already recorded; otherwise persist the resolved
+    // one. No route at all → the caller falls back to a fresh branch, which then
+    // refuses with the actionable message (never a bare agent).
+    const ensured = ensureAgentModel(
+      { ctx, store },
+      {
+        agent: created.agent,
+        kind: 'branch',
+        cwd,
+        ...(route ? { explicit: route } : {}),
+      },
+    )
+    if (!ensured.ok) {
+      logger.warn('supermemory: fork ' + sessionId + ' has no usable model: ' + String(ensured.message))
+      return undefined
+    }
     const branch: BranchHandle = { agent: created.agent, dispose: () => created.dispose() }
     branchHandles.set(sessionId, branch)
     return { sessionId, handle: branch }

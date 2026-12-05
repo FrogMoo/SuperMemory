@@ -135,7 +135,7 @@ export async function updateMember(
   store: Store,
   topicSetId: string,
   sessionId: string,
-  patch: Partial<{ title: string; summary: string; status: 'live' | 'idle'; model: string; modelOverridden: boolean }>,
+  patch: Partial<{ title: string; summary: string; status: 'live' | 'idle'; model: string; reasoningEffort: string; modelOverridden: boolean }>,
 ): Promise<void> {
   await store.topicsets.update(topicSetId, (record) => ({
     ...record,
@@ -178,4 +178,143 @@ export function rankMembers(
     }
     return score(b) - score(a) || b.lastActiveAt - a.lastActiveAt
   })
+}
+
+// ---------------------------------------------------------------------------
+// R63 (Q12-Q17): branch purpose, reuse observation and explicit sealing.
+// Reuse COUNT is observation only (Q15 final decision: no gate, no cap).
+// ---------------------------------------------------------------------------
+
+/** The stable duty fields persisted on one topic-set member. */
+export interface BranchPurposeFields {
+  purpose: string
+  purposeKey: string
+  purposeKind: string
+  purposeScope: string[]
+  purposeDeliverable: string
+}
+
+/** One acquisition outcome recorded on the owning member (purpose + counters). */
+export interface BranchAcquisitionRecord {
+  action: 'reused' | 'new' | 'forked' | 'continued'
+  /** Capability profile granted to the branch (drift detection). */
+  capability?: string
+  /** Bounded context observation (chars of the latest delivered episode). */
+  contextChars?: number
+  /**
+   * The duty to persist. NEW/forked branches stamp it; a reused branch keeps its
+   * established purpose and only backfills when it has none (stability, Q12).
+   */
+  purpose?: BranchPurposeFields
+  /** Force the stamp even on reuse (explicit purpose change; default false). */
+  stampPurpose?: boolean
+}
+
+function isReuseAction(action: BranchAcquisitionRecord['action']): boolean {
+  return action === 'reused' || action === 'continued'
+}
+
+/**
+ * Record one acquisition on the member row: last activity, granted capability,
+ * reuse counter (observation only), and the purpose (new = stamp, reused =
+ * backfill only). Best-effort: a missing set/member never fails a dispatch.
+ */
+export async function recordBranchAcquisition(
+  store: Store,
+  topicSetId: string,
+  sessionId: string,
+  input: BranchAcquisitionRecord,
+): Promise<boolean> {
+  const record = store.topicsets.get(topicSetId)
+  if (!record || !record.members.some((member) => member.sessionId === sessionId)) return false
+  const now = Date.now()
+  try {
+    await store.topicsets.update(topicSetId, (row) => ({
+      ...row,
+      members: row.members.map((member) => {
+        if (member.sessionId !== sessionId) return member
+        const stampPurpose = input.purpose !== undefined
+          && (input.stampPurpose === true || !String(member.purpose ?? '').trim())
+        return {
+          ...member,
+          lastActiveAt: now,
+          lastAcquireAt: now,
+          status: 'live',
+          ...(input.capability ? { capability: input.capability } : {}),
+          ...(typeof input.contextChars === 'number' && input.contextChars > 0 ? { lastContextChars: input.contextChars } : {}),
+          reuseCount: (Number(member.reuseCount) || 0) + (isReuseAction(input.action) ? 1 : 0),
+          ...(stampPurpose && input.purpose
+            ? {
+                purpose: input.purpose.purpose,
+                purposeKey: input.purpose.purposeKey,
+                purposeKind: input.purpose.purposeKind,
+                purposeScope: [...input.purpose.purposeScope],
+                purposeDeliverable: input.purpose.purposeDeliverable,
+                purposeUpdatedAt: now,
+              }
+            : {}),
+        }
+      }),
+      updatedAt: now,
+    }))
+    return true
+  } catch {
+    return false
+  }
+}
+
+/** Explicit human seal (Q15: preserved, but NEVER triggered by a reuse count). */
+export async function sealBranch(
+  store: Store,
+  topicSetId: string,
+  sessionId: string,
+  reason = '',
+): Promise<boolean> {
+  const record = store.topicsets.get(topicSetId)
+  if (!record || !record.members.some((member) => member.sessionId === sessionId)) return false
+  const now = Date.now()
+  try {
+    await store.topicsets.update(topicSetId, (row) => ({
+      ...row,
+      members: row.members.map((member) => (member.sessionId === sessionId
+        ? { ...member, sealed: true, sealReason: String(reason ?? '').slice(0, 200), sealedAt: now }
+        : member)),
+      updatedAt: now,
+    }))
+    return true
+  } catch {
+    return false
+  }
+}
+
+/** Remove an explicit seal (the human decision remains reversible). */
+export async function unsealBranch(
+  store: Store,
+  topicSetId: string,
+  sessionId: string,
+): Promise<boolean> {
+  const record = store.topicsets.get(topicSetId)
+  if (!record || !record.members.some((member) => member.sessionId === sessionId)) return false
+  const now = Date.now()
+  try {
+    await store.topicsets.update(topicSetId, (row) => ({
+      ...row,
+      members: row.members.map((member) => (member.sessionId === sessionId
+        ? { ...member, sealed: false, sealReason: '', sealedAt: undefined }
+        : member)),
+      updatedAt: now,
+    }))
+    return true
+  } catch {
+    return false
+  }
+}
+
+/** Read one member row (panel/tests; no host dependency). */
+export function branchMemberOf(
+  store: Store,
+  topicSetId: string,
+  sessionId: string,
+): TopicSet['members'][number] | undefined {
+  return store.topicsets.get(topicSetId)?.members.find((member) => member.sessionId === sessionId)
 }

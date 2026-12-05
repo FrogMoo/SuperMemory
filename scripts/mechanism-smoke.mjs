@@ -1872,7 +1872,8 @@ const fakeCtx = (services) => ({
 
 // ---- R59-10: the panel create path writes through the same gate ----
 {
-  const services = { typert: { register: () => () => {} } }
+  // R62: the deployment default now carries a new hub (no bare agent).
+  const services = { typert: { register: () => () => {} }, agentDefaultModel: { currentSelection: () => ({ provider: 'host', model: 'host-default' }) } }
   const titles = new Map()
   const sessions = new Map()
   const titleService = {
@@ -2027,6 +2028,25 @@ const serviceCtx = (services = {}) => ({
   sessionTitle: services.sessionTitle,
 })
 
+/**
+ * R62: a host-agent stub carrying the real model knob surface
+ * (`model.current()` / `model.select()`, see @deepseek-ai/dsh-agent).
+ * `selects` records every call so a test can prove when the plugin wrote a
+ * route — and, more importantly, when it did NOT (a user's model is never
+ * overwritten).
+ */
+const modelAgent = (sessionId, initial) => {
+  const state = { current: initial, selects: [] }
+  return {
+    session: { id: sessionId },
+    state,
+    model: {
+      current: () => state.current,
+      select: (selection) => { state.selects.push({ ...selection }); state.current = { ...selection } },
+    },
+  }
+}
+
 {
   const created = []
   const applied = []
@@ -2081,12 +2101,22 @@ const serviceCtx = (services = {}) => ({
   // R41 需求①b/③a through the REAL panel service: persisted defaults are used
   // by a new hub (explicit composer choice wins), and the title is the work.
   const created = []
+  const createdAgents = []
   const titles = new Map()
   const services = {
     agents: {
-      create: async (options) => { created.push(options); return { agent: { session: { id: options.sessionId } } } },
+      create: async (options) => {
+        created.push(options)
+        const agent = modelAgent(options.sessionId)
+        createdAgents.push(agent)
+        return { agent }
+      },
       get: (id) => ({ id, session: { id } }),
     },
+    // R62: the DEPLOYMENT default. Its absence used to be the bug (the plugin
+    // passed no options and created a bare agent); now it is the final fallback
+    // that rides the creation options AND is persisted on the session.
+    agentDefaultModel: { currentSelection: () => ({ provider: 'host', model: 'host-default' }) },
     sessionTitle: {
       get: (session) => ({ title: titles.get(session.id) ?? '' }),
       rename: (session, text) => { titles.set(session.id, text) },
@@ -2117,9 +2147,301 @@ const serviceCtx = (services = {}) => ({
   await service.setModelDefaults(cwd, { reset: true })
   assert.equal(service.getModelDefaults(cwd).source, 'default', 'reset drops the row')
   await service.createHubSession(cwd, {}, '')
-  assert.ok(!created.at(-1).agentOptions, 'after reset the host default applies (no forced model)')
+  // R62: the OLD assertion here pinned the defect itself ("after reset the host
+  // default applies (no forced model)" = expect NO agentOptions = a bare agent).
+  // The host default must now ride the creation options AND be persisted.
+  assert.deepEqual(created.at(-1).agentOptions, { provider: 'host', model: 'host-default' },
+    'R62: after reset the HOST default rides the creation options (never a bare agent)')
+  assert.deepEqual(createdAgents.at(-1).state.selects, [{ provider: 'host', model: 'host-default' }],
+    'R62: the host default is persisted as a durable model/selection')
+  assert.deepEqual(createdAgents.at(-1).state.current, { provider: 'host', model: 'host-default' },
+    'R62: the session now records the route (survives a restart)')
   assert.equal(titles.get(created.at(-1).sessionId), 'ws-r41-defaults · 新会话', 'R43: no content = 「<工作区名> · 新会话」, never a bare name')
-  ok('R41-3 设置页签（真实服务）：默认模型按工作区保存/单项清空/reset；新建中枢用中枢默认且显式选择优先；标题取「<工作区名> · 首条消息」/无内容=工作区+新会话')
+  ok('R41-3 设置页签（真实服务）：默认模型按工作区保存/单项清空/reset；新建中枢用中枢默认且显式选择优先；R62 宿主默认同时落 options 与 model/selection；标题取「<工作区名> · 首条消息」')
+}
+
+// ---- R62 需求①-⑦: 模型解析 / 持久化 / 全入口守卫（永不再创建"裸会话"）----
+// 根因：旧链路把"没有 model_defaults 行"当成"创建裸 agent"（无 AgentOptions、
+// 无 model/selection），宿主的 preStep 在第一轮抛
+// 「has no provider/model …」→ 用户看到 UNKNOWN。这里把优先级、持久化、守卫与
+// 旧会话懒修复全部钉住（fake agents 带真实的 current/select 语义）。
+{
+  const { resolveModelForSession, ensureAgentModel } = await import('../src/model-resolve.ts')
+  const { repairPluginHubModels } = await import('../src/hub-model-repair.ts')
+  const { runDispatch } = await import('../src/dispatch.ts')
+  const { workspaceKeyOf } = await import('../src/store.ts')
+
+  const hostDefault = { currentSelection: () => ({ provider: 'host', model: 'host-model', reasoningEffort: 'high' }) }
+  const ctxWithHost = { get: (name) => (name === 'agentDefaultModel' ? hostDefault : undefined) }
+  const emptyCtx = { get: () => undefined }
+  const blankHostCtx = { get: (name) => (name === 'agentDefaultModel' ? { currentSelection: () => ({ provider: '', model: '' }) } : undefined) }
+
+  // 1. 优先级：显式 > 分支覆盖 > 话题集 > 工作区 kind > 中枢当前 > 宿主
+  const wsStore = fakeStore({ modelDefaults: [['model-defaults-ws', {
+    workspaceKey: 'ws', hub: { provider: 'dw', model: 'hub-default' }, branch: { provider: 'dw', model: 'branch-default' }, updatedAt: 1,
+  }]] })
+  const hubAgent = modelAgent('hub-r62', { provider: 'hub', model: 'hub-route' })
+  const precedence = [
+    ['explicit', { explicit: { provider: 'e', model: 'm' } }, 'e/m'],
+    ['member', { memberOverride: { provider: 'mb', model: 'branch' } }, 'mb/branch'],
+    ['topic-set', { topicSetDefault: { provider: 'ts', model: 'def' } }, 'ts/def'],
+    ['workspace', {}, 'dw/branch-default'],
+  ]
+  for (const [source, extra, route] of precedence) {
+    const resolved = resolveModelForSession({ ctx: ctxWithHost, store: wsStore }, { kind: 'branch', workspaceKey: 'ws', hubAgent, ...extra })
+    assert.equal(resolved.source, source, 'R62 precedence picks ' + source)
+    assert.equal(resolved.selection.provider + '/' + resolved.selection.model, route, 'R62 precedence route for ' + source)
+  }
+  // The hub's current route is the 5th fallback: only when the workspace has no
+  // default (otherwise the workspace kind default deliberately wins).
+  const hubStep = resolveModelForSession({ ctx: ctxWithHost, store: fakeStore() }, { kind: 'branch', workspaceKey: 'ws', hubAgent })
+  assert.equal(hubStep.source, 'hub', 'R62 precedence picks the hub current route before the host')
+  assert.equal(hubStep.selection.provider + '/' + hubStep.selection.model, 'hub/hub-route')
+  // workspace kind matters: the hub default names hubs, the branch default branches
+  const hubKind = resolveModelForSession({ ctx: emptyCtx, store: wsStore }, { kind: 'hub', workspaceKey: 'ws' })
+  assert.equal(hubKind.selection.model, 'hub-default', 'R62: kind=hub reads the hub default')
+  // host fallback only when nothing else exists (and a blank host default is NONE)
+  assert.equal(resolveModelForSession({ ctx: ctxWithHost, store: fakeStore() }, { kind: 'branch', workspaceKey: 'none' }).source, 'host')
+  assert.deepEqual(
+    resolveModelForSession({ ctx: ctxWithHost, store: fakeStore() }, { kind: 'branch', workspaceKey: 'none' }).selection,
+    { provider: 'host', model: 'host-model', reasoningEffort: 'high' },
+    'R62: the complete selection (incl. reasoningEffort) is preserved')
+  assert.equal(resolveModelForSession({ ctx: emptyCtx, store: fakeStore() }, { kind: 'branch', workspaceKey: 'none' }).source, 'none')
+  assert.equal(resolveModelForSession({ ctx: blankHostCtx, store: fakeStore() }, { kind: 'branch', workspaceKey: 'none' }).source, 'none',
+    'R62: an empty host provider/model is NOT a route')
+  ok('R62-1 模型优先级：显式 > 分支覆盖 > 话题集 > 工作区 kind > 中枢当前 > 宿主；空宿主默认=无；reasoningEffort 完整保留')
+
+  // 2. ensureAgentModel：无模型→解析并持久化；已有→绝不覆盖；不可解析→清晰拒绝
+  const fresh = modelAgent('b1')
+  const applied = ensureAgentModel({ ctx: ctxWithHost, store: fakeStore() }, { agent: fresh, kind: 'branch', workspaceKey: 'none' })
+  assert.equal(applied.ok, true)
+  assert.equal(applied.action, 'applied')
+  assert.equal(applied.source, 'host')
+  assert.deepEqual(fresh.state.selects, [{ provider: 'host', model: 'host-model', reasoningEffort: 'high' }],
+    'R62: select() persisted the complete selection')
+  const again = ensureAgentModel({ ctx: ctxWithHost, store: fakeStore() }, { agent: fresh, kind: 'branch', workspaceKey: 'none' })
+  assert.equal(again.action, 'kept', 'R62: a second attach keeps the recorded route (idempotent)')
+
+  const chosen = modelAgent('b2', { provider: 'user', model: 'picked', reasoningEffort: 'low' })
+  const kept = ensureAgentModel({ ctx: ctxWithHost, store: fakeStore() }, { agent: chosen, kind: 'branch', workspaceKey: 'none' })
+  assert.equal(kept.action, 'kept')
+  assert.deepEqual(chosen.state.selects, [], 'R62: an existing user model is NEVER overwritten')
+
+  // same route (a creation-only fallback) → persisted, and the route is unchanged
+  const fallback = modelAgent('b3', { provider: 'host', model: 'host-model', reasoningEffort: 'high' })
+  const persisted = ensureAgentModel({ ctx: ctxWithHost, store: fakeStore() }, { agent: fallback, kind: 'branch', workspaceKey: 'none' })
+  assert.equal(persisted.action, 'kept', 'R62: an unchanged route is a keep, not a rewrite')
+  assert.equal(fallback.state.selects.length, 1, 'R62: the in-memory fallback becomes a durable selection')
+
+  const orphan = modelAgent('b4')
+  const refused = ensureAgentModel({ ctx: emptyCtx, store: fakeStore() }, { agent: orphan, kind: 'hub', workspaceKey: 'none' })
+  assert.equal(refused.ok, false)
+  assert.equal(refused.action, 'none')
+  assert.ok(refused.message.includes('没有可用模型'), 'R62: the refusal is explicit')
+  assert.ok(refused.message.includes('设置 → 默认模型'), 'R62: the refusal says where to fix it')
+  assert.equal(orphan.state.selects.length, 0, 'R62: no write when nothing resolves')
+
+  const readOnly = { session: { id: 'b5' }, model: { current: () => undefined, select: () => { throw new Error('read-only session') } } }
+  const writeFailed = ensureAgentModel({ ctx: ctxWithHost, store: fakeStore() }, { agent: readOnly, kind: 'hub', workspaceKey: 'none' })
+  assert.equal(writeFailed.ok, false)
+  assert.ok(writeFailed.message.includes('写入会话失败'), 'R62: a select() failure is diagnosable, not swallowed')
+
+  const noKnob = ensureAgentModel({ ctx: ctxWithHost, store: fakeStore() }, { agent: { session: { id: 'b6' } }, kind: 'hub' })
+  assert.equal(noKnob.ok, true)
+  assert.equal(noKnob.action, 'unsupported', 'R62: an older host without the model knob degrades, never throws')
+  ok('R62-2 守卫语义：无模型则解析并 select 持久化；已有/用户选择绝不覆盖；同路由补齐持久化；不可解析/写入失败都给出可操作错误；无 model 接口降级')
+
+  // 3. 创建入口：宿主默认 → options + model/selection；全空 → 拒绝且不创建
+  const created = []
+  const madeAgents = []
+  const services = {
+    agents: {
+      create: async (options) => {
+        created.push(options)
+        const agent = modelAgent(options.sessionId)
+        madeAgents.push(agent)
+        return { agent }
+      },
+      get: () => undefined,
+    },
+    sessions: { get: (id) => ({ id, append: () => {} }) },
+    workspaceRegistry: { resolveByPath: async () => ({ attachSession: async () => {} }) },
+    agentDefaultModel: hostDefault,
+  }
+  const svc = new SupermemoryPanelService(fakeStore(), serviceCtx(services))
+  const hub = await svc.createHubSession('F:\\ws-r62-panel', {}, '')
+  assert.equal(hub.status, 'ok', hub.message)
+  assert.deepEqual(created.at(-1).agentOptions, { provider: 'host', model: 'host-model', reasoningEffort: 'high' },
+    'R62: a new hub carries the host default in its agent options')
+  assert.deepEqual(madeAgents.at(-1).state.selects, [{ provider: 'host', model: 'host-model', reasoningEffort: 'high' }],
+    'R62: and records it as a durable selection')
+  assert.deepEqual(madeAgents.at(-1).state.current, { provider: 'host', model: 'host-model', reasoningEffort: 'high' })
+
+  let mustNotCreate = 0
+  const bareCtx = serviceCtx({
+    agents: { create: async () => { mustNotCreate += 1; throw new Error('must not create a bare session') }, get: () => undefined },
+    sessions: { get: () => undefined },
+    workspaceRegistry: services.workspaceRegistry,
+  })
+  const noDefaults = await new SupermemoryPanelService(fakeStore(), bareCtx).createHubSession('F:\\ws-r62-bare', {}, '')
+  assert.equal(noDefaults.status, 'error', 'R62: no route = no session')
+  assert.ok(noDefaults.message.includes('没有可用模型'))
+  assert.equal(mustNotCreate, 0, 'R62: a bare agent is never created')
+  ok('R62-3 创建入口：无工作区默认时用宿主默认并持久化；三者全空时拒绝且不创建裸会话')
+
+  // 4. 发送入口：无模型即时自愈；无法解析则不 followup；用户模型不被覆盖
+  //    The host message factory cannot resolve in this host-free process, so the
+  //    suite installs the panel's documented test seam for this section only.
+  const { setPanelMessageFactory } = await import('../src/panel.ts')
+  setPanelMessageFactory((input) => input)
+  const liveAgent = modelAgent('session-live')
+  let followed = 0
+  liveAgent.followup = () => { followed += 1 }
+  const liveSvc = new SupermemoryPanelService(fakeStore(), serviceCtx({
+    agents: { get: (id) => (id === 'session-live' ? liveAgent : undefined), create: async () => ({}) },
+    sessions: { get: (id) => ({ id, append: () => {} }) },
+    agentDefaultModel: hostDefault,
+  }))
+  const sent = await liveSvc.sendSessionMessage('session-live', '继续')
+  assert.equal(sent.status, 'ok', sent.message)
+  assert.equal(followed, 1, 'R62: the guard runs before the followup')
+  assert.deepEqual(liveAgent.state.selects, [{ provider: 'host', model: 'host-model', reasoningEffort: 'high' }],
+    'R62: the send path self-heals a live session without a model')
+
+  const orphanAgent = modelAgent('session-orphan')
+  let orphanFollowed = 0
+  orphanAgent.followup = () => { orphanFollowed += 1 }
+  const orphanSvc = new SupermemoryPanelService(fakeStore(), serviceCtx({
+    agents: { get: () => orphanAgent, create: async () => ({}) },
+    sessions: { get: (id) => ({ id, append: () => {} }) },
+  }))
+  const refusedSend = await orphanSvc.sendSessionMessage('session-orphan', '继续')
+  assert.equal(refusedSend.status, 'error')
+  assert.ok(refusedSend.message.includes('没有可用模型'))
+  assert.equal(orphanFollowed, 0, 'R62: no followup without a route (never an UNKNOWN turn)')
+
+  const userAgent = modelAgent('session-user', { provider: 'user', model: 'picked' })
+  let userFollowed = 0
+  userAgent.followup = () => { userFollowed += 1 }
+  const userSvc = new SupermemoryPanelService(fakeStore(), serviceCtx({
+    agents: { get: () => userAgent, create: async () => ({}) },
+    sessions: { get: (id) => ({ id, append: () => {} }) },
+  }))
+  assert.equal((await userSvc.sendSessionMessage('session-user', '继续')).status, 'ok')
+  assert.equal(userFollowed, 1)
+  assert.deepEqual(userAgent.state.selects, [], 'R62: sending never overwrites the user model')
+  setPanelMessageFactory(undefined)
+  ok('R62-4 发送入口：live 会话无模型即时补全并持久化；解析不到则拒绝且不 followup；用户选择原样保留')
+
+  // 5. 分支链路：话题集/工作区/中枢全空 → 宿主默认；连宿主也没有 → 清晰失败且不建分支
+  const cwd = process.cwd()
+  const wsKey = workspaceKeyOf(cwd)
+  const branchStore = () => fakeStore({
+    topicsets: [['ts-r62', {
+      workspaceKey: wsKey, title: 'R62 分支链', summary: '', keywords: [], status: 'active', members: [],
+      createdAt: Date.now(), updatedAt: Date.now(), lastActiveAt: Date.now(),
+    }]],
+  })
+  const branchCtx = (agents, hostCtx) => ({
+    agents,
+    sessions: { get: () => ({ seq: 0, append: () => {} }) },
+    get: (name) => (name === 'agentDefaultModel' ? hostCtx : undefined),
+  })
+  const createdBranches = []
+  const branchingAgents = {
+    get: () => undefined,
+    resume: async () => { throw new Error('no persisted branch in this fixture') },
+    create: async (options) => {
+      createdBranches.push(options)
+      const agent = modelAgent(options.sessionId)
+      return { agent, dispose: async () => {} }
+    },
+    turnBoundaryOf: () => ({ openTurnStartSeq: 0, lastTurn: 1 }),
+  }
+  const fromHost = await runDispatch(
+    { ctx: branchCtx(branchingAgents, hostDefault), store: branchStore(), logger },
+    { topicSetId: 'ts-r62', task: 'R62 分支任务（宿主默认）' },
+    { agent: { id: 'hub-r62-dispatch', session: { header: { cwd } } } },
+  )
+  assert.equal(createdBranches.length, 1, 'R62: the branch is created')
+  assert.deepEqual(createdBranches[0].agentOptions, { provider: 'host', model: 'host-model', reasoningEffort: 'high' },
+    'R62: three empty branch chains fall back to the HOST default')
+  assert.ok(!String(fromHost.message || '').includes('没有可用模型'), 'R62: the host default prevents the model failure')
+
+  const blockedBranches = []
+  const blockedAgents = {
+    get: () => undefined,
+    resume: async () => { throw new Error('no persisted branch') },
+    create: async (options) => { blockedBranches.push(options); return { agent: modelAgent(options.sessionId), dispose: async () => {} } },
+    turnBoundaryOf: () => ({ openTurnStartSeq: 0, lastTurn: 1 }),
+  }
+  const blockedStore = branchStore()
+  const blocked = await runDispatch(
+    { ctx: branchCtx(blockedAgents, undefined), store: blockedStore, logger },
+    { topicSetId: 'ts-r62', task: 'R62 分支任务（无任何默认）' },
+    { agent: { id: 'hub-r62-blocked', session: { header: { cwd } } } },
+  )
+  assert.equal(blocked.status, 'error')
+  assert.ok(blocked.message.includes('没有可用模型'), 'R62: the failure is the actionable model message: ' + blocked.message)
+  assert.equal(blockedBranches.length, 0, 'R62: a branch without any route is never created')
+  const blockedRow = [...blockedStore.dispatches.entries()].find(([, row]) => row.task.includes('无任何默认'))
+  assert.equal(blockedRow?.[1].errorCategory, 'model-route', 'R62: classified as a deterministic model-route failure (not UNKNOWN)')
+  ok('R62-5 分支链路：话题集/工作区/中枢全空回退宿主默认；连宿主也没有时给出可操作错误、不建分支、分类为 model-route')
+
+  // 6. 旧会话懒修复：只碰插件拥有、当前 live、且没有记录的会话；幂等
+  const repairStore = fakeStore({ hubs: [
+    ['session-old-bare', { sessionId: 'session-old-bare', workspaceKey: 'ws-old', title: '旧裸中枢', source: 'panel', createdAt: 1, updatedAt: 1 }],
+    ['session-old-set', { sessionId: 'session-old-set', workspaceKey: 'ws-old', title: '用户已选', source: 'panel', createdAt: 1, updatedAt: 1 }],
+    ['session-cold', { sessionId: 'session-cold', workspaceKey: 'ws-old', title: '冷会话', source: 'panel', createdAt: 1, updatedAt: 1 }],
+  ] })
+  const bareHub = modelAgent('session-old-bare')
+  const userHub = modelAgent('session-old-set', { provider: 'user', model: 'pinned' })
+  const repairCtx = {
+    get: (name) => {
+      if (name === 'agents') return { get: (id) => (id === 'session-old-bare' ? bareHub : id === 'session-old-set' ? userHub : undefined) }
+      if (name === 'agentDefaultModel') return hostDefault
+      return undefined
+    },
+  }
+  const repairDeps = { ctx: repairCtx, store: repairStore, logger }
+  const first = repairPluginHubModels(repairDeps)
+  assert.equal(first.repaired, 1, 'R62: exactly the live, plugin-owned, model-less hub is repaired')
+  assert.equal(bareHub.state.current.provider + '/' + bareHub.state.current.model, 'host/host-model')
+  assert.deepEqual(userHub.state.selects, [], 'R62: an existing hub selection is untouched')
+  assert.equal(first.details.length, 1)
+  const second = repairPluginHubModels(repairDeps)
+  assert.equal(second.repaired, 0, 'R62: the repair pass is idempotent')
+  ok('R62-6 旧会话懒修复：只修插件拥有且 live 且无记录的 hub，用户选择与冷会话不动，重复执行幂等')
+
+  // 7. relay 回送中枢：无路由不 followup（投递保持 pending，可重试）；有宿主默认可自愈
+  const relaySent = []
+  const relayHub = modelAgent('hub-relay-r62')
+  relayHub.followup = (message) => relaySent.push(message)
+  const relayStore = fakeStore({
+    dispatches: [['dsp-relay-r62', {
+      branchSessionId: 'branch-relay-r62', task: '回送守卫', hubSessionId: 'hub-relay-r62',
+      startSeq: 0, status: 'interrupted', createdAt: now, updatedAt: now,
+    }]],
+  })
+  const relayCtx = (host) => ({
+    agents: { get: (id) => (id === 'hub-relay-r62' ? relayHub : undefined) },
+    get: (name) => (name === 'agentDefaultModel' ? host : undefined),
+  })
+  const relayDeps = (host) => ({
+    ctx: relayCtx(host),
+    store: relayStore,
+    config: { enabled: true, maxTokensPolicy: 'deliver-partial' },
+    logger,
+    createMessage: (input) => ({ content: input.content, source: input.source }),
+  })
+  await deliverRelay(relayDeps(undefined), { deliveryId: 'dlv-r62-relay', dispatchId: 'dsp-relay-r62', hubSessionId: 'hub-relay-r62', text: '回执一' })
+  assert.equal(relaySent.length, 0, 'R62: the relay never wakes a hub that has no model')
+  assert.equal(relayStore.outbox.get('dlv-r62-relay').status, 'pending', 'R62: the delivery stays pending and retryable')
+  assert.equal(relayHub.state.selects.length, 0)
+  await deliverRelay(relayDeps(hostDefault), { deliveryId: 'dlv-r62-relay2', dispatchId: 'dsp-relay-r62', hubSessionId: 'hub-relay-r62', text: '回执二' })
+  assert.equal(relaySent.length, 1, 'R62: with a host default the hub is self-healed and the relay lands')
+  assert.equal(relayHub.state.current.provider + '/' + relayHub.state.current.model, 'host/host-model')
+  ok('R62-7 relay 回送：中枢无模型不 followup 且保持 pending；有宿主默认可自愈后再投递')
 }
 
 {
@@ -2497,11 +2819,15 @@ const serviceCtx = (services = {}) => ({
     agents: { create: async (options) => { created.push(options); return {} }, get: () => undefined },
     sessions: { get: (id) => ({ id, append: () => {} }) },
     workspaceRegistry: { resolveByPath: async () => ({ attachSession: async () => {} }) },
+    // R62: a topic-set session also resolves a route (no bare agent).
+    agentDefaultModel: { currentSelection: () => ({ provider: 'host', model: 'host-default' }) },
   }
   const service = new SupermemoryPanelService(store, serviceCtx(services))
   const result = await service.createTopicSetSession('F:\\ws', ['ts-1', 'ts-missing'], { agentPreset: 'plan', permission: 'workspace-write' })
   assert.equal(result.status, 'ok', 'a topic-set session is created')
   assert.equal(created[0].meta.agentPreset, 'plan', 'the topic-set path forwards the preset too')
+  assert.deepEqual(created[0].agentOptions, { provider: 'host', model: 'host-default' },
+    'R62: the topic-set path also carries the host default (never a bare agent)')
   const member = store.topicsets.get('ts-1').members[0]
   assert.equal(member.sessionId, result.id, 'the session joins the topic set')
   assert.equal(member.title, '话题一', 'the member row is named')
@@ -2639,7 +2965,17 @@ const presetCtx = (overrides = {}) => ({
   await service.updateMemory('ws', 'mem-t', '构建命令是 pnpm build', undefined, '构建命令（改）', ['pnpm'])
   const edited = service.listMemories('ws').find((m) => m.id === 'mem-t')
   assert.equal(edited.title, '构建命令（改）')
-  assert.deepEqual(edited.tags, ['pnpm'])
+  // R63 (Q02=A) changed the tag contract: explicit tags still win and are never
+  // filtered, but a BOUNDED amount (≤3) of high-quality body keywords may fill
+  // the remaining index slots. The old assertion froze the all-or-nothing rule
+  // (explicit tags suppressed the body vocabulary entirely, which left a
+  // one-tag record nearly unsearchable), so it is updated to the new contract:
+  // explicit first, bounded fill, no noise identifiers, no hard-coded count.
+  assert.equal(edited.tags[0], 'pnpm', 'explicit tags stay first (never displaced by auto keywords)')
+  assert.ok(edited.tags.length > 1 && edited.tags.length <= 4, 'body keywords fill at most 3 extra slots: ' + JSON.stringify(edited.tags))
+  assert.ok(edited.tags.includes('build'), 'a high-quality body keyword fills the index')
+  assert.ok(edited.tags.every((tag) => !/^(?:r\d{1,3}|dsp[-_]|branch[-_]|grp[-_]|v?\d+(?:\.\d+)+)$/i.test(tag)),
+    'round/dispatch/branch identifiers are never auto-filled as tags')
   assert.equal(edited.text, '构建命令是 pnpm build', 'the body is untouched by a title/tag edit')
   await service.updateTopicSetSummary('ts-shape', '新梗概', ['new-tag'])
   assert.deepEqual(store.topicsets.get('ts-shape').keywords, ['new-tag'])
@@ -3309,7 +3645,8 @@ const { groupRelayText } = await import('../src/group.ts')
       return { agent: { followup: () => {} }, dispose: async () => {} }
     },
   }
-  const services = { typert: { register: () => () => {} } }
+  // R62: no bare hub — the deployment default fills the route.
+  const services = { typert: { register: () => () => {} }, agentDefaultModel: { currentSelection: () => ({ provider: 'host', model: 'host-default' }) } }
   const fakeCtx = {
     agents: agentsService,
     provide: (k, v) => { services[k] = v },
@@ -3359,8 +3696,10 @@ const { groupRelayText } = await import('../src/group.ts')
       resume: async () => { throw new Error('resume not available in the host-free gate') },
       turnBoundaryOf: () => ({ openTurnStartSeq: 0, lastTurn: 1 }),
     },
+    // R62: the deployment default names every fresh branch in this fixture.
+    agentDefaultModel: { currentSelection: () => ({ provider: 'host', model: 'host-default' }) },
+    get: (name) => (name === 'agentDefaultModel' ? ctx.agentDefaultModel : undefined),
     sessions: { get: () => ({ seq: 0, append: () => {} }) },
-    get: () => undefined,
   }
   const result = await runDispatch(
     { ctx, store, logger },
@@ -3969,7 +4308,8 @@ const { detachIdleBranches, releasableBranches, branchHandles } = await import('
       turnBoundaryOf: () => ({ openTurnStartSeq: null, lastTurn: 0 }),
     },
     sessions: { get: () => ({ seq: 0 }) },
-    get: () => undefined,
+    // R62: the fresh branch needs a route (otherwise the dispatch is refused).
+    get: (name) => (name === 'agentDefaultModel' ? { currentSelection: () => ({ provider: 'host', model: 'host-default' }) } : undefined),
   }
   const result = await runDispatch(
     { ctx, store, logger, createMessage: () => ({ content: [], source: {} }) },
@@ -4035,7 +4375,8 @@ const { detachIdleBranches, releasableBranches, branchHandles } = await import('
           turnBoundaryOf: () => ({ openTurnStartSeq: null, lastTurn: 0 }),
         },
         sessions: { get: () => ({ seq: 0, append: () => {} }) },
-        get: () => undefined,
+        // R62: a fresh branch needs a route; the deployment default supplies it.
+        get: (name) => (name === 'agentDefaultModel' ? { currentSelection: () => ({ provider: 'host', model: 'host-default' }) } : undefined),
       },
     }
   }
@@ -4472,7 +4813,8 @@ const { detachIdleBranches, releasableBranches, branchHandles } = await import('
       turnBoundaryOf: () => ({ openTurnStartSeq: null, lastTurn: 0 }),
     },
     sessions: { get: () => ({ seq: 0 }) },
-    get: () => undefined,
+    // R62: the fresh branch needs a route.
+    get: (name) => (name === 'agentDefaultModel' ? { currentSelection: () => ({ provider: 'host', model: 'host-default' }) } : undefined),
   }
   const seen = []
   const result = await runDispatch(

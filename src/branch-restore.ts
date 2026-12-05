@@ -36,6 +36,10 @@ import { ensureMemberTitle } from './session-title/member.ts'
 import { applySessionTitle } from './session-title/gate.ts'
 import { attachBranchToWorkspace } from './workspace.ts'
 import { updateMember } from './topicsets.ts'
+// R62: a restored branch must end up with a durable route, or restoration
+// is reported as failed (the branch is never woken here, but the next wake
+// would fail as UNKNOWN — the restore IS the lazy repair point).
+import { agentCwdOf, ensureAgentModel, noModelMessage, resolveModelForSession } from './model-resolve.ts'
 
 /** Default cap on sessions re-attached in one pass (ledger safety valve). */
 export const BRANCH_RESTORE_LIMIT = 200
@@ -224,16 +228,45 @@ async function restoreOne(
   // the branch re-applies its own contract (R18).
   // A per-member model override (panel / /memory model branch) lives only as
   // durable text: it must WIN on resume, exactly as acquireBranch does.
-  const memberModel = parseMemberModel(
-    target.topicSetId
-      ? store.topicsets.get(target.topicSetId)?.members.find((m) => m.sessionId === id)?.model
-      : undefined,
+  const ownerSet = target.topicSetId ? store.topicsets.get(target.topicSetId) : undefined
+  const memberRow = ownerSet?.members.find((m) => m.sessionId === id)
+  const memberModel = parseMemberModel(memberRow?.model, memberRow?.reasoningEffort)
+  // R62: a member override wins; otherwise the shared precedence fills the gap
+  // (topic-set default > workspace branch default > host default). The route is
+  // also handed to resume so the resumed agent has it immediately.
+  const route = resolveModelForSession(
+    { ctx, store },
+    {
+      memberOverride: memberModel,
+      ...(ownerSet?.defaultModel ? { topicSetDefault: ownerSet.defaultModel } : {}),
+      kind: 'branch',
+      ...(ownerSet?.workspaceKey ? { workspaceKey: ownerSet.workspaceKey } : {}),
+    },
   )
+  const resumeRoute = memberModel ?? route.selection
   const handle = await agents.resume({
     resumeSessionId: id,
-    ...(memberModel ? { agentOptions: { ...memberModel } } : {}),
+    ...(resumeRoute ? { agentOptions: { ...resumeRoute } } : {}),
     setup: compositionSetup(ctx, hubComposition(ctx, undefined), logger),
   })
+  // R62: persist what resume only had as options; refuse (as a failed restore)
+  // when the session has no route at all.
+  const guarded = ensureAgentModel(
+    { ctx, store },
+    {
+      agent: handle.agent,
+      kind: 'branch',
+      ...(agentCwdOf(handle.agent) ? { cwd: agentCwdOf(handle.agent) } : {}),
+      ...(ownerSet?.defaultModel ? { topicSetDefault: ownerSet.defaultModel } : {}),
+      ...(memberModel ? { memberOverride: memberModel } : {}),
+    },
+  )
+  if (!guarded.ok) {
+    result.failed.push({ sessionId: id, reason: guarded.message ?? noModelMessage('branch', '恢复该分支') })
+    logger.warn('supermemory: branch restore ' + id.slice(0, 13) + ' skipped: ' + String(guarded.message))
+    await handle.dispose().catch(() => { /* the session stays persisted */ })
+    return
+  }
   branchHandles.set(id, { agent: handle.agent, dispose: () => handle.dispose() })
   result.resumed.push(id)
   logger.info('supermemory: restored branch ' + id.slice(0, 13) + '（重启后重新 attach，会话保留）')

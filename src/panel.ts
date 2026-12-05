@@ -29,7 +29,7 @@ import { reconcileSessionTitle } from './session-title/reconcile.ts'
 import { clipTitleBytes, composeHubTitle, isNeutralTitle, validateManualTitle } from './session-title/policy.ts'
 import { hubRecord, memberTitleOf, titleRow } from './session-title/state.ts'
 import { attachBranchToWorkspace } from './workspace.ts'
-import { branchHandles, compositionSetup } from './dispatch.ts'
+import { branchHandles, compositionSetup, parseMemberModel } from './dispatch.ts'
 import {
   acceptProposal as acceptCapabilityProposal, bumpCapabilityRun, capabilityBodyOf, capabilityHealthOf, capabilityRows,
   capabilitySkillName, capabilityToolName, declineProposal as declineCapabilityProposal,
@@ -37,11 +37,14 @@ import {
   pendingProposalsOf, runCapability, setCapabilityEnabled, updateCapabilitySkillBody,
   type CapabilityRunResult,
 } from './capability.ts'
-import { enumerateModels, type ModelSelection } from './model.ts'
+import { enumerateModels, resolveModelReasoning, validateReasoningEffort, type ModelSelection, type ReasoningEffortInfo } from './model.ts'
 import { tokenize } from './recall.ts'
 import { clipMarked } from './clip.ts'
 // R22 需求⑤: 面板新建记忆与 memory_remember 共用同一套集合归属判定。
-import { collectionTierNote, listCollections, resolveCollectionForEntry, touchCollection } from './memory-collections.ts'
+import {
+  collectionTierNote, collectionWritePolicy, listCollections, resolveCollectionForEntry, touchCollection,
+  type CollectionProfile, type CollectionWritePolicy,
+} from './memory-collections.ts'
 // R30 需求①: 面板写路径与 memory_remember 共用同一套版本化更新（不允许绕过）。
 import {
   createMemoryVersioned, currentVersionOf, findMemoryByKey, memoryContentUnchanged, memoryHistoryOf,
@@ -62,8 +65,12 @@ import {
 import { BRANCH_CARD_EXCERPT_CHARS, hubsByBranch, latestTaskByBranch, listHubBranches, listWorkspaceBranches, taskExcerpt, type HubBranchView } from './hub-branches.ts'
 import { latestBranchMeta } from './branch-meta.ts'
 import { fillTopicShapeOnCreate, noteTopicSetActivated } from './topic-shape.ts'
-import { recordHubSession } from './role.ts'
+import { recordHubSession, resolveRole } from './role.ts'
 import { defaultModelFor, readModelDefaults, writeModelDefaults, type ModelDefaultsView } from './model-defaults.ts'
+// R62: 统一模型解析/守卫（显式 > 分支覆盖 > 话题集 > 工作区 > 中枢 > 宿主）。
+import {
+  agentCwdOf, ensureAgentModel, noModelMessage, readAgentSelection, resolveModelForSession, type EnsureAgentModelResult,
+} from './model-resolve.ts'
 // R45: 已生成 skills 的面板读写（文件是事实来源，tool_memory 行仅镜像统计）。
 import {
   type SkillView,
@@ -328,6 +335,14 @@ export type SessionBadge =
    * the old catch-all `hub`.
    */
   | { kind: 'none' }
+  /**
+   * 需求⑤（中枢徽标消失修复）: the read itself failed — the store is not open
+   * yet, a table read threw, or the domain is being handed over. This is NOT
+   * 「确实没有记录」: the client must keep the last successful badge and retry
+   * with a bounded backoff instead of rendering a fabricated "no badge".
+   * `none` stays the explicit answer for a definite absence.
+   */
+  | { kind: 'unknown' }
 
 /**
  * R18: the hub-session rail of the panel. Same shape as the host module's view
@@ -431,6 +446,17 @@ async function messageFactory(): Promise<typeof CreateUserMessage> {
 }
 
 /**
+ * R62 test seam: the panel builds messages through the host anchor, which a
+ * host-free smoke process cannot resolve. The send-path guard tests need the
+ * send to get PAST message construction, so they install a stub here and reset
+ * it afterwards (undefined = no stub, resolve the host module again).
+ * Production code never calls this.
+ */
+export function setPanelMessageFactory(factory: typeof CreateUserMessage | undefined): void {
+  createMessage = factory
+}
+
+/**
  * The agent handle `ctx.agents.create()` returns. This service only needs
  * `followup`, which is how the panel pushes a hub conversation's opening
  * message into the session it just created (R8: 就地触发中枢对话).
@@ -524,11 +550,23 @@ export function projectChatEvents(
 }
 
 /** Plain data service (no host imports needed at definition time). */
+/** Panel construction options: the write policy MUST follow the configured profile. */
+export interface PanelOptions {
+  /** R63: recall.profile of the plugin config (legacy is the only rollback). */
+  collectionProfile?: CollectionProfile
+}
+
 export class SupermemoryPanelService {
+  /** R63: the collection policy used by every collection-creating panel write. */
+  private readonly collectionPolicy: CollectionWritePolicy
+
   constructor(
     private readonly store: Store,
     private readonly ctx?: Context,
-  ) {}
+    options: PanelOptions = {},
+  ) {
+    this.collectionPolicy = collectionWritePolicy(options.collectionProfile)
+  }
 
   private wk(cwd: string | undefined): string {
     return workspaceKeyOf(cwd)
@@ -752,7 +790,7 @@ export class SupermemoryPanelService {
       const decisionDeps = { ctx: this.ctx, logger: { warn: (msg: string) => console.warn(msg) } }
       const assignment = await resolveCollectionForEntry(
         this.store, workspaceKey, { title: cleanTitle, keywords: cleanTags, text: body },
-        { now, deps: decisionDeps },
+        { now, deps: decisionDeps, ...this.collectionPolicy },
       )
       if ('error' in assignment) return { status: 'error', message: assignment.error }
       const result = await updateMemoryVersioned(this.store, workspaceKey, memoryId, {
@@ -805,7 +843,7 @@ export class SupermemoryPanelService {
       // R22 需求⑤ + R27 需求④.3: 与 memory_remember 同一套集合判定（有模型时由模型决定）。
       const assignment = await resolveCollectionForEntry(
         this.store, workspaceKey, { title: entry.title, keywords: entryTags, text: entry.text },
-        { now, deps: decisionDeps },
+        { now, deps: decisionDeps, ...this.collectionPolicy },
       )
       if ('error' in assignment) return { status: 'error', message: assignment.error }
       // R30 需求①: 新建 v1 + 归档 v1 历史（版本化创建的唯一入口）。
@@ -997,6 +1035,19 @@ export class SupermemoryPanelService {
     if (!patch?.reset && hub === undefined && branch === undefined) {
       return { status: 'error', message: '没有要保存的默认模型。' }
     }
+    // R61: an explicit reasoning effort must be supported by the EXACT model.
+    // Validation happens here as well as in memory_set_model, so the panel
+    // cannot persist a route the provider would reject.
+    if (this.ctx) {
+      if (hub) {
+        const validated = await validateReasoningEffort(this.ctx, hub)
+        if (!validated.ok) return { status: 'error', message: '中枢默认模型：' + validated.message }
+      }
+      if (branch) {
+        const validated = await validateReasoningEffort(this.ctx, branch)
+        if (!validated.ok) return { status: 'error', message: '分支默认模型：' + validated.message }
+      }
+    }
     try {
       const saved = await writeModelDefaults(this.store, workspaceKey, {
         ...(patch?.reset ? { reset: true } : { hub, branch }),
@@ -1011,6 +1062,28 @@ export class SupermemoryPanelService {
       }
     } catch (error) {
       return { status: 'error', message: `保存默认模型失败：${String(error).slice(0, 160)}` }
+    }
+  }
+
+  /**
+   * R61: the selectable reasoning efforts of one exact route (settings UI).
+   * `known=false` means the host could not read exact metadata; the UI then
+   * keeps a free-text effort field instead of inventing option labels.
+   */
+  async getModelReasoning(provider: string, model: string): Promise<{
+    provider: string
+    model: string
+    known: boolean
+    efforts: ReasoningEffortInfo[]
+    defaultEffort?: string
+  }> {
+    const known = this.ctx ? await resolveModelReasoning(this.ctx, provider, model) : undefined
+    return {
+      provider,
+      model,
+      known: known !== undefined,
+      efforts: known?.efforts ?? [],
+      ...(known?.defaultEffort ? { defaultEffort: known.defaultEffort } : {}),
     }
   }
 
@@ -1460,14 +1533,10 @@ export class SupermemoryPanelService {
       agents = undefined
     }
     if (!agents) return { status: 'error', message: '宿主未提供 agents 服务，无法发送消息。' }
-    let message: UserMessage
-    try {
-      const factory = await messageFactory()
-      // R25: 面板里发消息就是用户行为 —— 以 kind 'user' 落账，会话因此置顶。
-      message = factory({ content: [{ type: 'text', text: body }], source: { kind: 'user' } })
-    } catch (error) {
-      return { status: 'error', message: `宿主消息工厂不可用：${String(error).slice(0, 160)}` }
-    }
+    // R62 order: resolve the agent and GUARD its model first; the message is
+    // built only for a send that will actually be delivered. (Building first
+    // made the model refusal unreachable whenever the host message factory was
+    // unavailable, and hid the real cause behind "factory unavailable".)
     let agent = agents.get?.(id)
     let resumed = false
     if (!agent) {
@@ -1495,6 +1564,35 @@ export class SupermemoryPanelService {
     }
     try {
       if (typeof agent?.followup !== 'function') return { status: 'error', message: '该会话的 agent 不可写（followup 不可用）。' }
+      // R62: never send into a session that cannot start a turn. The host's
+      // preStep fails such a turn as UNKNOWN with no route; here the route is
+      // resolved by the shared precedence and persisted, or the send is refused
+      // with the actionable reason BEFORE followup() starts anything.
+      const role = (() => {
+        try { return resolveRole(this.store, { id }).role } catch { return 'other' as const }
+      })()
+      const kind: 'hub' | 'branch' = role === 'branch' ? 'branch' : 'hub'
+      const facts = this.memberModelFacts(id)
+      const sessionCwd = agentCwdOf(agent)
+      const guarded = ensureAgentModel(
+        { ctx, store: this.store },
+        {
+          agent,
+          kind,
+          ...(sessionCwd ? { cwd: sessionCwd } : {}),
+          ...(facts.topicSetDefault ? { topicSetDefault: facts.topicSetDefault } : {}),
+          ...(kind === 'branch' && facts.memberOverride ? { memberOverride: facts.memberOverride } : {}),
+        },
+      )
+      if (!guarded.ok) return { status: 'error', id, message: guarded.message ?? noModelMessage(kind) }
+      let message: UserMessage
+      try {
+        const factory = await messageFactory()
+        // R25: 面板里发消息就是用户行为 —— 以 kind 'user' 落账，会话因此置顶。
+        message = factory({ content: [{ type: 'text', text: body }], source: { kind: 'user' } })
+      } catch (error) {
+        return { status: 'error', id, message: `宿主消息工厂不可用：${String(error).slice(0, 160)}` }
+      }
       agent.followup(message)
       // R41 需求③a: a hub created from the rail has no opening message, so its
       // title is the neutral 「新会话」. The first message sent from the panel is
@@ -1528,7 +1626,9 @@ export class SupermemoryPanelService {
     if (!name) return { status: 'error', message: '标题不能为空。' }
     const body = String(summary ?? '').slice(0, 500)
     const explicitTags = normalizeTags(tags)
-    const keywords = mergeTags(explicitTags, tagsOfBody(`${name} ${body}`))
+    // A topic set's title + summary is an INDEX, not a short memory fact: the
+    // short-fact guard must not leave a freshly created set index-less.
+    const keywords = mergeTags(explicitTags, tagsOfBody(`${name} ${body}`, { shortFactGuard: false }))
     const id = await createTopicSet(this.store, {
       workspaceKey,
       // Whole up to TOPIC_SET_TITLE_MAX_CHARS, "…" beyond (was slice(0, 40)).
@@ -1579,9 +1679,23 @@ export class SupermemoryPanelService {
     if (ids.length === 0) return { status: 'error', message: '请至少选择一个有效话题集。' }
     if (!cwd) return { status: 'error', message: '无法确定工作区。' }
     const titles = ids.map((id) => this.store.topicsets.get(id)?.title ?? id)
-    const created = await this.createSessionWithOptions(cwd, options)
+    const workspaceKey = workspaceKeyOf(cwd)
+    // R62: a topic-set session resolves through the SAME entry — explicit
+    // composer choice > the first selected set's default > the workspace hub
+    // default > the creating route > the host default. No bare session.
+    const topicSetDefault = ids
+      .map((id) => this.store.topicsets.get(id)?.defaultModel)
+      .find((value) => Boolean(value?.provider && value?.model))
+    const resolved = resolveModelForSession(
+      { ctx, store: this.store },
+      { explicit: options.model, ...(topicSetDefault ? { topicSetDefault } : {}), kind: 'hub', workspaceKey },
+    )
+    if (!resolved.selection) return { status: 'error', message: noModelMessage('hub', '创建话题集会话') }
+    const created = await this.createSessionWithOptions(cwd, { ...options, model: resolved.selection })
     if ('error' in created) return { status: 'error', message: created.error }
     const sessionId = created.sessionId
+    // R62: persist the route (durable selection) — see createHubSession.
+    const guarded = this.guardCreatedModel(created.sessionId, created.handle, 'hub', workspaceKey, resolved.selection)
     try {
       // Requirement C: one stable title for the session AND every member row.
       const named = await ensureMemberTitle(this.store, ids[0], { sessionId, kind: 'root' }, titles.join('、'), '')
@@ -1610,6 +1724,13 @@ export class SupermemoryPanelService {
       try {
         await attachBranchToWorkspace(ctx, sessionId, cwd, { warn: () => {}, info: () => {} })
       } catch { /* workspace attach is best-effort */ }
+      if (!guarded.ok) {
+        return {
+          status: 'error',
+          id: sessionId,
+          message: `已创建话题集会话（${titles.join('、')}），但没有可用模型，首条消息未发送：` + (guarded.message ?? noModelMessage('hub')),
+        }
+      }
       const delivered = await this.deliverFirstMessage(created.handle, buildTopicSetOpening(this.store, ids, firstMessage))
       const base = `已创建话题集会话（${titles.join('、')}）`
       if (delivered === true) return { status: 'ok', message: `${base}并发送首条消息。`, id: sessionId }
@@ -1628,15 +1749,25 @@ export class SupermemoryPanelService {
    */
   async createHubSession(cwd: string, options: SessionOptions = {}, firstMessage = ''): Promise<MutationResult> {
     const workspaceKey = workspaceKeyOf(cwd)
-    // R41 需求①b: an explicit composer choice wins; otherwise the workspace's
-    // 中枢会话默认模型 applies, and finally the host default (no options).
-    const resolvedOptions: SessionOptions = { ...options }
-    if (!resolvedOptions.model) {
-      const hubDefault = defaultModelFor(this.store, workspaceKey, 'hub')
-      if (hubDefault) resolvedOptions.model = hubDefault
-    }
+    // R62 (P0): ONE resolution entry. An explicit composer choice wins; then the
+    // workspace 中枢 default, the creating route and finally the HOST default
+    // (ctx.agentDefaultModel). Before R62 the last step was literally "pass no
+    // options" — that created a BARE agent and the first turn died with
+    // 「no provider/model」 (surfacing as UNKNOWN) whenever the deployment had no
+    // stored default. A session we cannot give a route is refused with the
+    // actionable reason instead of being created broken.
+    const resolved = resolveModelForSession(
+      { ctx: this.ctx, store: this.store },
+      { explicit: options.model, kind: 'hub', workspaceKey },
+    )
+    if (!resolved.selection) return { status: 'error', message: noModelMessage('hub', '创建中枢会话') }
+    const resolvedOptions: SessionOptions = { ...options, model: resolved.selection }
     const created = await this.createSessionWithOptions(cwd, resolvedOptions)
     if ('error' in created) return { status: 'error', message: created.error }
+    // R62: persist the route as a durable model/selection event, so a later
+    // resume (including the host GUI's own — it only supplies its own default)
+    // keeps working. select() is a no-op when the session already records it.
+    const guarded = this.guardCreatedModel(created.sessionId, created.handle, 'hub', workspaceKey, resolved.selection)
     // R59: the naming service composes the title (no local string building):
     // 「<工作区名> · <主题>」, or 「<工作区名> · 新会话」 (provisional) when the
     // composer is empty. The first user message later finalizes it ONCE.
@@ -1648,6 +1779,16 @@ export class SupermemoryPanelService {
       title,
       source: 'panel',
     })
+    // R62: a session whose route could not be persisted is NOT woken — the host
+    // would fail its first turn as UNKNOWN. The id is still returned so the user
+    // can set a model and continue the same session.
+    if (!guarded.ok) {
+      return {
+        status: 'error',
+        id: created.sessionId,
+        message: '已创建中枢会话，但没有可用模型，首条消息未发送：' + (guarded.message ?? noModelMessage('hub')),
+      }
+    }
     const delivered = await this.deliverFirstMessage(created.handle, firstMessage)
     if (delivered === true) return { status: 'ok', message: '已创建中枢会话并发送首条消息。', id: created.sessionId }
     if (typeof delivered === 'string') return { status: 'ok', message: `中枢会话已创建，但首条消息发送失败：${delivered}`, id: created.sessionId }
@@ -1693,11 +1834,63 @@ export class SupermemoryPanelService {
   }
 
   /**
-   * R7: create the bare session with the quick-launcher choices applied. The
-   * agent preset rides the creation metadata; the model rides the agent
-   * options (route fallback until the session records a selection); the
-   * permission preset is applied right after creation because its service
-   * owns the session knob events. Every choice is optional.
+   * R62: persist a just-created session's route (durable `model/selection`).
+   *
+   * A creation-time `AgentOptions` route lives only in memory: after a restart
+   * (and after the host GUI resumes the session with only its own default) the
+   * session had no model and its turn failed as UNKNOWN. `agent.model.select()`
+   * records the route on the session; equal selections are a no-op, so calling
+   * it again on every create is harmless.
+   */
+  private guardCreatedModel(
+    sessionId: string,
+    handle: { agent?: unknown } | undefined,
+    kind: 'hub' | 'branch',
+    workspaceKey: string,
+    selection?: ModelSelection,
+  ): EnsureAgentModelResult {
+    const result = ensureAgentModel(
+      { ctx: this.ctx, store: this.store },
+      { agent: handle?.agent, kind, workspaceKey, ...(selection ? { explicit: selection } : {}) },
+    )
+    if (!result.ok) {
+      console.warn('supermemory: ' + sessionId + ' has no usable model: ' + String(result.message))
+    } else if (result.action === 'applied' && result.selection) {
+      console.info('supermemory: ' + sessionId + ' model ← ' + result.selection.provider + '/' + result.selection.model
+        + '（来源：' + String(result.source) + '）')
+    }
+    return result
+  }
+
+  /**
+   * R62: the model facts of a session that is a topic-set member.
+   *
+   * The member row may carry a per-branch override (a user decision from the
+   * panel / `/memory model branch`); the set carries its default. Both are read
+   * here so the guard ranks them where the documented precedence says.
+   */
+  private memberModelFacts(sessionId: string): { topicSetDefault?: ModelSelection; memberOverride?: ModelSelection } {
+    try {
+      for (const [, topicSet] of this.store.topicsets.entries()) {
+        const member = topicSet.members.find((row) => row.sessionId === sessionId)
+        if (!member) continue
+        return {
+          ...(topicSet.defaultModel ? { topicSetDefault: topicSet.defaultModel } : {}),
+          ...(member.model ? { memberOverride: parseMemberModel(member.model, member.reasoningEffort) } : {}),
+        }
+      }
+    } catch { /* unreadable membership = no member facts */ }
+    return {}
+  }
+
+  /**
+   * R7: create the session with the quick-launcher choices applied. The agent
+   * preset rides the creation metadata; the model rides the agent options AND
+   * is recorded as a durable `model/selection` right after creation (R62: the
+   * options alone vanish after a restart, which is how a session ended up with
+   * no model at all); the permission preset is applied right after creation
+   * because its service owns the session knob events. Every choice is optional,
+   * but every caller now passes a model.
    */
   private async createSessionWithOptions(
     cwd: string,
@@ -1845,22 +2038,39 @@ export class SupermemoryPanelService {
         if (ctx.agents.get(member.sessionId as never)) { sessionId = member.sessionId; break }
       }
     }
+    // R62: the branch-side route for this workspace, resolved ONCE through the
+    // shared entry (topic-set default > workspace branch default > host default;
+    // a member override joins below as the strongest durable fact).
+    const route = resolveModelForSession(
+      { ctx, store: this.store },
+      { kind: 'branch', workspaceKey: workspaceKeyOf(cwd), ...(topicSet.defaultModel ? { topicSetDefault: topicSet.defaultModel } : {}) },
+    )
     // 3. resume the most recent persisted member
     if (!sessionId && topicSet.members.length > 0) {
       const target = [...topicSet.members].sort((a, b) => b.lastActiveAt - a.lastActiveAt)[0]
+      const memberRoute = target.model ? parseMemberModel(target.model, target.reasoningEffort) : undefined
+      const resumeRoute = memberRoute ?? route.selection
       try {
-        const handle = await ctx.agents.resume({ resumeSessionId: target.sessionId as never })
+        const handle = await ctx.agents.resume({
+          resumeSessionId: target.sessionId as never,
+          ...(resumeRoute ? { agentOptions: { ...resumeRoute } } : {}),
+        })
         branchHandles.set(target.sessionId, { agent: handle.agent, dispose: () => handle.dispose() })
         sessionId = target.sessionId
       } catch { /* fall through to a fresh branch */ }
     }
     // 4. a fresh branch session
     if (!sessionId) {
+      // R62: a fresh branch has no recorded selection to fall back on, so a
+      // missing route is refused HERE (the old code created a bare agent and the
+      // first turn failed as UNKNOWN).
+      if (!route.selection) return { status: 'error', message: noModelMessage('branch', '创建分支会话') }
       sessionId = newId('branch')
       try {
         const handle = await ctx.agents.create({
           sessionId: sessionId as never,
           meta: { cwd },
+          agentOptions: { ...route.selection },
         })
         branchHandles.set(sessionId, { agent: handle.agent, dispose: () => handle.dispose() })
       } catch (error) {
@@ -1892,6 +2102,21 @@ export class SupermemoryPanelService {
       })
       const agent = branchHandles.get(sessionId)?.agent ?? ctx.agents.get(sessionId as never)
       if (!agent) return { status: 'error', message: '分支会话不在线，回复未送达。', id: sessionId }
+      // R62: the same guard every send path uses — keep a recorded model, fill a
+      // missing one from the precedence chain, refuse when nothing resolves.
+      const memberRow = topicSet.members.find((row) => row.sessionId === sessionId)
+      const memberOverride = memberRow?.model ? parseMemberModel(memberRow.model, memberRow.reasoningEffort) : undefined
+      const guarded = ensureAgentModel(
+        { ctx, store: this.store },
+        {
+          agent,
+          kind: 'branch',
+          cwd,
+          ...(topicSet.defaultModel ? { topicSetDefault: topicSet.defaultModel } : {}),
+          ...(memberOverride ? { memberOverride } : {}),
+        },
+      )
+      if (!guarded.ok) return { status: 'error', id: sessionId, message: guarded.message ?? noModelMessage('branch') }
       agent.followup(message as UserMessage)
       await touchTopicSet(this.store, topicSetId)
       return { status: 'ok', message: '已送入话题集分支。', id: sessionId }
@@ -2139,12 +2364,23 @@ export class SupermemoryPanelService {
    * plain hub. Multiple hits inside one tier resolve to the newest
    * `lastActiveAt`. Archived sets never badge.
    */
-  /** Guarded positive hub-record read: badge truth, same table resolveRole uses. */
-  private hubRecordOf(sessionId: string): boolean {
+  /**
+   * 需求⑤: a THREE-VALUED guarded hub-record read.
+   * - `true`  — a positive `hub_sessions` row EXISTS (hub truth);
+   * - `false` — the read succeeded and the row is absent（确实没有记录）;
+   * - `undefined` — the read itself failed (store not open, table threw, a
+   *   hand-over in progress). The badge must NOT become a fabricated `none`:
+   *   the caller returns `unknown` so the client keeps the last good badge and
+   *   retries. This mirrors resolveRole's evidence reading, but keeps the
+   *   failure distinguishable instead of collapsing it into "absent".
+   */
+  private hubRecordOf(sessionId: string): boolean | undefined {
+    const hubs = this.store?.hubs as { get?: (key: string) => unknown } | undefined
+    if (!hubs || typeof hubs.get !== 'function') return undefined
     try {
-      return Boolean(this.store?.hubs?.get?.(sessionId))
+      return Boolean(hubs.get(sessionId))
     } catch {
-      return false
+      return undefined
     }
   }
 
@@ -2152,23 +2388,32 @@ export class SupermemoryPanelService {
     const pluginBranch = isPluginBranchId(sessionId)
     let bestFork: { topicSetId: string; title: string; status: string; lastActiveAt: number } | undefined
     let bestRoot: { topicSetId: string; title: string; lastActiveAt: number } | undefined
-    for (const [topicSetId, topicSet] of this.store.topicsets.entries()) {
-      // status here is the TOPIC SET own status (active | archived); a member
-      // row is live | idle (schema.ts) and never active.
-      if (topicSet.status !== 'active') continue
-      for (const member of topicSet.members) {
-        if (member.sessionId !== sessionId) continue
-        // A plugin-minted branch is a branch whatever its member kind: a fresh
-        // dispatch records kind 'root' (its own session root), and R18's
-        // kind-based reading would have turned that branch into a hub-set.
-        if (pluginBranch || member.kind === 'fork') {
-          if (!bestFork || member.lastActiveAt > bestFork.lastActiveAt) {
-            bestFork = { topicSetId, title: topicSet.title, status: member.status, lastActiveAt: member.lastActiveAt }
+    // 需求⑤: a topic-set scan failure is a READ failure, not "no membership" —
+    // returning `none`/`hub` here would erase a real branch badge. `unknown`
+    // lets the client keep its last value and retry, so a transient store
+    // hiccup can never blank a correct badge.
+    let scanFailed = false
+    try {
+      for (const [topicSetId, topicSet] of this.store.topicsets.entries()) {
+        // status here is the TOPIC SET own status (active | archived); a member
+        // row is live | idle (schema.ts) and never active.
+        if (topicSet.status !== 'active') continue
+        for (const member of topicSet.members) {
+          if (member.sessionId !== sessionId) continue
+          // A plugin-minted branch is a branch whatever its member kind: a fresh
+          // dispatch records kind 'root' (its own session root), and R18's
+          // kind-based reading would have turned that branch into a hub-set.
+          if (pluginBranch || member.kind === 'fork') {
+            if (!bestFork || member.lastActiveAt > bestFork.lastActiveAt) {
+              bestFork = { topicSetId, title: topicSet.title, status: member.status, lastActiveAt: member.lastActiveAt }
+            }
+          } else if (!bestRoot || member.lastActiveAt > bestRoot.lastActiveAt) {
+            bestRoot = { topicSetId, title: topicSet.title, lastActiveAt: member.lastActiveAt }
           }
-        } else if (!bestRoot || member.lastActiveAt > bestRoot.lastActiveAt) {
-          bestRoot = { topicSetId, title: topicSet.title, lastActiveAt: member.lastActiveAt }
         }
       }
+    } catch {
+      scanFailed = true
     }
     if (bestFork) {
       return { kind: 'branch', topicSetId: bestFork.topicSetId, topicSetTitle: bestFork.title, status: bestFork.status }
@@ -2176,6 +2421,8 @@ export class SupermemoryPanelService {
     if (bestRoot) {
       return { kind: 'hub-set', topicSetId: bestRoot.topicSetId, topicSetTitle: bestRoot.title }
     }
+    // A definite branch minting is still definitive even when the scan failed.
+    if (isPluginBranchId(sessionId)) return { kind: 'none' }
     // R31 需求② + R35: a session in NO topic set is badged by POSITIVE evidence,
     // because the old catch-all `{kind:'hub'}` marked every foreign id (a branch
     // that has not joined a set yet, a subagent, a shell session) as a hub:
@@ -2187,8 +2434,12 @@ export class SupermemoryPanelService {
     //   unknown minting) stays unbadged (`none`) rather than being optimistically
     //   labelled a hub. Pre-R33 panel hubs get their record from the one-time
     //   title migration (src/hub-records-migration.ts).
-    if (isPluginBranchId(sessionId)) return { kind: 'none' }
-    if (this.hubRecordOf(sessionId)) return { kind: 'hub' }
+    const record = this.hubRecordOf(sessionId)
+    // 需求⑤: an unreadable record + an unreadable scan = unknown; an unreadable
+    // record alone is also unknown (the hub mark might still exist).
+    if (record === undefined) return { kind: 'unknown' }
+    if (record) return { kind: 'hub' }
+    if (scanFailed) return { kind: 'unknown' }
     return { kind: 'none' }
   }
 }
@@ -2372,6 +2623,17 @@ const PANEL_DESCRIPTORS = Object.freeze([
     parameters: [
       { name: 'cwd', wire: 'cwd', source: 'json', codec: { mode: 'strict', typeSymbol: 'dsh-supermemory#Cwd', create: () => ({ parse: (v: unknown) => v }) } },
       { name: 'patch', wire: 'patch', source: 'json', codec: { mode: 'strict', typeSymbol: 'dsh-supermemory#ModelDefaultsPatch', create: () => ({ parse: (v: unknown) => v }) } },
+    ],
+  },
+  {
+    // R61: exact-route reasoning efforts for the settings UI.
+    id: 'dsh-supermemory#supermemoryPanel/getModelReasoning',
+    service: 'supermemoryPanel', namespace: 'supermemoryPanel', method: 'getModelReasoning',
+    invocation: { kind: 'direct' },
+    result: { mode: 'strict', typeSymbol: 'dsh-supermemory#ModelReasoningView', create: () => ({ parse: (v: unknown) => v }) },
+    parameters: [
+      { name: 'provider', wire: 'provider', source: 'json', codec: { mode: 'strict', typeSymbol: 'dsh-supermemory#Provider', create: () => ({ parse: (v: unknown) => v }) } },
+      { name: 'model', wire: 'model', source: 'json', codec: { mode: 'strict', typeSymbol: 'dsh-supermemory#ModelId', create: () => ({ parse: (v: unknown) => v }) } },
     ],
   },
   {
@@ -2687,9 +2949,13 @@ const PANEL_DESCRIPTORS = Object.freeze([
  *    The registration therefore VERIFIES its endpoints and RETRIES instead of
  *    firing once (see attachPanelRegistration).
  */
-export function attachPanel(ctx: Context, store: Store | undefined): () => void {
+export function attachPanel(
+  ctx: Context,
+  store: Store | undefined,
+  options: { collectionProfile?: 'legacy' | 'balanced' | 'strict' } = {},
+): () => void {
   if (!store) return () => {}
-  const service = new SupermemoryPanelService(store, ctx)
+  const service = new SupermemoryPanelService(store, ctx, options)
   // Gateway validateBinding: the binding must point at THIS instance, and the
   // original it reads is the instance itself (no symbols.original on a plain
   // class instance), so a non-enumerable own property is enough.

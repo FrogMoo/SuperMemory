@@ -28,6 +28,7 @@ import { RECALL_BODY_MIN, recallMemories, renderRecallCard, tokenize, type Recal
 import { charCount, clipWithNote, dropNote } from './clip.ts'
 import { renderRecordLine } from './retrieval.ts'
 import { injectionTitle } from './injection-titles.ts'
+import { extractToolEvidence, hashText } from './retrieval-vocab.ts'
 import type { Memory } from './schema.ts'
 import type { Store } from './store.ts'
 
@@ -65,6 +66,8 @@ export interface RequestState {
   bestOverlap: number
   hot: boolean
   hinted: Set<string>
+  /** Cross-turn injected history: id -> content fingerprint + count/time. */
+  injectedHistory: Map<string, { fingerprint: string; count: number; lastTurn: number; lastAt: number }>
 }
 
 /** Why a later pre-step injected another card. */
@@ -83,8 +86,13 @@ export function clampText(text: string, cap: number): string {
   return text.slice(0, cap)
 }
 
-/** Start a fresh request state. */
-export function newState(turn: number, step: number, query: string): RequestState {
+/** Start a fresh request state (history may be carried over from a prior turn). */
+export function newState(
+  turn: number,
+  step: number,
+  query: string,
+  history?: Map<string, { fingerprint: string; count: number; lastTurn: number; lastAt: number }>,
+): RequestState {
   return {
     turn,
     step,
@@ -100,6 +108,7 @@ export function newState(turn: number, step: number, query: string): RequestStat
     bestOverlap: 0,
     hot: false,
     hinted: new Set(),
+    injectedHistory: new Map(history ?? []),
   }
 }
 
@@ -204,26 +213,56 @@ export function remainingChars(state: RequestState, config: RepeatConfig): numbe
   return Math.max(0, Math.floor(config.maxCharsPerRequest || 6000) - state.chars)
 }
 
-/** Query for a repeat recall: this request's user text plus recent tool output. */
+/** Legacy query for a repeat recall: this request's user text plus tool output. */
 export function buildQuery(state: RequestState, cap: number): string {
   const parts = [state.baseQuery, state.toolText].filter((part) => Boolean(part))
   return clampText(parts.join('\n'), cap).trim()
 }
 
-/** Drop memories already injected in this request (dedupe). */
-export function freshItems(items: RecallItem[], state: RequestState, config: RepeatConfig): RecallItem[] {
-  if (!config.dedupe) return items
-  return items.filter((item) => !state.injectedIds.has(item.memoryId))
+/**
+ * Structured query for the layered planner: intent and tool evidence are kept
+ * separate so a long stdout cannot become the user's intent (Q10).
+ */
+export function buildRetrievalQuery(state: RequestState): { intent: string; evidence: string } {
+  return {
+    intent: clampText(state.baseQuery, 2000).trim(),
+    evidence: extractToolEvidence(state.toolText, 600),
+  }
 }
 
-/** Record an injected card: advances the trigger baseline and the budgets. */
+/**
+ * Drop memories already injected in this request (dedupe) and cross-turn
+ * duplicates with the SAME content fingerprint. A changed body is allowed
+ * again (the conclusion moved on); the same old text is not.
+ */
+export function freshItems(items: RecallItem[], state: RequestState, config: RepeatConfig): RecallItem[] {
+  if (!config.dedupe) return items
+  return items.filter((item) => {
+    if (state.injectedIds.has(item.memoryId)) return false
+    const previous = state.injectedHistory.get(item.memoryId)
+    if (!previous) return true
+    return previous.fingerprint !== hashText(String(item.text ?? '').toLowerCase(), 8)
+  })
+}
+
+/** Record an injected card: budgets + same-request and cross-turn history. */
 export function commitCard(state: RequestState, step: number, items: RecallItem[], chars: number): void {
   state.lastRecallStep = step
   state.toolCalls = 0
   state.hot = false
   state.cards += 1
   state.chars += chars
-  for (const item of items) state.injectedIds.add(item.memoryId)
+  for (const item of items) {
+    state.injectedIds.add(item.memoryId)
+    const fingerprint = hashText(String(item.text ?? '').toLowerCase(), 8)
+    const previous = state.injectedHistory.get(item.memoryId)
+    state.injectedHistory.set(item.memoryId, {
+      fingerprint,
+      count: (previous?.count ?? 0) + 1,
+      lastTurn: state.turn,
+      lastAt: Date.now(),
+    })
+  }
 }
 
 /** Record a scan that produced no card, so the next trigger needs fresh calls. */
@@ -355,6 +394,8 @@ export interface Tracker {
   begin(sessionId: string, turn: number, step: number, query: string): RequestState
   ensure(sessionId: string, turn: number, step: number): RequestState
   get(sessionId: string): RequestState | undefined
+  /** Cross-turn injected ids of this session (id → fingerprint). */
+  recentInjected(sessionId: string): Map<string, { fingerprint: string; count: number; lastTurn: number; lastAt: number }>
   observe(sessionId: string, observation: ToolObservation, config: RepeatConfig, memories: Iterable<[string, Memory]>, memoryCap: number): void
   hasHinted(sessionId: string, name: string): boolean
   markHinted(sessionId: string, name: string): void
@@ -374,19 +415,23 @@ export function createTracker(): Tracker {
   }
   return {
     begin(sessionId, turn, step, query) {
-      const state = newState(turn, step, query)
+      const previous = states.get(sessionId)
+      const state = newState(turn, step, query, previous?.injectedHistory)
       touch(sessionId, state)
       return state
     },
     ensure(sessionId, turn, step) {
       const existing = states.get(sessionId)
       if (existing && existing.turn === turn) return existing
-      const state = newState(turn, step, '')
+      const state = newState(turn, step, '', existing?.injectedHistory)
       touch(sessionId, state)
       return state
     },
     get(sessionId) {
       return states.get(sessionId)
+    },
+    recentInjected(sessionId) {
+      return new Map(states.get(sessionId)?.injectedHistory ?? [])
     },
     observe(sessionId, observation, config, memories, memoryCap) {
       const state = states.get(sessionId)

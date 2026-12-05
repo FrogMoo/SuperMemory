@@ -69,6 +69,12 @@ export interface HubBranchView {
   hubs: string[]
   /** True when more than one hub dispatched into the same branch (跨中枢共享). */
   shared: boolean
+  /** R63: the branch's stable duty label ('' when legacy/unknown). */
+  purpose?: string
+  /** R63: explicit human seal (never a count trigger; Q15). */
+  sealed?: boolean
+  /** R63: observation-only reuse counter (never a gate). */
+  reuseCount?: number
 }
 
 /** Default cap for a hub card/railing (the hub is a launcher, not an archive). */
@@ -194,6 +200,11 @@ function projectBranch(
   if (topicSetId) view.topicSetId = topicSetId
   if (topicSet) view.topicSetTitle = topicSet.title
   if (latest.groupId) view.groupId = latest.groupId
+  // R63: duty + lifecycle facts are part of the branch identity now (bounded).
+  const purposeLabel = String(member?.purpose ?? '').trim()
+  if (purposeLabel) view.purpose = purposeLabel
+  if (member?.sealed === true) view.sealed = true
+  if (typeof member?.reuseCount === 'number' && member.reuseCount > 0) view.reuseCount = member.reuseCount
   const naming = titleRow(store, branchSessionId)
   view.titleState = naming?.state ?? ''
   view.autoTitleAvailable = Boolean(naming?.autoTitle || naming?.desiredTitle)
@@ -399,12 +410,16 @@ export function renderHubBranchesCard(
       ]
       // R30 需求④: tags are part of the branch's identity now (标题 + 标签).
       if (row.tags.length > 0) parts.push(`标签 ${row.tags.join(' / ')}`)
+      // R63: duty + lifecycle badges (reuse count is observation, never a quota).
+      if (row.purpose) parts.push(`用途 ${row.purpose}`)
+      if (row.sealed) parts.push('已封存')
+      if (row.reuseCount && row.reuseCount > 0) parts.push(`复用 ${row.reuseCount} 次`)
       if (row.shared) parts.push(`与另外 ${row.hubs.length - 1} 个中枢共享`)
       lines.push(`- ${row.title}（${parts.join(' · ')}）`)
     }
     if (rows.length > maxItems) lines.push(`- …另有 ${rows.length - maxItems} 个分支（面板可查看全部）`)
     lines.push(`共 ${rows.length} 个分支：${working} 工作中 / ${failed} 失败 / ${rows.length - working - failed} 空闲。`)
-    lines.push('继续同一分支用 mode=continue（忙则排队）；并行新任务用 tasks[]，每个任务独占一个分支并统一汇总。')
+    lines.push('同一任务的直接后续用 mode=continue（忙则排队）；mode=auto 只在同一用途的直接后续时复用，主题相近但职责不同会新建并附前序结论摘要。并行新任务用 tasks[]，每个任务独占一个分支并统一汇总。')
   }
   for (const section of setSections) {
     lines.push('')

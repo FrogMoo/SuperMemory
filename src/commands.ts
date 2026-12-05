@@ -203,8 +203,9 @@ async function runMemory(
         const result = await applyModelSelection(deps.model, { branchSessionId: parts[1] }, {
           provider: parts[2], model: parts[3], ...(parts[4] ? { reasoningEffort: parts[4] } : {}),
         })
+        if (result.error) return { kind: 'error', text: result.error }
         return result.applied
-          ? { kind: 'success', text: `已覆盖分支 ${parts[1]} 的模型为 ${parts[2]}/${parts[3]}${result.live ? '' : '（分支不在线，已记录，恢复后生效）'}` }
+          ? { kind: 'success', text: `已覆盖分支 ${parts[1]} 的模型为 ${parts[2]}/${parts[3]}${parts[4] ? '（思考强度 ' + parts[4] + '）' : ''}${result.live ? '' : '（分支不在线，已记录，恢复后生效）'}` }
           : { kind: 'error', text: '未找到该分支。' }
       }
       if (parts.length >= 2) {
@@ -213,7 +214,8 @@ async function runMemory(
         const result = await applyModelSelection(deps.model, { topicSetId: active }, {
           provider: parts[0], model: parts[1], ...(parts[2] ? { reasoningEffort: parts[2] } : {}),
         })
-        return { kind: 'success', text: `已设置默认模型 ${parts[0]}/${parts[1]}${result.live ? '（已应用到在线分支）' : ''}` }
+        if (result.error) return { kind: 'error', text: result.error }
+        return { kind: 'success', text: `已设置默认模型 ${parts[0]}/${parts[1]}${parts[2] ? '（思考强度 ' + parts[2] + '）' : ''}${result.live ? '（已应用到在线分支）' : ''}` }
       }
       return { kind: 'error', text: '用法：/memory model <provider> <model> [effort]' }
     }

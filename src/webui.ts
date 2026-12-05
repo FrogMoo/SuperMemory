@@ -25,7 +25,10 @@ import { buildExport } from './export.ts'
 import { scanWorkspace } from './filemap.ts'
 import { TITLE_MAX, assessConclusion, deriveTitle, mergeTags, normalizeTags, tagsOfBody } from './retrieval.ts'
 // R22 需求⑤: 管理台新建记忆与 memory_remember 共用集合归属判定。
-import { resolveCollectionForEntry, touchCollection } from './memory-collections.ts'
+import {
+  collectionWritePolicy, resolveCollectionForEntry, touchCollection,
+  type CollectionProfile, type CollectionWritePolicy,
+} from './memory-collections.ts'
 // R30 需求①: 管理台写路径与 memory_remember 共用同一套版本化更新（不允许绕过）。
 import {
   createMemoryVersioned, findMemoryByKey, memoryContentUnchanged, memoryHistoryOf,
@@ -62,6 +65,12 @@ export interface WebuiConfig {
    * the system browser, NOT from the embedded browser tab.
    */
   carrier: 'own' | 'auto'
+  /**
+   * R63: the collection WRITE policy of this console, derived from the plugin's
+   * recall profile. Omitted = the new default (balanced/category); 'legacy' is
+   * only ever an explicit rollback.
+   */
+  collectionProfile?: CollectionProfile
 }
 
 export interface WebuiHandle {
@@ -100,6 +109,8 @@ export function attachWebui(ctx: Context, store: Store | undefined, config: Webu
   if (!config.enabled || !store) return () => {}
   const theStore = store
   const theCtx = ctx
+  // R63: one write policy for the whole console (same rule as tools/panel).
+  const collectionPolicy: CollectionWritePolicy = collectionWritePolicy(config.collectionProfile)
   const token = config.token === 'off' ? '' : (config.token || randomUUID())
 
   // Static assets live next to the sources; the bundle is symlinked into the
@@ -139,7 +150,7 @@ export function attachWebui(ctx: Context, store: Store | undefined, config: Webu
           }
         } else if (req.method === 'GET' && readOnly) body = Object.fromEntries(url.searchParams.entries())
         else return sendJson(res, 405, { ok: false, error: readOnly ? 'GET or POST required' : 'POST required' }, head)
-        return await handleApi(res, route, body, theStore, logger, theCtx)
+        return await handleApi(res, route, body, theStore, logger, theCtx, collectionPolicy)
       }
       if (req.method !== 'GET' && !head) return sendJson(res, 405, { ok: false, error: 'GET required' }, head)
       // SECURITY: the shell used to hand the real token to ANY caller while its
@@ -288,6 +299,7 @@ async function handleApi(
   store: Store,
   logger: Logger,
   ctx?: Context,
+  writePolicy: CollectionWritePolicy = collectionWritePolicy(undefined),
 ): Promise<void> {
   const ws = text(body.ws)
   const fail = (error: string) => sendJson(res, 400, { ok: false, error })
@@ -341,7 +353,7 @@ async function handleApi(
             })
           }
           const assignment = await resolveCollectionForEntry(store, ws, { title, keywords, text: memText },
-            { now, ...(ctx ? { deps: { ctx, logger } } : {}) })
+            { now, ...(ctx ? { deps: { ctx, logger } } : {}), ...writePolicy })
           if ('error' in assignment) return fail(assignment.error)
           const result = await updateMemoryVersioned(store, ws, sameKey[0], {
             title, text: memText, tags: keywords,
@@ -359,7 +371,7 @@ async function handleApi(
       // memory_remember (related collection → append entry; no new collection).
       // R27 需求④.3: 与大模型判定同源（无 llm 服务时静默退化为相似度匹配）。
       const assignment = await resolveCollectionForEntry(store, ws, { title, keywords, text: memText },
-        { now, ...(ctx ? { deps: { ctx, logger } } : {}) })
+        { now, ...(ctx ? { deps: { ctx, logger } } : {}), ...writePolicy })
       if ('error' in assignment) return fail(assignment.error)
       // R30 需求①: 新建 v1 + 归档 v1 历史（版本化创建的唯一入口）。
       const id = await createMemoryVersioned(store, ws, {

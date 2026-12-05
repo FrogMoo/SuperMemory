@@ -1,14 +1,15 @@
 /**
- * Per-step context injection: the opening recall card (P0) and the in-request
- * repeat cards (requirement A).
+ * Per-step context injection: the opening recall card and the in-request repeat
+ * cards, on the layered retrieval plan (R63).
  *
  * Waterfall etiquette: always call next() and pass the FULL downstream decision
  * through (including startsRequestSeries), only appending messages.
- * A batch that carries a user-source message opens a new request (base recall +
- * fresh request state); every other step is a tool continuation and goes to the
- * repeat path. A single request can therefore receive several cards, bounded by
- * recall.repeat.maxCardsPerRequest / maxCharsPerRequest and de-duplicated by
- * memory id.
+ * A batch that carries a user-source message opens a new request (opening
+ * recall + fresh request state); every other step is a tool continuation and
+ * goes to the repeat path.
+ *
+ * P0 (R63): topic sets are ALWAYS filtered by workspaceKey — the old call
+ * passed every workspace's topic sets into the hint matcher (R8 leak).
  * @module supermemory/prestep
  */
 import type { Context } from '@deepseek-ai/cordis'
@@ -16,7 +17,7 @@ import type { PreStepDecision } from '@deepseek-ai/dsh-agent'
 import type { UserMessage, createUserMessage as CreateUserMessage } from '@deepseek-ai/dsh-llm'
 import { loadHostModule } from './host.ts'
 import {
-  buildQuery,
+  buildRetrievalQuery,
   canInjectCard,
   commitCard,
   commitScan,
@@ -30,6 +31,14 @@ import {
 } from './inrequest.ts'
 import { charCount, clipAtBoundary } from './clip.ts'
 import { matchTopicSets, renderRecallCard, type RecallOptions } from './recall.ts'
+import { listTopicSets } from './topicsets.ts'
+import {
+  allocateSharedBudget, createRerankCache,
+  planRecall, renderDiagnosticLine, shadowCompare,
+  type RerankPolicy, type RetrievalProfile, type RerankCache,
+} from './retrieval-plan.ts'
+import { createModelRerankRunner } from './rerank-model.ts'
+import { capabilityIndexRelevance, sortCapabilityIndexRows } from './capability.ts'
 import './services.ts'
 import type { Store } from './store.ts'
 import { workspaceKeyOf } from './store.ts'
@@ -37,6 +46,7 @@ import { isHubSession, listHubBranches, listTopicSetBranches, renderHubBranchesC
 import { capabilityRows, renderCapabilityIndex } from './capability.ts'
 import { resolveRole } from './role.ts'
 import { injectionSource } from './source.ts'
+import { estimateTokens } from './retrieval-vocab.ts'
 
 export interface PreStepConfig {
   enabled: boolean
@@ -45,6 +55,12 @@ export interface PreStepConfig {
   halfLifeDays: number
   maxChars: number
   injectStyle: 'gentle' | 'plain'
+  /** R63: legacy is the rollback path; balanced/strict use the layered plan. */
+  profile: RetrievalProfile
+  /** When legacy is active, compute balanced alongside and only log the diff. */
+  shadow: boolean
+  /** Conditional rerank; disabled + shadow by default (no per-turn model call). */
+  rerankPolicy: RerankPolicy
   /** R52: compact capability index (hub/branch sessions only). */
   capabilityIndex: {
     enabled: boolean
@@ -63,20 +79,46 @@ function textOf(message: UserMessage): string {
     .join('\n')
 }
 
-/** Options shared by the opening recall and every repeat recall. */
+/** Options shared by the opening recall and every repeat recall (legacy path). */
 function recallOptions(config: PreStepConfig): RecallOptions {
   return { limit: config.maxItems, minScore: config.minScore, halfLifeDays: config.halfLifeDays, now: Date.now() }
 }
 
 /**
  * R47: the re-fetch clue carried by every omission note. The user's own words
- * are the best `memory_recall` query, so the note quotes a short, cleaned
- * slice of them — long enough to be a real query, short enough to stay a hint.
+ * are the best memory_recall query, so the note quotes a short, cleaned slice.
  */
 function clipQueryHint(userText: string): string {
   const clean = String(userText ?? '').replace(/\s+/g, ' ').trim()
   const clipped = clipAtBoundary(clean, 24) || clean.slice(0, 24)
-  return `「${clipped}」`
+  return '「' + clipped + '」'
+}
+
+function relevance01(value: number): number {
+  if (!(value > 0)) return 0
+  return value / (value + 10)
+}
+
+/** Budget-aware card assembly for the balanced/strict path (shared budget). */
+function pickBudgets(input: {
+  /** One shared TOKEN budget (Q11); the renderer's char caps are derived from it. */
+  totalTokens: number
+  memoryDemand: number
+  branchDemand: number
+  capabilityDemand: number
+  memoryRelevance: number
+  capabilityRelevance: number
+}): { memory: number; branch: number; capability: number } {
+  const allocations = allocateSharedBudget(input.totalTokens, [
+    { key: 'memory', demand: input.memoryDemand, relevance: input.memoryRelevance },
+    { key: 'branch', demand: input.branchDemand, relevance: 0.25 },
+    { key: 'capability', demand: input.capabilityDemand, relevance: input.capabilityRelevance },
+  ])
+  return {
+    memory: allocations.get('memory') ?? 0,
+    branch: allocations.get('branch') ?? 0,
+    capability: allocations.get('capability') ?? 0,
+  }
 }
 
 /** Attach the recall-injecting pre-step listener. Returns the effect disposer. */
@@ -84,10 +126,16 @@ export function attachPreStep(
   ctx: Context,
   store: Store | undefined,
   config: PreStepConfig,
-  logger: { warn: (msg: string) => void },
+  logger: { warn: (msg: string) => void; info?: (msg: string) => void },
 ): () => void {
   if (!store || !config.enabled) return () => {}
   const activeStore: Store = store
+  // R63 (Q07-Q09): the REAL model seam, wired but inert by default. The factory
+  // is only consulted when the policy enables rerank (default false), and a
+  // wrapper with shadow=true only records the proposed order. No model call is
+  // made on turns where rerank is off/unavailable — the rule layer stays the
+  // deterministic floor. The cache is per-plugin and never stores bodies.
+  const rerankCache: RerankCache | undefined = config.rerankPolicy.enabled ? createRerankCache() : undefined
   let createMessage: typeof CreateUserMessage | undefined
   const ensureFactory = async () => {
     if (!createMessage) {
@@ -96,29 +144,27 @@ export function attachPreStep(
     }
     return createMessage
   }
-  // R57: the source kind IS the card label the host renders as
-  // 「上下文注入 <label>」 (dsh-client-ui-chat contextProducer → label = kind),
-  // so each injection passes its registry kind and the card title follows the
-  // content's first line without a second naming source.
   const build = async (text: string, kind: 'memory' | 'memoryRepeat') => {
     const factory = await ensureFactory()
-    return factory({
-      content: [{ type: 'text', text }],
-      source: injectionSource(kind, { form: 'recall' }),
-    })
+    return factory({ content: [{ type: 'text', text }], source: injectionSource(kind, { form: 'recall' }) })
   }
-  // R19 协同②: the hub↔branch/capability cards are NOTICE-style context about the
-  // hub's own delegates; R57 gives each its own label so the collapsed rows read
-  // 「上下文注入 supermemory-相关分支会话」 vs 「上下文注入 supermemory-相关能力」.
-  // No notice form is declared: it would require a summary line the host appends
-  // to the title, and the label already names the card.
   const buildNotice = async (text: string, kind: 'branch' | 'capability') => {
     const factory = await ensureFactory()
-    return factory({
-      content: [{ type: 'text', text }],
-      source: injectionSource(kind),
-    })
+    return factory({ content: [{ type: 'text', text }], source: injectionSource(kind) })
   }
+  /**
+   * R63: the rerank runner for THIS session. undefined when rerank is disabled
+   * (default) or the host exposes no model — in both cases planRecall records
+   * 'unavailable' and keeps the L1 order instead of inventing scores.
+   */
+  const rerankRunnerFor = (sessionId: string) => config.rerankPolicy.enabled
+    ? createModelRerankRunner({
+        ctx,
+        logger,
+        ...(sessionId ? { sessionId } : {}),
+        timeoutMs: config.rerankPolicy.timeoutMs,
+      })
+    : undefined
 
   return ctx.on('agent/pre-step', async (payload, next) => {
     let decision: PreStepDecision
@@ -144,59 +190,61 @@ export function attachPreStep(
         .slice(0, 2000)
       if (userText) {
         const state = config.tracker.begin(sessionId, turn, step, userText)
-        const items = recallScoped(activeStore, workspaceKey, userText, recallOptions(config))
-        // R19 需求⑧: the opening card also names the topic set the matched
-        // conclusions belong to, so the hub can answer/activate immediately.
-        const topicSets = matchTopicSets([...activeStore.topicsets.entries()], userText, 3)
-        // R47: the card is rendered WITH its budget (degradation by priority,
-        // omission notes) instead of being hard-sliced at maxChars afterwards —
-        // the old `.slice(0, maxChars)` cut mid-sentence/mid-tag with no sign.
-        const recallHint = `复取：memory_recall ${clipQueryHint(userText)}`
-        const card = renderRecallCard(items, config.injectStyle, topicSets, { budget: config.maxChars, hint: recallHint })
-        // R19 协同②: a hub also gets a compact statement of the branches it has
-        // started (title / state / owning set / shared-with-N-hubs), so "which
-        // branches do I have?" is answerable from context instead of guesswork.
-        // Branches never receive this card (isHubSession is false for them).
-        // R30 需求⑤.2: the card ALSO carries the matched topic sets' own branch
-        // lists (标题/标签/状态/最后活动) — the 「按话题集检索其下分支会话」 step
-        // of the routing, read from the durable ledger with no extra host call.
+        const rerankRunner = rerankRunnerFor(sessionId)
+        // P0-1: only THIS workspace's topic sets may enter the hint. The old
+        // matcher was handed every workspace's table (R8 cross-workspace leak).
+        const topicSets = matchTopicSets(listTopicSets(activeStore, workspaceKey), userText, 3)
+        const recallHint = '复取：memory_recall ' + clipQueryHint(userText)
+        const recentIds = [...state.injectedHistory.keys()]
+
+        // Shadow: compute balanced for observation while injecting legacy.
+        if (config.profile === 'legacy' && config.shadow) {
+          try {
+            const comparison = await shadowCompare(activeStore, workspaceKey, userText, {
+              scenario: 'prestep',
+              limit: config.maxItems,
+              halfLifeDays: config.halfLifeDays,
+              now: Date.now(),
+              recentIds,
+              rerankPolicy: config.rerankPolicy,
+            })
+            logger.info?.('supermemory: recall shadow ' + renderDiagnosticLine(comparison.balanced.diagnostics))
+          } catch (error) {
+            logger.warn('supermemory: recall shadow skipped: ' + String(error).slice(0, 160))
+          }
+        }
+
+        // ---- capability / branch candidates are gathered before the memory
+        // card so the balanced path can share ONE budget across the three cards.
         let branchesCard = ''
+        let branchRows: ReturnType<typeof listHubBranches> = []
+        let branchSections: Array<{ title: string; rows: ReturnType<typeof listTopicSetBranches> }> = []
         if (isHubSession(activeStore, agent)) {
           try {
-            const setSections = topicSets
+            branchSections = topicSets
               .slice(0, 2)
-              .map((set) => ({
-                title: set.title,
-                rows: listTopicSetBranches(activeStore, set.id, 4),
-              }))
+              .map((set) => ({ title: set.title, rows: listTopicSetBranches(activeStore, set.id, 4) }))
               .filter((section) => section.rows.length > 0)
-            branchesCard = renderHubBranchesCard(
-              listHubBranches(activeStore, sessionId),
-              { now: Date.now(), ...(setSections.length > 0 ? { topicSets: setSections } : {}) },
-            )
+            branchRows = listHubBranches(activeStore, sessionId)
+            branchesCard = renderHubBranchesCard(branchRows, { now: Date.now(), ...(branchSections.length > 0 ? { topicSets: branchSections } : {}) })
           } catch (error) {
             logger.warn('supermemory: hub branch card skipped: ' + String(error).slice(0, 160))
           }
         }
-        // R52: hub/branch sessions also get a compact CAPABILITY index. The body
-        // is never injected — it is loaded on demand with sm_cap_doc. Ordinary
-        // shell sessions (role 'other') receive nothing.
         let capabilityCard = ''
+        let capabilityRowsForCard: Array<{ name: string; title: string; description: string; scope?: string; whenToUse?: string; entry?: string; runnable?: boolean; entryDraft?: string; entryVerified?: boolean; enabled?: boolean; kind?: string; status?: string; loadCount?: number; runCount?: number; lastUsedAt?: number }> = []
+        let capabilityRelevance = 0
         if (config.capabilityIndex.enabled) {
           try {
             const role = resolveRole(activeStore, agent)
             if (role.role === 'hub' || role.role === 'branch') {
               const rows = workspaceKey ? capabilityRows(activeStore, workspaceKey) : []
-              capabilityCard = renderCapabilityIndex(rows.map((entry) => ({
+              capabilityRowsForCard = rows.map((entry) => ({
                 name: entry.record.name,
                 title: entry.record.title,
                 description: entry.record.description,
-                // R54: the renderer prefers the human title and rebuilds the
-                // sentence itself; scope is passed so the sentence keeps it.
                 ...(entry.record.scope ? { scope: entry.record.scope } : {}),
-                ...(entry.record.scope
-                  ? { whenToUse: '在 ' + entry.record.scope + ' 内遇到「' + entry.record.title + '」类任务时加载。' }
-                  : {}),
+                ...(entry.record.scope ? { whenToUse: '在 ' + entry.record.scope + ' 内遇到「' + entry.record.title + '」类任务时加载。' } : {}),
                 entry: entry.record.entry,
                 runnable: entry.record.runnable,
                 entryDraft: entry.record.entryDraft,
@@ -204,25 +252,112 @@ export function attachPreStep(
                 enabled: entry.record.enabled,
                 kind: entry.record.kind,
                 status: entry.row.status,
-              })), {
-                maxItems: config.capabilityIndex.maxItems,
-                budget: Math.min(config.capabilityIndex.maxChars, config.maxChars),
-              }).text
+                loadCount: entry.record.loadCount,
+                runCount: entry.record.runCount,
+                ...(entry.record.lastUsedAt !== undefined ? { lastUsedAt: entry.record.lastUsedAt } : {}),
+              }))
+              capabilityRowsForCard = sortCapabilityIndexRows(capabilityRowsForCard, userText)
+              capabilityRelevance = Math.min(1, (capabilityRowsForCard[0] ? capabilityIndexRelevance(capabilityRowsForCard[0], userText) : 0) / 12)
             }
           } catch (error) {
             logger.warn('supermemory: capability index card skipped: ' + String(error).slice(0, 160))
           }
         }
+        const renderCapability = (budget: number): string => capabilityRowsForCard.length === 0 ? '' : renderCapabilityIndex(capabilityRowsForCard, {
+          maxItems: config.capabilityIndex.maxItems,
+          budget,
+          query: userText,
+        }).text
+        const capabilityFull = renderCapability(Math.max(config.capabilityIndex.maxChars, config.maxChars))
+
+        // ---- memory cards
+        let card = ''
+        let injectedItems: Array<{ memoryId: string; title: string; text: string; score: number; createdAt: number; keywords: string[] }> = []
+        if (config.profile === 'legacy') {
+          const items = recallScoped(activeStore, workspaceKey, userText, recallOptions(config))
+          injectedItems = items
+          // Legacy rollback: exactly the old render call (kept for source/DOM parity).
+          card = renderRecallCard(items, config.injectStyle, topicSets, { budget: config.maxChars, hint: recallHint })
+        } else {
+          const plan = await planRecall(activeStore, workspaceKey, userText, {
+            profile: config.profile,
+            scenario: 'prestep',
+            limit: config.maxItems,
+            halfLifeDays: config.halfLifeDays,
+            now: Date.now(),
+            recentIds,
+            rerankPolicy: config.rerankPolicy,
+            ...(rerankRunner ? { rerankRunner } : {}),
+            ...(rerankRunner && rerankCache ? { rerankCache } : {}),
+          })
+          logger.info?.('supermemory: recall diag ' + renderDiagnosticLine(plan.diagnostics))
+          injectedItems = plan.items
+          const memoryFull = plan.items.length > 0 ? renderRecallCard(plan.items, config.injectStyle, topicSets) : ''
+          const budgets = pickBudgets({
+            // Token estimates are the single budget unit. CJK ≈ 1 token/char,
+            // so using the token budget as the renderer's char cap is
+            // conservative (Latin text gets slightly less room, never more).
+            totalTokens: config.maxChars,
+            memoryDemand: estimateTokens(memoryFull),
+            branchDemand: estimateTokens(branchesCard),
+            capabilityDemand: estimateTokens(capabilityFull),
+            memoryRelevance: plan.items[0] ? relevance01(plan.items[0].score) : 0,
+            capabilityRelevance,
+          })
+          // budget:0 means "unbounded" to the renderer — never pass it by accident.
+          if (memoryFull && budgets.memory >= 160) {
+            card = renderRecallCard(plan.items, config.injectStyle, topicSets, { budget: budgets.memory, hint: recallHint })
+          }
+          if (!card && plan.items.length > 0) {
+            // The memory allocation was too small to render a meaningful card;
+            // do not fall back to noise, just leave the card out.
+            logger.info?.('supermemory: recall card skipped (budget) ' + renderDiagnosticLine(plan.diagnostics))
+          }
+          // Branch card shares the budget: shrink rows (never hard-slice text).
+          if (branchesCard) {
+            if (budgets.branch < 120) branchesCard = ''
+            else if (charCount(branchesCard) > budgets.branch) {
+              const maxItems = Math.max(1, Math.min(8, Math.floor(budgets.branch / 110)))
+              branchesCard = renderHubBranchesCard(branchRows, { now: Date.now(), maxItems, ...(branchSections.length > 0 ? { topicSets: branchSections } : {}) })
+              if (charCount(branchesCard) > budgets.branch) branchesCard = ''
+            }
+          }
+          // Capability gets its shared allocation plus any memory allocation it
+          // did not use (memory is still preferred: it was allocated first).
+          let capabilityBudget = budgets.capability
+          // If the memory card could not be rendered, its allocation is reused
+          // rather than silently burning budget.
+          if (!card) capabilityBudget += budgets.memory
+          capabilityCard = capabilityBudget >= 160 ? renderCapability(capabilityBudget) : ''
+          // Q06/Q10: a generic/short/empty request must not trigger ANY automatic
+          // card (memory, branch or capability). Explicit memory_recall is
+          // scenario='tool' and unaffected.
+          if (plan.decision.abstained && plan.decision.reason.startsWith('query-')) {
+            branchesCard = ''
+            capabilityCard = ''
+          }
+        }
+        // Legacy path keeps its old independent capability budget (rollback).
+        if (config.profile === 'legacy') {
+          capabilityCard = capabilityRowsForCard.length > 0
+            ? renderCapabilityIndex(capabilityRowsForCard, {
+                maxItems: config.capabilityIndex.maxItems,
+                budget: Math.min(config.capabilityIndex.maxChars, config.maxChars),
+                query: userText,
+              }).text
+            : ''
+        }
         if (!card && !branchesCard && !capabilityCard) return decision
         const appended = []
         if (card) {
           const message = await build(card, 'memory')
-          // Code points, the same unit the card budget counts in.
-          commitCard(state, step, items, charCount(card))
+          commitCard(state, step, injectedItems, charCount(card))
           appended.push(message)
         }
         if (branchesCard) appended.push(await buildNotice(branchesCard, 'branch'))
         if (capabilityCard) appended.push(await buildNotice(capabilityCard, 'capability'))
+        const totalChars = charCount(card) + charCount(branchesCard) + charCount(capabilityCard)
+        logger.info?.('supermemory: prestep cards chars=' + totalChars + ' tokens≈' + estimateTokens(card + branchesCard + capabilityCard))
         return { ...decision, messages: [...messages, ...appended] }
       }
       // Tool continuation: requirement A repeat path.
@@ -231,28 +366,52 @@ export function attachPreStep(
       if (!canInjectCard(state, config.repeat)) return decision
       const reason = triggerOf(state, step, config.repeat)
       if (!reason) return decision
-      const query = buildQuery(state, 2000)
-      if (!query) {
-        commitScan(state, step)
-        return decision
+      if (config.profile === 'legacy') {
+        const query = buildRetrievalQuery(state).intent
+        if (!query) { commitScan(state, step); return decision }
+        const items = freshItems(recallScoped(activeStore, workspaceKey, query, recallOptions(config)), state, config.repeat)
+        // R47/R50: budget-aware repeat card; kept verbatim for legacy rollback.
+        const text = renderRepeatCard(items, config.injectStyle, '', {
+          budget: Math.min(config.maxChars, remainingChars(state, config.repeat)),
+          hint: '复取：memory_recall ' + clipQueryHint(query),
+        })
+        if (!text || items.length === 0) { commitScan(state, step); return decision }
+        const message = await build(text, 'memoryRepeat')
+        commitCard(state, step, items, charCount(text))
+        return { ...decision, messages: [...messages, message] }
       }
-      const items = freshItems(recallScoped(activeStore, workspaceKey, query, recallOptions(config)), state, config.repeat)
-      // R47/R50: budget-aware repeat card (priority: header > records >
-      // omission note). The old hard slice is replaced by a renderer that
-      // degrades and says what it left out. R50 removed the composite catalog.
-      const text = renderRepeatCard(items, config.injectStyle, '', {
-        budget: Math.min(config.maxChars, remainingChars(state, config.repeat)),
-        hint: `复取：memory_recall ${clipQueryHint(query)}`,
+      const retrievalQuery = buildRetrievalQuery(state)
+      if (!retrievalQuery.intent && !retrievalQuery.evidence) { commitScan(state, step); return decision }
+      const repeatRerankRunner = rerankRunnerFor(sessionId)
+      const budget = Math.min(config.maxChars, remainingChars(state, config.repeat))
+      const plan = await planRecall(activeStore, workspaceKey, retrievalQuery.intent, {
+        profile: config.profile,
+        scenario: 'prestep',
+        limit: config.maxItems,
+        halfLifeDays: config.halfLifeDays,
+        now: Date.now(),
+        budgetTokens: budget,
+        excludeIds: state.injectedIds,
+        recentIds: [...state.injectedHistory.keys()],
+        evidence: retrievalQuery.evidence,
+        evidenceWeight: 0.35,
+        rerankPolicy: config.rerankPolicy,
+        ...(repeatRerankRunner ? { rerankRunner: repeatRerankRunner } : {}),
+        ...(repeatRerankRunner && rerankCache ? { rerankCache } : {}),
       })
-      if (!text || items.length === 0) {
-        commitScan(state, step)
-        return decision
-      }
+      logger.info?.('supermemory: recall repeat diag ' + renderDiagnosticLine(plan.diagnostics))
+      const items = plan.items
+      const repeatBudget = Math.min(config.maxChars, remainingChars(state, config.repeat))
+      if (repeatBudget <= 0) { commitScan(state, step); return decision }
+      const text = renderRepeatCard(items, config.injectStyle, '', {
+        budget: repeatBudget,
+        hint: '复取：memory_recall ' + clipQueryHint(retrievalQuery.intent || retrievalQuery.evidence),
+      })
+      if (!text || items.length === 0) { commitScan(state, step); return decision }
       const message = await build(text, 'memoryRepeat')
       commitCard(state, step, items, charCount(text))
       return { ...decision, messages: [...messages, message] }
     } catch (error) {
-      // Hard constraint: the hub is never blocked by the memory plugin.
       logger.warn('supermemory: recall injection skipped: ' + String(error).slice(0, 200))
       return decision
     }

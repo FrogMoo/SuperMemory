@@ -78,6 +78,19 @@ export function openQuestionsOfDispatch(store: Store | undefined, dispatchId: st
   return rows
 }
 
+/** R61: ids of the open blocking model-error questions of one dispatch. */
+export function openModelQuestionIdsOfDispatch(store: Store | undefined, dispatchId: string): string[] {
+  const table = questionsOf(store)
+  if (!table) return []
+  const ids: string[] = []
+  for (const [id, question] of table.entries()) {
+    if (question.status !== 'open' || question.dispatchId !== dispatchId) continue
+    if (!question.blocking || !question.title.startsWith('模型错误需裁决：')) continue
+    ids.push(id)
+  }
+  return ids
+}
+
 /** Open questions of one parallel group (all members), oldest first. */
 export function openQuestionsOfGroup(store: Store | undefined, groupId: string): Question[] {
   const table = questionsOf(store)
@@ -127,6 +140,28 @@ export function questionsForHub(
   }
   rows.sort((a, b) => a.question.createdAt - b.question.createdAt)
   return rows
+}
+
+/**
+ * R61: the first UNRESOLVED blocking model/quota question of one workspace.
+ * This is the dispatch gate's evidence: while a user decision is pending, new
+ * dispatches must not silently pile more work onto the same exhausted route.
+ */
+export function openModelBlockingQuestion(
+  store: Store | undefined,
+  workspaceKey: string,
+): { id: string; question: Question } | undefined {
+  const table = questionsOf(store)
+  if (!table || !store) return undefined
+  const ownSets = topicSetIdsOf(store, workspaceKey)
+  for (const [id, question] of table.entries()) {
+    if (question.status !== 'open' || !question.blocking) continue
+    if (!question.title.startsWith('模型错误需裁决：')) continue
+    // Workspace isolation: a question without a topic set cannot be attributed.
+    if (!question.topicSetId || !ownSets.has(question.topicSetId)) continue
+    return { id, question }
+  }
+  return undefined
 }
 
 /** Open questions visible to one hub (the aggregation queue). */
@@ -194,10 +229,6 @@ export async function raiseQuestion(
   branchSessionId: string,
   input: RaiseQuestionInput,
 ): Promise<RaiseQuestionResult> {
-  const table = questionsOf(store)
-  if (!table) {
-    return { status: 'error', message: '问题存储不可用（存储域未打开），问题未上交；请把该问题写进最终汇报。' }
-  }
   const found = dispatchOfBranch(store, branchSessionId)
   if (!found) {
     return {
@@ -206,11 +237,47 @@ export async function raiseQuestion(
         + '中枢需要用户裁决时直接用 ask_user_question；不需要裁决时按最合理解释继续。',
     }
   }
-  const [dispatchId, dispatch] = found
+  return raiseQuestionForDispatch(store, found[0], input)
+}
+
+/**
+ * R61: persist one question against an EXACT dispatch id.
+ *
+ * The observe/dispatch failure paths have the dispatch row in hand and must not
+ * let dispatchOfBranch pick a sibling. Idempotent per (dispatchId, title): a
+ * repeated settle tick reuses the open question instead of duplicating it.
+ */
+export async function raiseQuestionForDispatch(
+  store: Store,
+  dispatchId: string,
+  input: RaiseQuestionInput,
+): Promise<RaiseQuestionResult> {
+  const table = questionsOf(store)
+  if (!table) {
+    return { status: 'error', message: '问题存储不可用（存储域未打开），问题未上交；请把该问题写进最终汇报。' }
+  }
+  const dispatch = store.dispatches.get(dispatchId)
+  if (!dispatch) {
+    return { status: 'error', message: '派发 ' + dispatchId + ' 不存在，问题无法关联。' }
+  }
+  const branchSessionId = dispatch.branchSessionId
   const title = clip(input.title, 80)
   const text = clipLong(input.question, 2000)
   if (!title) return { status: 'error', message: 'title 不能为空：给出一句可扫读的问题标题。' }
   if (!text) return { status: 'error', message: 'question 不能为空：写清要用户裁决什么。' }
+  // Idempotent: a repeated settle tick (or a retried failure report) must not
+  // pile up duplicate blocking questions for one dispatch.
+  for (const [id, existing] of table.entries()) {
+    if (existing.status === 'open' && existing.dispatchId === dispatchId && existing.title === title) {
+      return {
+        status: 'recorded',
+        questionId: id,
+        dispatchId,
+        blocking: existing.blocking,
+        message: '该派发已存在同一问题（' + id + '），未重复登记。',
+      }
+    }
+  }
   const options = (input.options ?? []).map((option) => clipMarked(option, 120)).filter(Boolean).slice(0, 8)
   const blocking = input.blocking === true
   const now = Date.now()

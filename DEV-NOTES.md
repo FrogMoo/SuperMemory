@@ -4573,3 +4573,125 @@ append/rename，被宿主的重入保护拒绝，而空 logger 把错误吞掉�
 - **npm**：`npm publish --access public`（本机为 granular token，package:write + bypass 2FA）；registry / access 以 `publishConfig` 为准。
 - 各远端最终 SHA、npm tarball / shasum / dist-tags、Release URL 属于**可变运行时事实**，不写进 tag 指向的提交（否则每次发布都要为写哈希再改一次版本）；以本轮发布报告与 SuperMemory 记忆为准。
 
+## 73. R62：会话模型解析与持久化修复——插件创建/恢复/唤起的会话永不再"没有 provider/model"（2026-12-05）
+
+### 73.1 真实症状与根因
+
+用户侧看到的是：插件创建的中枢/分支会话第一轮就失败，日志里只有 UNKNOWN，没有任何模型路由。宿主
+`dsh-agent-loop` 的 `Agent.preStep`（0.2.2-rc.5）在开游前做了这件事：
+
+```js
+const selection = this.model.current();
+if (selection === void 0) throw new Error(`agent "${this.id}" has no provider/model: set AgentOptions.provider and AgentOptions.model or record a model selection`);
+```
+
+`AgentModel.current()` 的语义是 `recorded(pending ?? lastUsed) ?? 创建时的 options`，而 `select()` 才会
+往会话里追加 durable 的 `model/selection`。于是旧链路有三个叠加的缺口：
+
+1. **创建**：`createHubSession` / `createTopicSetSession` / `acquireBranch` 在"没有 `model_defaults` 行"
+   时**不传 AgentOptions**（等于创建裸 agent）；`createTopicSetSession` 甚至从不读话题集默认模型。
+2. **持久化**：即便创建时带了 options，那也只是**内存里的 fallback**——进程重启/宿主 GUI 自己 resume
+   时没有人再传 options，会话就"没有模型"了（这正是 2026-11-29 那个插件中枢的真实成因）。
+3. **恢复/唤起**：panel 发消息、memory_resume、reconcile 重派发、branch-restore 重新 attach、
+   relay 回送中枢，全部直接 `followup()`，从不校验模型；失败被宿主推迟到 turn 里以 UNKNOWN 出现。
+
+R41 的默认模型（`model_defaults`）与 R61 的思考强度/错误恢复都没有修这个缺口：R41 只处理"有默认行"
+的情况，R61 只处理"用户裁决后换模型"的续跑。
+
+### 73.2 统一解析入口（唯一优先级）
+
+`src/model-resolve.ts` 是唯一入口：`resolveModelForSession`（优先级）与 `ensureAgentModel`（守卫 +
+持久化）。顺序固定为：
+
+| # | 来源 | 说明 |
+| --- | --- | --- |
+| 1 | `explicit` | 启动器显式选择 / `memory_set_model` / `memory_resume` 的 model（用户裁决） |
+| 2 | `memberOverride` | 分支级持久覆盖（`/memory model branch`、面板）——用户决定，紧跟显式 |
+| 3 | `topicSetDefault` | 话题集默认模型 |
+| 4 | `workspace` | 工作区 kind 默认（hub / branch，表 `model_defaults`） |
+| 5 | `hub` | 中枢 agent 的**当前** selection |
+| 6 | `host` | 宿主默认：`ctx.agentDefaultModel.currentSelection()` |
+| 7 | 无 | 调用方必须拒绝创建/唤醒，并给出可操作原因 |
+
+- 宿主服务用**可选 `ctx.get('agentDefaultModel')`** 读取（不新增 inject）：服务缺失/旧宿主/空
+  `provider`/`model` 一律视为"没有宿主默认"，绝不伪造路由；`reasoningEffort` 原样保留。
+- 完整 selection 的判定在 `asSelection()`：provider+model 都必须是非空字符串。
+- `ensureAgentModel`：agent 无 `model` 接口（旧宿主）→ `ok:'unsupported'` 降级；已有**不同**选择 →
+  `kept` 绝不覆盖；已有**相同**选择 → 仍 `select()`（已记录时 no-op；只在创建 options 里时正是把
+  fallback 变成 durable 的一步）；没有选择 → 解析后 `select()` 并回读确认；解析不到 → `ok:false` +
+  「该会话没有可用模型…请先在 SuperMemory 面板「设置 → 默认模型」…」；`select()` 抛错/回读仍空 →
+  同样 `ok:false` 且带原因（异步错误可诊断）。
+- `ModelUnavailableError`（code `MODEL_UNAVAILABLE`）让派发/续跑路径把它归类为 `model-route`
+  确定性错误（阻塞问题），而不是 UNKNOWN。
+
+### 73.3 接入的入口（全部）
+
+| 入口 | 位置 | 行为 |
+| --- | --- | --- |
+| 新建中枢 | `src/panel.ts:1733` `createHubSession` | 解析 → 无则**拒绝创建**（不建裸会话）→ options + `guardCreatedModel` 持久化 |
+| 新建话题集会话 | `src/panel.ts:1658` `createTopicSetSession` | 话题集默认也参与；同样拒绝裸创建并持久化 |
+| 面板发消息 | `src/panel.ts:1506` `sendSessionMessage` | **先**取/恢复 agent → 守卫（role=hub/branch，带成员覆盖/话题集默认）→ 才构造消息与 followup；失败即拒绝 |
+| 面板话题集回复 | `src/panel.ts:2005` `followupTopicSet` | 新分支必须有路由；resume 带路由；followup 前再守卫 |
+| 派发/续接分支 | `src/dispatch.ts:1014` `acquireBranch` | live/held/resume 全路径 `ensureBranchAgent`（`dispatch.ts:167` 定义）；新分支无路由 → `ModelUnavailableError`；fork 同（`forkFromParent`） |
+| 派发失败分类 | `src/dispatch.ts:773` `dispatchOne` | `ModelUnavailableError` → `model-route`/确定性/阻塞问题 + 可操作回执 |
+| memory_resume | `src/resume.ts:488` | 续跑前守卫；不可解析 → 直接 error，**不建回执行、不 followup** |
+| 重启对账重投 | `src/reconcile.ts:198` | 恢复分支后守卫；不可解析 → 行标 `failed/model-route` + 真实回执，不 followup |
+| 启动重新 attach | `src/branch-restore.ts:254` | resume 后守卫；不可解析 → 记入 `failed`（保留会话、下次可修） |
+| relay 回送中枢 | `src/observe.ts:657 / 779` | 中枢无模型 → **不 followup**，投递保持 pending（可重试），日志给原因 |
+| 启动对账补投 relay | `src/reconcile.ts:315` | 同上（pending 行在 hub 重新上线时补投）：无模型 → 行保持 pending，不唤醒 turn |
+
+R61 的显式 `options.model` / `applyBranchModelOverride` / 成员行 `reasoningEffort` 语义全部保留：
+本轮的解析器把它们当作"显式/分支覆盖"放在最高优先级，不改变既有裁决路径。
+
+### 73.4 旧会话懒修复（安全、幂等、不批量改库）
+
+`src/hub-model-repair.ts:65` `repairPluginHubModels`，在启动链 hub 记录迁移之后执行一次
+（`src/index.ts:547`）：
+
+- 只遍历**插件自己的 hub 表**（`store.hubs`，即由面板/派发/话题集根创建的中枢）；
+- 只修**当前 live**（`ctx.agents.get` 有 agent）的会话——冷会话不会被 resume 只为写一条事件；
+- 只修 `model.current()` 为空的会话：已有 pending/lastUsed/用户显式选择的一律跳过；
+- `select()` 对已记录的选择是 no-op，因此重复执行天然幂等（`R62-6` 断言第二次 repaired=0）；
+- 每次最多 `HUB_MODEL_REPAIR_LIMIT=64` 行，每条修复写一行审计日志（id ← 路由/来源），失败只 warn；
+- 真正的主力仍是**打开/发消息/恢复时的懒修复**（73.3），启动趟只是给已开着的会话一次机会。
+
+### 73.5 文案修正（设置页不再暗示裸创建）
+
+`src/client/locales.ts`：`settings.models.follow` → 「跟随宿主默认（最终回退）」；
+`settings.models.hint` 说明"解析到的模型会写进会话、重启后仍有效；全都没有时提示先配置模型，而不是
+创建一个没有模型的会话"；`settings.models.precedence` 补全为 显式 > 分支覆盖 > 话题集 > 分支默认 >
+中枢当前 > 宿主默认（新建中枢：显式 > 中枢默认 > 中枢当前 > 宿主默认），并写明"全空不创建裸会话"。
+`createSessionWithOptions` 的注释同步改成"options + durable selection"。
+
+### 73.6 断言与闸门（本轮实测）
+
+- `scripts/mechanism-smoke.mjs`：**改写**把缺陷固化成预期的旧断言（原
+  `after reset the host default applies (no forced model)` → 断言无 agentOptions）为
+  **宿主默认同时落 options 与 `model/selection`**；新增 **R62-1…R62-6**：
+  优先级六档（含空宿主默认=无、reasoningEffort 完整）、守卫语义（自愈/不覆盖/同路由补齐/不可解析/
+  写入失败/无 model 接口降级）、创建入口（宿主默认/全空拒绝且不 create）、发送入口（live 自愈/
+  拒绝时不 followup/用户模型不动）、分支链路（三链全空回退宿主；无宿主则可操作错误 + 不建分支 +
+  行分类 model-route）、旧会话懒修复（只修 live 无记录、用户选择与冷会话不动、幂等）、relay 回送
+  （中枢无模型不 followup 且保持 pending；有宿主默认可自愈后再投递）。
+  顺带为需要新建会话的既有 fixture 补上 `agentDefaultModel` 假服务（R59-10 / F3 / R30-B4 / R19 并行组 /
+  R24-2 / R25-2 / R23 stubCtx）。
+- `src/panel.ts:452` `setPanelMessageFactory`：host-free 冒烟无法解析宿主消息工厂，这是发送路径守卫
+  测试的唯一缝（生产不调用；测试结束复位）。
+- 闸门（真实执行）：`pnpm typecheck` 双工程 **exit 0**；`pnpm build` **exit 0**（宿主 13 文件
+  1.05 MB + client 200.93 kB，wrap 194,103 bytes）；`pnpm smoke` **exit 0**：core **43** /
+  mechanism **148** / webui **35** / client-sim **SIM SMOKE OK** / capability **20 组** /
+  workspace-scope **6 组** / model-recovery **11 组**。mechanism 的 R62 断言为 **R62-1…R62-7**
+  （149 项）。
+
+### 73.7 剩余风险与需要中枢执行的动作
+
+- **必须先重载插件**才生效（本轮未重载、未提交）：`plugin_manager` 重载 dsh-supermemory，然后刷新 GUI。
+- 重载后：既有"裸"中枢只要被打开/发消息/被派发，就会自动补模型；启动趟只能覆盖重载时仍 live 的会话。
+- 若某个部署**既没有**工作区默认、**也没有**宿主默认：新建会话会被拒绝并提示配置（这是有意的——
+  创建必然失败的会话没有意义）；用户可显式选模型或先设置默认。
+- 宿主 GUI **自己** resume 一个从未被本插件补过模型、且宿主默认也为空的冷会话时，本插件无法介入
+  （那条路径不经过插件）；一旦该会话被本插件的发送/续跑/回派路径处理，就会自愈并持久化。
+- 本轮与并行的 R61（思考强度/错误恢复/成员覆盖）在同一工作树：R61 的 `reasoningEffort` 字段与
+  `memory_resume` 裁决参数被本解析器当作最高优先级的显式输入保留；集成轮需按顺序 typecheck/build/smoke
+  再重载。
+

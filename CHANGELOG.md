@@ -2,6 +2,57 @@
 
 本仓库采用[语义化版本](https://semver.org/lang/zh-CN/)。首个正式 Release 之前的所有开发轮次（R1–R31，2026-11-16 → 2026-11-23）合并计入 `v1.0.0`。
 
+## [1.6.0] - 2026-12-06
+
+发布轮（R61–R63）：合并 1.5.0 之后三轮未发布的改动——**分支真实错误与思考强度（R61）**、**会话模型解析与持久化修复（R62）**、**记忆质量 / 精准检索 / 分支生命周期（R63）**。工具名、包名、存储域与 domain version 均不变。
+
+### R61：分支真实错误、错误闸门与思考强度
+
+- 新增 `src/model-errors.ts`：从 `turn/end.reason` 或创建/唤醒异常中提取 provider/model、code、stage、message 并做凭证脱敏；区分确定性错误（quota / billing / auth / model-route / context → 必须用户裁决）与可重试错误（rate-limit / timeout / network / 5xx → 只记录，**绝不自动重试**）。
+- 分支失败不再只回送「failed」：relay 错误卡与并行组汇总都带真实错误；同时生成一条 blocking 问题（来源分支、任务、已完成的进度、defaultPlan、可操作选项）。
+- 错误闸门：存在未裁决的模型类阻塞问题时 `memory_dispatch` 拒绝新派发；并行组只在确定性模型错误时停止后续成员，限流等可重试错误不连坐。
+- `memory_resume` 支持 `allowFailed=true` + `provider` / `model`（可选 `reasoningEffort`）：确定性错误必须换模型，可重试错误才允许原模型重试；续跑沿用原分支并携带原任务、已完成部分与真实错误上下文。
+- 思考强度（reasoningEffort）进入持久化选择：成员覆盖、`memory_set_model`、面板默认模型与精确模型档位目录校验；分支行持久化 `reasoningEffort`，重启/续跑不丢档位。
+- 新增 `scripts/model-recovery-smoke.mjs`（R61-1…R61-11）：提取/分类/问题/relay/档位/续跑策略/端到端/启动前失败/组停止/裁决续跑/面板。
+
+### R62：会话模型解析与持久化修复
+
+- 新增 `src/model-resolve.ts`（唯一解析入口）：显式 > 分支成员覆盖 > 话题集默认 > 工作区默认 > 中枢当前 > 宿主默认 > 无；`ensureAgentModel` 绝不覆盖已有不同选择，已有相同选择也 `select()` 把创建 options 落成持久选择，不可解析/写入失败给出可操作原因。
+- `ModelUnavailableError`（`MODEL_UNAVAILABLE`）在派发/续跑路径归类为 `model-route` 确定性错误并生成阻塞问题，不再以 UNKNOWN 出现。
+- 覆盖所有创建/恢复/唤起入口：新建中枢、新建话题集会话、面板发消息、话题集回复、`acquireBranch`（live/held/resume/fork）、`memory_resume`、重启对账重投、启动重新 attach、relay 回送中枢与启动补投；全空时**拒绝创建裸会话**并提示先配置模型。
+- 新增 `src/hub-model-repair.ts`：启动时对**当前 live** 的插件自有中枢做一次懒修复（只补无记录者、最多 64 条、幂等、失败只 warn）；冷会话由发送/续跑守卫按需修复。
+- 面板文案：默认模型改为「跟随宿主默认（最终回退）」，补全优先级说明与「全空不创建裸会话」（`scripts/mechanism-smoke.mjs` R62-1…R62-7）。
+
+### R63：记忆质量、精准检索与分支生命周期
+
+- **元数据质量**：新增 `src/metadata-quality.ts`（`deriveTitle` / `normalizeTags` / `mergeTags` / `contentChanged` / 关键词切段），全部按 Unicode 码点裁剪、标签大小写不敏感去重、标题仅尾空格变化不升版；集合标题类目化提供 dry-run。
+- **分层检索**：新增 `src/retrieval-plan.ts` + `src/retrieval-vocab.ts`（L0 归一化 → L1 BM25+IDF 与词数/索引/分数三道门 → L2 条件 rerank → L3 跨轮与近重复去重 → L4 token 预算 → L5 结构化诊断），自动注入与 `memory_recall` 共用同一计划；`recall.profile` 三档（`legacy` 回滚 / `balanced` 默认 / `strict`），没有足够相关的记忆时明确 abstain，不再为凑数注入。
+- **条件 rerank**：`src/rerank-model.ts` 接现有 `llm-json` 适配器；默认关闭，开启后先 shadow，只允许 topK 白名单内重排/否决、绝不新增候选；超时/失败保持规则顺序；默认只发 id/标题/标签/集合，正文需显式 `sendBody`。
+- **prestep 修复**：话题集严格按 `workspaceKey` 过滤（修复跨工作区泄漏 R8）；记忆/分支/能力共享同一 token 预算（记忆优先）；能力卡按查询相关性排序；跨轮/近重复去重；用户原文与工具输出分权。
+- **集合写入**：`collectionWritePolicy(profile)` 统一 recall / remember / 维护 / 面板 / 管理台的集合归属与写入策略；boost 只重排不扩张；单通用标签不再推动集合复用。
+- **分支生命周期**：新增 `src/branch-purpose.ts` + `src/branch-handoff.ts`；稳定用途指纹（任务类型、文件范围、成果，CJK bigram 分词），两级判定（硬门槛 → 主题相似度 × 任务连续性）；高连续性直接复用、同主题不同职责新建并附有界前序结论摘要、灰色区间一律新建 + 摘要、用途不明确一律新建；忙碌 / 最近失败或中断 / 能力档位不一致 / 显式封存均不参与 `auto`；复用次数只观测、永不封存；回执新增 `action` / `reused` / `dimensions`，工具新增 `purpose` 参数。
+- **侧栏徽标**：新增 `src/client/badge-cache.ts`；正证据不过期、失效只标脏（stale-while-revalidate）、读取失败保留上一次正确徽标、`none` 带 TTL 且单飞重校验（独立回归 `scripts/badge-smoke.mjs`，7 组断言；需 `--experimental-transform-types`，故不并入聚合 smoke 链，提供 `pnpm smoke:badge`）。
+- 中枢角色文案不再教「空闲优先 / 用满 N 次封存」，改为「同一用途 + 直接后续 + 无次数上限」。
+- 新增冒烟：`memory-retrieval-smoke`（12 组）、`memory-prestep-smoke`（7 组）、`branch-reuse-smoke`（21 组）、`memory-metadata-smoke`（8 组）、`badge-smoke`（7 组）；`package.json` 的 `smoke` 链与独立脚本同步。
+
+### 兼容性
+
+- 工具名、包名、`cordis.patch.yml`、存储域与 domain version（`supermemory` v1）均不变；新增 schema 字段全部 optional（旧记录照常读取，零迁移）。
+- 默认检索档位由旧行为切到 `balanced`（可能更少但更准的注入）；需要完全回滚旧行为时设 `recall.profile: 'legacy'`（可配合 `recall.shadow: true` 只记录差异）。rerank 默认关闭。
+- 配置新增项均有默认值，旧配置文件无需改动。
+
+### 闸门（本轮实测）
+
+- `pnpm typecheck` **exit 0**（宿主 + client 双工程，0 错）。
+- `pnpm build` **exit 0**（宿主 13 文件 1.18 MB + client 200.93 kB；wrap-client 194,103 bytes）。
+- `pnpm smoke` **exit 0**：core **43** / mechanism **149** / collections **7** / metadata **8** / retrieval **12 组** / prestep **7 组** / branch **21 组** / webui **35** / client-sim **OK** / capability **20 组** / workspace-scope **6 组** / skill **27 组** / model-recovery **11 组**；`pnpm smoke:badge` **7 组**。
+- `npm pack --dry-run`：版本 **1.6.0**、**20 条目**、包 **428.1 kB** / 解包 **1.5 MB**（`lib/` 14 文件 + package.json / cordis.patch.yml / README / LICENSE / CHANGELOG / INSTALL），**不含** `src/`、`scripts/`、`node_modules/`、`release/`、`.obsidian/`、`.git`。
+
+### 发布方式
+
+- GitHub：单条发布提交 + 附注 tag `v1.6.0` + **source-only** Release（不上传自建资产）。
+- npm：`npm stage publish --access public` 后由用户提供 6 位 OTP 执行 `npm stage approve`（bypass-2FA granular token 直接 `npm publish` 会被 403 `E_STAGE_REQUIRED` 拦下）。
+
 ## [1.5.0] - 2026-11-27
 
 发布轮（R60）：**中枢权限默认放行宿主的会话历史只读族 `session_*`**（`session_search` / `session_event_search` / `session_trace` / `session_event_trace` / `session_event_read`），并在面板里给它们独立的来源组「会话历史（只读）」与「只读」徽标。这五个工具此前落在「宿主内置 / 未归属」组、默认拒绝——用户想在中枢里查历史会话，得先手工勾选五个看不出归属的工具。

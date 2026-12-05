@@ -13,8 +13,10 @@ import { listInterruptedDispatches, renderInterruptedList, resumeDispatch, type 
 import { loadHostModule } from './host.ts'
 import { applyModelSelection, askDefaultModel, enumerateModels, type ModelDeps } from './model.ts'
 import { matchTopicSets, recallMemories, type RecallOptions } from './recall.ts'
+import { createRerankCache, planRecall, type RerankCache } from './retrieval-plan.ts'
+import { createModelRerankRunner } from './rerank-model.ts'
 import {
-  collectionTierNote, findMemoryConflict, listCollections, migrateFlatMemories, recallEntriesWithCollections,
+  collectionTierNote, collectionWritePolicy, findMemoryConflict, listCollections, migrateFlatMemories,
   resolveCollectionForEntry, touchCollection,
   type CollectionAssignment, type MemoryConflictFinding,
 } from './memory-collections.ts'
@@ -51,6 +53,19 @@ export interface ToolsConfig {
     maxItems: number
     minScore: number
     halfLifeDays: number
+    profile: 'legacy' | 'balanced' | 'strict'
+    shadow: boolean
+    rerank: {
+      enabled: boolean
+      shadow: boolean
+      topK: number
+      timeoutMs: number
+      minCandidates: number
+      tieRatio: number
+      minQueryTokens: number
+      sendBody: boolean
+      vetoBelow: number
+    }
   }
 }
 
@@ -79,6 +94,10 @@ export async function attachTools(ctx: Context, deps: ToolsDeps, config: ToolsCo
   const { store } = deps
   const tools = await loadHostModule('@deepseek-ai/dsh-tools') as typeof Tools
   const disposers: Array<() => void> = []
+  // R63 (Q07-Q09): conditional rerank uses the REAL JSON adapter (llm-json.ts),
+  // but only when the config enables it (default false). The verdict cache is
+  // shared by every explicit recall and never stores bodies.
+  const rerankCache: RerankCache | undefined = config.recall.rerank.enabled ? createRerankCache() : undefined
 
   if (config.rememberEnabled) {
     disposers.push(ctx.tools.register(tools.defineTool({
@@ -243,6 +262,7 @@ export async function attachTools(ctx: Context, deps: ToolsDeps, config: ToolsCo
                 ...(args.collection ? { collection: String(args.collection) } : {}),
                 now,
                 deps: decisionDeps,
+                ...collectionWritePolicy(config.recall.profile),
               },
             )
             if ('error' in assignment) {
@@ -294,6 +314,7 @@ export async function attachTools(ctx: Context, deps: ToolsDeps, config: ToolsCo
               ...(args.collection ? { collection: String(args.collection) } : {}),
               now,
               deps: decisionDeps,
+              ...collectionWritePolicy(config.recall.profile),
             },
           )
           if ('error' in assignment) {
@@ -463,6 +484,44 @@ export async function attachTools(ctx: Context, deps: ToolsDeps, config: ToolsCo
               additionalProperties: false,
             },
           },
+          explain: { type: 'string', description: '一句话说明：命中几条、门控拒绝多少、集合/rerank 状态（不含正文）' },
+          diagnostics: {
+            type: 'object',
+            description: '结构化诊断：只含 id/hash/计数，不落正文',
+            properties: {
+              queryHash: { type: 'string' },
+              queryTokens: { type: 'integer' },
+              intentTokens: { type: 'integer' },
+              candidateCount: { type: 'integer' },
+              collectionsMatched: { type: 'integer' },
+              abstained: { type: 'boolean' },
+              reason: { type: 'string' },
+              budgetUsedTokens: { type: 'integer' },
+              gateRejected: {
+                type: 'object',
+                properties: {
+                  distinct: { type: 'integer' }, index: { type: 'integer' },
+                  score: { type: 'integer' }, total: { type: 'integer' },
+                },
+                additionalProperties: false,
+              },
+              rerank: { type: 'object', properties: { status: { type: 'string' }, changed: { type: 'integer' } }, additionalProperties: false },
+              injected: {
+                type: 'array',
+                items: {
+                  type: 'object',
+                  properties: {
+                    id: { type: 'string', required: true },
+                    score: { type: 'number' },
+                    collectionBoost: { type: 'number' },
+                    reason: { type: 'string' },
+                  },
+                  additionalProperties: false,
+                },
+              },
+            },
+            additionalProperties: false,
+          },
         },
         additionalProperties: false,
       },
@@ -472,7 +531,8 @@ export async function attachTools(ctx: Context, deps: ToolsDeps, config: ToolsCo
         const collections = (value as { collections?: Array<{ title: string }> }).collections ?? []
         const collectionHint = collections.length > 0 ? `\n相关记忆集合：${collections.map((c) => c.title).join('、')}` : ''
         const hint = (topicSets.length > 0 ? `\n相关话题集：${topicSets.map((topicSet) => topicSet.title).join('、')}` : '') + collectionHint
-        if (items.length === 0) return [{ type: 'text', text: `（未检索到相关记忆）${hint}` }]
+        const explain = (value as { explain?: string }).explain ? `\n${(value as { explain?: string }).explain}` : ''
+        if (items.length === 0) return [{ type: 'text', text: `（未检索到相关记忆）${hint}${explain}` }]
         return [{
           type: 'text',
           text: items.map((item, i) => `${i + 1}. ${renderRecordLine({ title: item.title, text: item.text, tags: item.tags, collection: item.collectionTitle })}`).join('\n') + hint,
@@ -519,8 +579,31 @@ export async function attachTools(ctx: Context, deps: ToolsDeps, config: ToolsCo
         memories.push(entry)
         versions.set(entry[0], currentVersionOf(entry[1]))
       }
-      const collectionRecall = recallEntriesWithCollections(collections, memories, query, options)
-      for (const item of collectionRecall.items) {
+      // R63: explicit recall uses the SAME collection-aware plan as auto injection,
+      // but in the 'tool' scenario it stays wider (weak/index-less hits are kept
+      // with an explain/diagnostic instead of abstaining).
+      // R63 rerank: token-based, never a new candidate — the adapter only scores
+      // the L1 whitelist. Disabled by default; shadow by default when enabled.
+      const rerankRunner = config.recall.rerank.enabled
+        ? createModelRerankRunner({
+            ctx: deps.ctx,
+            logger: deps.logger,
+            ...(exec.agent?.id ? { sessionId: String(exec.agent.id) } : {}),
+            timeoutMs: config.recall.rerank.timeoutMs,
+          })
+        : undefined
+      const plan = await planRecall(store, workspaceKey, query, {
+        profile: config.recall.profile,
+        scenario: 'tool',
+        limit: options.limit,
+        halfLifeDays: options.halfLifeDays,
+        now: options.now,
+        minScore: options.minScore,
+        rerankPolicy: config.recall.rerank,
+        ...(rerankRunner ? { rerankRunner } : {}),
+        ...(rerankRunner && rerankCache ? { rerankCache } : {}),
+      })
+      for (const item of plan.items) {
         items.push({
           kind: 'memory', id: item.memoryId, title: item.title, tags: item.keywords,
           text: item.text, score: item.score, createdAt: item.createdAt,
@@ -530,6 +613,13 @@ export async function attachTools(ctx: Context, deps: ToolsDeps, config: ToolsCo
           version: versions.get(item.memoryId) ?? 1,
         })
       }
+      const collectionRecall = { collections: plan.collections }
+      const explain = plan.decision.abstained
+        ? '未检索到足够相关的记忆（' + plan.decision.reason + '）；可换关键词或查看 diagnostics。'
+        : '按「' + plan.decision.profile + '」档位命中 ' + plan.items.length + ' 条记忆；'
+          + '不同词覆盖 ' + plan.diagnostics.intentTokens + '，门控拒绝 '
+          + (plan.diagnostics.gateRejected.distinct + plan.diagnostics.gateRejected.index + plan.diagnostics.gateRejected.score)
+          + '，集合命中 ' + plan.diagnostics.collectionsMatched + '，rerank=' + plan.diagnostics.rerank.status + '。'
       // Workspace isolation (D4): episodes have no workspaceKey of their own —
       // they join through their topic set. Without this filter a recall in
       // workspace A surfaced workspace B's archived summaries.
@@ -590,6 +680,8 @@ export async function attachTools(ctx: Context, deps: ToolsDeps, config: ToolsCo
         collections: collectionRecall.collections.map((match) => ({
           id: match.collectionId, title: match.title, tags: match.keywords, score: match.score, tier: match.tier,
         })),
+        explain,
+        diagnostics: plan.diagnostics,
       }
     },
   })))
@@ -817,7 +909,8 @@ export async function attachTools(ctx: Context, deps: ToolsDeps, config: ToolsCo
       if (!title.trim()) return { status: 'error' as const, message: '标题不能为空。' }
       // R18: the three layers are always written. A model that forgot tags gets
       // the title/body vocabulary as a fallback, never an empty index.
-      const tags = mergeTags(normalizeTags(args.tags), tagsOfBody(`${title} ${args.summary ?? ''}`))
+      // Topic-set text (title + summary), not a memory body: keep the index.
+      const tags = mergeTags(normalizeTags(args.tags), tagsOfBody(`${title} ${args.summary ?? ''}`, { shortFactGuard: false }))
       const topicSetId = await createTopicSet(store, {
         workspaceKey,
         title,
@@ -870,6 +963,9 @@ export async function attachTools(ctx: Context, deps: ToolsDeps, config: ToolsCo
       + '中等相似：不派发也不新建，返回 need-confirm 与候选列表（id/标题/分数），中枢应立即用 ask_user_question 转问用户：'
       + '复用哪个候选（用户选定后带 topicSetId 重新派发）、强制新建（forceNewTopicSet=true）还是改述任务；'
       + '低相似/无候选：才自动新建（标题=任务首行）。跨工作区的话题集绝不参与匹配。'
+      + '可选 purpose：用一句话显式声明本任务的「用途」（如「修复构建脚本」「验证 R63 全量冒烟」）。'
+      + '不填时插件从任务文本派生用途指纹；用途判定决定 auto 是否复用：'
+      + '同一用途的直接后续才复用，主题相近但职责不同会新建分支并附前序结论摘要，用途不明确一律新建。'
       + '一次性验证类任务传 kind:"verify"：归入「<工作区目录名> · 验证」话题集（优先复用已有的），不要为每次验证新建话题集。'
       + '派发前优先考虑复用已有话题集；确认必须开新话题时才用 forceNewTopicSet=true，不要人为制造碎片化。'
       + 'capabilities 在派发前设定分支的能力边界（写进分支首条消息并尽量用 tools.restrict 落实）：'
@@ -880,6 +976,8 @@ export async function attachTools(ctx: Context, deps: ToolsDeps, config: ToolsCo
       + '派发前先想清楚是否需要改代码/跑命令，不要一律用 full。'
       + '分支遇到需要用户裁决的问题会用 memory_raise_question 上交中枢（永不直接问用户）；'
       + '收到 relay 或用户新消息时用 memory_questions 汇总所有分支的问题，再用 ask_user_question 一次提问。'
+      + 'R61 错误闸门：分支发生额度/配额/鉴权/模型路由等确定性错误时，插件会回送真实错误并生成阻塞问题；'
+      + '在用户裁决前本工具会拒绝新的派发。先用 memory_questions 汇总询问，用户选定后调用 memory_resume 带 dispatchId 与 provider/model（可选 reasoningEffort）继续原分支。'
       + 'R24 收口：本工具立即返回回执、不阻塞；拿到回执后请直接结束本轮回复——不要调用 wait_agent 等分支、不要轮询分支状态。'
       + '分支完成后 relay 会作为新消息自动送达本会话并开启新一轮对话，届时再汇总转述。',
     parameters: {
@@ -893,6 +991,11 @@ export async function attachTools(ctx: Context, deps: ToolsDeps, config: ToolsCo
       forceNewTopicSet: { type: 'boolean', description: '强制新建话题集（绕过相似度匹配复用）；默认 false' },
       kind: { type: 'string', enum: ['verify'], description: '任务性质：verify=一次性验证，归入「<工作区目录名> · 验证」话题集（优先复用已有的）' },
       mode: { type: 'string', enum: ['auto', 'continue', 'fork', 'new'], description: '分支获取方式；默认 auto' },
+      purpose: {
+        type: 'string',
+        description: '可选：显式声明本任务的用途（如「修复构建脚本」）。不填则由任务文本派生用途指纹；'
+          + '用途是 auto 复用的判定依据（同一用途的直接后续才复用，职责不同会新建并附前序结论摘要）。',
+      },
       capabilities: {
         type: 'string',
         enum: ['read', 'read-write', 'full', 'minimal'],
@@ -924,6 +1027,41 @@ export async function attachTools(ctx: Context, deps: ToolsDeps, config: ToolsCo
             },
           },
           reason: { type: 'string' },
+          // R63 (plan §10.5): structured acquisition outcome (optional; older
+          // hosts/readers keep using reason/message unchanged).
+          action: { type: 'string', enum: ['reused', 'continued', 'new', 'forked'] },
+          reused: {
+            type: 'object',
+            description: '复用/续派时：被复用分支、累计复用次数（仅观测，不封存）、用途是否一致',
+            properties: {
+              branchSessionId: { type: 'string', required: true },
+              reuseCount: { type: 'integer' },
+              purposeMatch: { type: 'boolean' },
+            },
+            additionalProperties: false,
+          },
+          dimensions: {
+            type: 'object',
+            description: '两个相关性维度分别报告（主题相似度 / 任务连续性），不合并成单一总分',
+            properties: {
+              topicSimilarity: { type: 'string', enum: ['high', 'mid', 'low'] },
+              continuity: { type: 'string', enum: ['high', 'mid', 'low'] },
+            },
+            additionalProperties: false,
+          },
+          candidatesConsidered: { type: 'integer', description: '参与判定的候选分支数' },
+          rejected: {
+            type: 'array',
+            description: '未通过硬门槛的候选及其原因（busy/last-failed/last-interrupted/sealed/capability-mismatch/branch-purpose-unclear）',
+            items: {
+              type: 'object',
+              properties: {
+                branchSessionId: { type: 'string', required: true },
+                why: { type: 'string', required: true },
+              },
+              additionalProperties: false,
+            },
+          },
           // R23: the hub ends its turn on this receipt instead of polling.
           nextAction: { type: 'string' },
           // R19 协同①: a parallel group reports every task + the branch it got,
@@ -936,6 +1074,7 @@ export async function attachTools(ctx: Context, deps: ToolsDeps, config: ToolsCo
                 branchSessionId: { type: 'string' },
                 task: { type: 'string', required: true },
                 status: { type: 'string', required: true },
+                action: { type: 'string', enum: ['reused', 'continued', 'new', 'forked'] },
               },
               additionalProperties: false,
             },
@@ -986,6 +1125,8 @@ export async function attachTools(ctx: Context, deps: ToolsDeps, config: ToolsCo
         capabilities?: 'read' | 'read-write' | 'full' | 'minimal'
         forceNewTopicSet?: boolean
         kind?: 'verify'
+        /** R63: explicit duty declaration; omitted = derived from the task. */
+        purpose?: string
       },
       exec: ToolExec,
     ): Promise<DispatchResult> {
@@ -1009,7 +1150,9 @@ export async function attachTools(ctx: Context, deps: ToolsDeps, config: ToolsCo
       + '无参 = 返回被中断任务清单（dispatchId、话题集、任务摘要、分支会话标识、中断时间、已完成部分）；'
       + '带 dispatchIds（可多个）= 续跑指定任务：优先续接被保留的分支会话（同一会话同一日志续投「原始任务 + 已完成部分」），'
       + '会话无法恢复时才带同样上下文重派发到新分支，并用 resumeOf/resumedBy 在台账关联原 dispatchId。'
-      + '已交付、仍在进行中或自主失败（max-tokens 等）的任务不会被续跑。'
+      + '已交付、仍在进行中的任务不会被续跑。'
+      + 'R61：自主失败（例如额度/配额/鉴权/模型路由错误）经用户裁决后可续跑——传 allowFailed=true，并用 provider/model（可选 reasoningEffort）指定修改后的模型；'
+      + '确定性错误不允许 retrySameModel=true（原模型重试），可重试的瞬时错误才允许。续跑会携带原任务、已完成部分和真实错误上下文，避免重复已完成副作用。'
       + 'R24 收口：续跑同样立即返回、不阻塞；返回后请直接结束本轮回复，不要 wait_agent 或轮询等待分支——分支完成后 relay 会自动开启新一轮对话。',
     parameters: {
       dispatchIds: {
@@ -1022,6 +1165,11 @@ export async function attachTools(ctx: Context, deps: ToolsDeps, config: ToolsCo
         enum: ['read', 'read-write', 'full', 'minimal'],
         description: '续跑分支能力边界（默认 read-write，与 memory_dispatch 一致）',
       },
+      provider: { type: 'string', description: 'R61：用户裁决后的新模型 provider（配合 model 使用）' },
+      model: { type: 'string', description: 'R61：用户裁决后的新模型 id（配合 provider 使用）' },
+      reasoningEffort: { type: 'string', description: 'R61：新模型的思考强度（留空=模型默认；会按模型能力校验）' },
+      allowFailed: { type: 'boolean', description: 'R61：允许续跑自主失败的派发（仅在用户已回答模型错误问题后使用）' },
+      retrySameModel: { type: 'boolean', description: 'R61：原模型重试（仅适合可重试错误；确定性额度/鉴权/路由错误禁止）' },
     },
     output: {
       schema: {
@@ -1076,7 +1224,15 @@ export async function attachTools(ctx: Context, deps: ToolsDeps, config: ToolsCo
       render: (_args, value) => [{ type: 'text', text: String((value as { message?: string }).message ?? '') }],
     },
     async execute(
-      args: { dispatchIds?: string[]; capabilities?: 'read' | 'read-write' | 'full' | 'minimal' },
+      args: {
+        dispatchIds?: string[]
+        capabilities?: 'read' | 'read-write' | 'full' | 'minimal'
+        provider?: string
+        model?: string
+        reasoningEffort?: string
+        allowFailed?: boolean
+        retrySameModel?: boolean
+      },
       exec: ToolExec,
     ) {
       // The tool contract is a receipt VALUE, never a thrown exception.
@@ -1111,10 +1267,25 @@ export async function attachTools(ctx: Context, deps: ToolsDeps, config: ToolsCo
           }
         }
         const results: ResumeResult[] = []
+        // R61: a user-decided model change travels as one exact selection; the
+        // provider/model pair is required together, effort is optional.
+        const selection = args.provider && args.model
+          ? {
+              provider: String(args.provider),
+              model: String(args.model),
+              ...(args.reasoningEffort ? { reasoningEffort: String(args.reasoningEffort) } : {}),
+            }
+          : undefined
+        if ((args.provider && !args.model) || (!args.provider && args.model)) {
+          return { status: 'error' as const, items: [], results: [], total: 0, message: 'provider 与 model 必须成对提供。' }
+        }
         for (const id of ids) {
           results.push(await resumeDispatch(resumeDeps, id, {
             exec,
             ...(args.capabilities ? { capabilities: args.capabilities } : {}),
+            ...(selection ? { model: selection } : {}),
+            ...(args.allowFailed ? { acceptFailure: true } : {}),
+            ...(args.retrySameModel ? { retrySameModel: true } : {}),
           }))
         }
         const resumed = results.filter((row) => row.status === 'resumed').length
@@ -1296,8 +1467,9 @@ ${listText}` : listText
 
   disposers.push(ctx.tools.register(tools.defineTool({
     name: 'memory_set_model',
-    description: '设置话题集默认模型或单个分支的模型覆盖。省略 provider/model 时返回当前可用的'
-      + 'providers/models 目录供选择（运行时枚举，可能为空——空目录时可直接自由输入）。',
+    description: '设置话题集默认模型或单个分支的模型覆盖（含思考强度 reasoningEffort）。省略 provider/model 时返回当前可用的'
+      + 'providers/models 目录供选择（运行时枚举，可能为空——空目录时可直接自由输入）。'
+      + '思考强度按该精确模型的能力校验：不支持的档位会被拒绝，留空表示使用模型默认。',
     parameters: {
       topicSetId: { type: 'string', description: '按话题集设置（默认模型）' },
       branchSessionId: { type: 'string', description: '按分支设置（覆盖）' },
@@ -1351,6 +1523,7 @@ ${listText}` : listText
         model: String(args.model),
         ...(args.reasoningEffort ? { reasoningEffort: String(args.reasoningEffort) } : {}),
       })
+      if (result.error) return { status: 'error' as const, message: result.error }
       if (!result.applied) return { status: 'error' as const, message: '未找到目标。' }
       return { status: 'applied' as const, applied: result.applied, live: result.live }
     },

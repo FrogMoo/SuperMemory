@@ -59,6 +59,8 @@ export const PANEL_REMOTE = Object.freeze({
     // R41 需求①b: 设置页签的默认模型（中枢/分支，按工作区）。
     method('getModelDefaults', [param('cwd')]),
     method('setModelDefaults', [param('cwd'), param('patch')]),
+    // R61: exact-route reasoning efforts for the settings UI.
+    method('getModelReasoning', [param('provider'), param('model')]),
     // R45: 设置页签「已生成的 skills」——快照 / 启用停用 / 改路由描述。
     method('listSkills', [param('cwd')]),
     method('updateSkill', [param('cwd'), param('name'), param('patch')]),

@@ -15,12 +15,19 @@ import { loadHostModule } from './host.ts'
 import type { Dispatch, Episode, Question } from './schema.ts'
 import type { Store } from './store.ts'
 import { newId } from './store.ts'
-import { openQuestionsOfDispatch, renderQuestionsBlock } from './questions.ts'
+import { openQuestionsOfDispatch, raiseQuestionForDispatch, renderQuestionsBlock } from './questions.ts'
+import {
+  branchErrorPatch, branchErrorQuestion, classifyBranchError, describeBranchError, extractBranchError,
+  failureSummary, routeFromEvents, type BranchErrorInfo, type BranchRoute,
+} from './model-errors.ts'
 import { clipRelayResult, episodeResult } from './relay-text.ts'
 import { updateMember } from './topicsets.ts'
 import { relaySource, type ChatCardKind } from './chat-card.ts'
 import type { TitleHost } from './title.ts'
 import { sessionTitleOf } from './session-title/resolve.ts'
+// R62: a relay is a followup into the HUB — the hub needs a route too, or its
+// next turn dies as UNKNOWN and the delivery stays pending (retryable).
+import { agentCwdOf, ensureAgentModel } from './model-resolve.ts'
 
 export interface ObserveConfig {
   enabled: boolean
@@ -199,10 +206,114 @@ function relayText(
     const partial = partialText ? `\n已完成部分：${clipRelayResult(partialText, dispatch.branchSessionId)}` : ''
     // E: 分支没跑完时告诉 hub 怎么继续——中断任务由用户决定续跑。
     const resumeHint = '\n如需继续该任务：memory_resume（无参查看清单，带 dispatchId 续跑）或 /memory resume。'
-    return `${head}\n任务：${dispatch.task}\n结果：分支未成功完成（${failure}）。${partial}\n以上为失败事实，未伪装成答案。${resumeHint}${tail}`
+    // R61: a structured error block spans multiple lines; wrapping it inside
+    // parentheses would mangle it. Simple one-line failures keep the old shape.
+    const resultLine = failure.includes('\n')
+      ? `\n结果：分支未成功完成。\n${failure}`
+      : `\n结果：分支未成功完成（${failure}）。`
+    return `${head}\n任务：${dispatch.task}${resultLine}${partial}\n以上为失败事实，未伪装成答案。${resumeHint}${tail}`
   }
   const body = clipRelayResult(episodeResult(episode), dispatch.branchSessionId) || '（分支已完成，但未生成摘要）'
   return `${head}\n任务：${dispatch.task}\n分支结果：\n${body}${tail}`
+}
+
+/** R61: parse the dispatch row's requested route (fallback when the log has none). */
+function recordRoute(record: Dispatch): BranchRoute | undefined {
+  const raw = String(record.model ?? '')
+  const slash = raw.indexOf('/')
+  if (slash <= 0 || slash === raw.length - 1) return undefined
+  return {
+    provider: raw.slice(0, slash),
+    model: raw.slice(slash + 1),
+    ...(record.reasoningEffort ? { reasoningEffort: record.reasoningEffort } : {}),
+  }
+}
+
+/** Options of reportBranchFailure. */
+export interface ReportBranchFailureOptions {
+  /** The branch's retained work-in-progress (episode result or equivalent). */
+  partialText?: string
+  /** Deliver a dedicated error card NOW (group members / pre-start failures). */
+  deliver?: boolean
+}
+
+/** Outcome of reportBranchFailure. */
+export interface ReportedBranchFailure {
+  questionId?: string
+  /** The multi-line error block to embed as relayText's failure argument. */
+  detail: string
+  /** The standalone error card text (used when deliver=true). */
+  text: string
+}
+
+/**
+ * R61: turn one classified branch failure into the hub-facing facts.
+ *
+ * - deterministic model/quota/auth/context failures: persist ONE blocking
+ *   question (idempotent per dispatch+title) with source branch, task,
+ *   progress, defaultPlan and actionable options;
+ * - every failure: build the honest error block (provider/model, code, stage,
+ *   retryability, actions taken) for the relay;
+ * - only callers that have NO normal relay (group members, pre-start failures)
+ *   pass deliver=true; a single dispatch embeds the block in its own failure
+ *   relay instead of sending two cards.
+ */
+export async function reportBranchFailure(
+  deps: ObserveDeps,
+  dispatchId: string,
+  record: Dispatch,
+  info: BranchErrorInfo,
+  options: ReportBranchFailureOptions = {},
+): Promise<ReportedBranchFailure> {
+  const { store, logger } = deps
+  let questionId: string | undefined
+  if (info.deterministic) {
+    try {
+      const raised = await raiseQuestionForDispatch(store, dispatchId, branchErrorQuestion({
+        info,
+        dispatchId,
+        ...(record.branchSessionId ? { branchSessionId: record.branchSessionId } : {}),
+        task: record.task,
+        ...(options.partialText ? { partial: options.partialText } : {}),
+        canContinue: Boolean(record.branchSessionId),
+      }))
+      if (raised.status === 'recorded' && raised.questionId) questionId = raised.questionId
+      else if (raised.status === 'error') logger.warn('supermemory: failure question not recorded: ' + raised.message.slice(0, 160))
+    } catch (error) {
+      logger.warn('supermemory: failure question raised threw: ' + String(error).slice(0, 160))
+    }
+  }
+  const detail = describeBranchError(info)
+  const questionBlock = renderQuestionsBlock(openQuestionsOfDispatch(store, dispatchId))
+  const partialText = String(options.partialText ?? '').trim()
+  // Reuse the existing relay message header (a registered transport prefix); the
+  // error body is what distinguishes this card, not a new hand-written title.
+  const head = '[supermemory-relay ' + (record.branchSessionId || dispatchId) + ']'
+  const lines = [
+    head,
+    '任务：' + record.task,
+    '结果：分支未成功完成（' + failureSummary(info) + '）。',
+    detail,
+  ]
+  if (partialText) lines.push('已完成部分：' + clipRelayResult(partialText, record.branchSessionId || dispatchId))
+  lines.push('以上为失败事实，未伪装成答案。')
+  if (questionBlock) lines.push('', questionBlock)
+  const text = lines.join('\n')
+  if (options.deliver) {
+    try {
+      await deliverRelay(deps, {
+        deliveryId: 'dlv-err-' + dispatchId,
+        dispatchId,
+        hubSessionId: record.hubSessionId,
+        text,
+        ...(record.branchSessionId ? { fromSessionId: record.branchSessionId, fromKind: 'branch' as const } : { fromKind: 'system' as const }),
+        ...(record.title ? { fromTitle: record.title } : {}),
+      })
+    } catch (error) {
+      logger.warn('supermemory: failure error delivery failed for ' + dispatchId + ': ' + String(error).slice(0, 160))
+    }
+  }
+  return { ...(questionId ? { questionId } : {}), detail, text }
 }
 
 /** Attach observation + delivery; returns the effect disposer. */
@@ -326,18 +437,41 @@ async function settleBranch(deps: ObserveDeps, branchSessionId: string, turnEndS
         await updateMember(store, record.topicSetId ?? '', branchSessionId, { status: 'idle' })
         logger.info(`supermemory: dispatch ${dispatchId} completed → episode ${episodeId}${record.groupId ? ' (group member)' : ''}`)
       } else {
-        const failure = reason === 'max-tokens' ? '输出达到上限被截断' : `分支终态 ${reason}`
         // D: summarize what the aborted turn managed to do (never disguised).
         const partial = owned.length > 0
           ? buildEpisode(owned, dispatchId, record.topicSetId ?? '', branchSessionId)
           : undefined
+        let failure = reason === 'max-tokens' ? '输出达到上限被截断' : `分支终态 ${reason}`
+        let errorFields: ReturnType<typeof branchErrorPatch> | undefined
+        if (reason !== 'max-tokens') {
+          // R61: turn/end.reason carries the adapter's REAL error object; turn it
+          // into provider/model + code + stage + retryability, raise a blocking
+          // question for deterministic families, and never auto-retry.
+          const extracted = extractBranchError(ownership.reason)
+          const route = routeFromEvents(owned) ?? recordRoute(record)
+          const info: BranchErrorInfo = classifyBranchError({
+            stage: 'branch-turn',
+            extracted,
+            ...(route ? { route } : {}),
+          })
+          const reported = await reportBranchFailure(deps, dispatchId, record, info, {
+            ...(partial ? { partialText: episodeResult(partial) } : {}),
+            // A group member has NO individual result relay; send the error card
+            // now so the hub learns the real failure before the group settles.
+            deliver: Boolean(record.groupId),
+          })
+          failure = reported.detail
+          errorFields = branchErrorPatch(info)
+        }
         if (!record.groupId) {
           await deliver(deps, {
             dispatchId, record,
             text: relayText(record, partial, failure, openQuestionsOfDispatch(store, dispatchId)),
           })
         }
-        await store.dispatches.update(dispatchId, (r) => ({ ...r, status: 'failed', turnEndReason: reason, updatedAt: Date.now() }))
+        await store.dispatches.update(dispatchId, (r) => ({
+          ...r, status: 'failed', turnEndReason: reason, ...(errorFields ?? {}), updatedAt: Date.now(),
+        }))
         await updateMember(store, record.topicSetId ?? '', branchSessionId, { status: 'idle' })
         logger.info(`supermemory: dispatch ${dispatchId} failed (${reason})`)
       }
@@ -517,6 +651,17 @@ async function deliver(
     logger.info(`supermemory: hub ${input.record.hubSessionId.slice(0, 13)} not live; delivery ${deliveryId} stays pending`)
     return
   }
+  // R62: the hub must have a model before its turn starts. Not resolvable → the
+  // delivery stays pending (the row is durable) and the reason is logged; the
+  // relay is NEVER lost and NEVER wakes a turn that would fail as UNKNOWN.
+  const hubModel = ensureAgentModel(
+    { ctx, store },
+    { agent: hub, kind: 'hub', ...(agentCwdOf(hub) ? { cwd: agentCwdOf(hub) } : {}) },
+  )
+  if (!hubModel.ok) {
+    logger.warn(`supermemory: delivery ${deliveryId} deferred — ${String(hubModel.message)}`)
+    return
+  }
   try {
     const factory = deps.createMessage ?? await messageFactory()
     hub.followup(factory({
@@ -630,6 +775,15 @@ export async function flushObserve(deps: ObserveDeps): Promise<void> {
     const queued = [...(hub.inbox?.nextTurn ?? []), ...(hub.inbox?.nextStep ?? [])]
       .some((message) => message.source?.deliveryId === deliveryId)
     if (queued) continue
+    // R62: same hub-route guard as deliverRelay — keep the row pending.
+    const hubModel = ensureAgentModel(
+      { ctx, store },
+      { agent: hub, kind: 'hub', ...(agentCwdOf(hub) ? { cwd: agentCwdOf(hub) } : {}) },
+    )
+    if (!hubModel.ok) {
+      logger.warn("supermemory: delivery " + deliveryId + " deferred — " + String(hubModel.message))
+      continue
+    }
     try {
       // R33 需求⑦: a row written before R32/R33 may carry no source fields at
       // all. Resolve them from the dispatch / group member (including the real

@@ -31,8 +31,35 @@ export async function buildSchemas() {
     summary: z.string().default(''),
     status: z.enum(['live', 'idle']).default('live'),
     model: z.string().optional(),
+    /**
+     * R61: the reasoning effort of a per-branch model override. Stored next to
+     * the "provider/model" text so a resumed branch keeps the exact route the
+     * user chose (the old text field silently dropped the effort).
+     */
+    reasoningEffort: z.string().optional(),
     modelOverridden: z.boolean().default(false),
     lastActiveAt: z.number().int().default(0),
+    // R63 (Q12-Q17): the branch's stable DUTY fingerprint + reuse observation.
+    // OPTIONAL on purpose (same compatibility strategy as R61 model fields):
+    // pre-R63 media has none of them, the decision layer derives a purpose from
+    // the title/latest task, and every reader defaults the value (zero migration).
+    purpose: z.string().optional(),
+    purposeKey: z.string().optional(),
+    purposeKind: z.string().optional(),
+    purposeScope: z.array(z.string()).optional(),
+    purposeDeliverable: z.string().optional(),
+    purposeUpdatedAt: z.number().int().optional(),
+    /** Explicit human seal: never a count trigger (Q15 final decision). */
+    sealed: z.boolean().optional(),
+    sealReason: z.string().optional(),
+    sealedAt: z.number().int().optional(),
+    /** Observation counter — NEVER a reuse gate (Q15: no cap). */
+    reuseCount: z.number().int().nonnegative().optional(),
+    lastAcquireAt: z.number().int().optional(),
+    /** Last granted capability profile (drift detection for live reuse). */
+    capability: z.string().optional(),
+    /** Bounded context observation (chars of the latest delivered episode). */
+    lastContextChars: z.number().int().nonnegative().optional(),
   })
 
   const topicsets = z.object({
@@ -292,11 +319,38 @@ export async function buildSchemas() {
     // 旧记录读作 undefined，存储域保持 v1 兼容（同 D 的 interrupted/lastActivityAt）。
     resumeOf: z.string().optional(),
     resumedBy: z.string().optional(),
+    // R61: the model route a dispatch/continuation actually requested (trace only;
+    // optional so pre-R61 rows stay valid).
+    model: z.string().optional(),
+    reasoningEffort: z.string().optional(),
+    // R61: the REAL branch failure, captured from turn/end.reason (or a creation
+    // / wake exception) so the hub gets provider/model, code, stage and
+    // retryability instead of only "failed". All optional, domain stays v1.
+    errorStage: z.string().optional(),
+    errorCategory: z.string().optional(),
+    errorCode: z.string().optional(),
+    errorMessage: z.string().optional(),
+    errorRetryable: z.boolean().optional(),
+    errorProvider: z.string().optional(),
+    errorModel: z.string().optional(),
+    errorAt: z.number().int().optional(),
     // R42: 中断清单已向中枢公告过的时间戳（relay 重复投递修复的持久增量标记）。
     // 「检测到 N 个被中断的任务」notice 原来只靠内存签名去重——插件重载后签名表
     // 清空，同一批中断任务会被再次整批送达中枢。落库后每个派发最多被公告一次，
     // 重载/清单刷新都只补新增的。旧记录读作 undefined（= 尚未公告），域保持 v1 兼容。
     interruptNoticedAt: z.number().int().optional(),
+    // R63 (Q12-Q17): what the task was FOR, how the branch was acquired, and the
+    // relevance diagnostics behind the decision. Optional/defaulted so pre-R63
+    // rows stay valid and the domain version is unchanged (supermemory v2).
+    purpose: z.string().optional(),
+    purposeKey: z.string().optional(),
+    purposeKind: z.string().optional(),
+    acquireAction: z.enum(['reused', 'new', 'forked', 'continued']).optional(),
+    acquireReason: z.string().optional(),
+    /** Bounded JSON diagnostics of the reuse/new decision (never a full log). */
+    acquireDiagnostics: z.string().optional(),
+    /** Bounded handoff summary handed to a NEW branch ('' when none was used). */
+    handoff: z.string().optional(),
     createdAt: z.number().int(),
     updatedAt: z.number().int(),
   })

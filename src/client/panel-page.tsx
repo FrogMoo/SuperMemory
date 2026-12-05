@@ -184,6 +184,16 @@ export interface ModelDefaultsView {
   source: 'stored' | 'default'
 }
 
+/** R61: exact-route reasoning efforts (host getModelReasoning projection). */
+export interface ModelReasoningView {
+  provider: string
+  model: string
+  /** false = the host could not read exact metadata; never invent options. */
+  known: boolean
+  efforts: Array<{ id: string; name: string; description?: string }>
+  defaultEffort?: string
+}
+
 /** R45: 设置页签「已生成的 skills」快照（宿主 listSkills 的投影）。 */
 export interface SkillView {
   name: string
@@ -338,6 +348,13 @@ export type SessionBadge =
    * or an id the plugin cannot classify. The sidebar renders nothing.
    */
   | { kind: 'none' }
+  /**
+   * 需求⑤: the host could not READ the evidence (store not open yet, a table
+   * read threw, a domain hand-over). This is not 「确实没有记录」: the badge row
+   * keeps its last successful value and retries; it never renders a fabricated
+   * "no badge" for an unknown.
+   */
+  | { kind: 'unknown' }
 
 /**
  * R18 需求①: one row of the panel's left rail. A hub session is a top-level
@@ -528,6 +545,8 @@ export interface PanelApi {
   // R41 需求①b: 设置页签的默认模型（中枢会话 / 分支会话，按工作区）。
   getModelDefaults(cwd: string): Promise<ModelDefaultsView>
   setModelDefaults(cwd: string, patch: { hub?: ModelSelectionView | null; branch?: ModelSelectionView | null; reset?: boolean }): Promise<MutationResult>
+  // R61: selectable reasoning efforts of one exact route (settings UI).
+  getModelReasoning(provider: string, model: string): Promise<ModelReasoningView>
   // R45: 设置页签「已生成的 skills」——快照 / 启用停用 / 改路由描述。
   listSkills(cwd: string): Promise<SkillView[]>
   updateSkill(cwd: string, name: string, patch: { enabled?: boolean; description?: string }): Promise<MutationResult>
@@ -983,6 +1002,11 @@ export function SupermemoryPanelPage(props: PanelPageProps): ReactElement {
   const [skills, setSkills] = useState<SkillView[]>([])
   const [skillDrafts, setSkillDrafts] = useState<Record<string, string>>({})
   const [branchModelDraft, setBranchModelDraft] = useState('')
+  // R61: reasoning-effort drafts + the exact-route metadata behind them.
+  const [hubEffortDraft, setHubEffortDraft] = useState('')
+  const [branchEffortDraft, setBranchEffortDraft] = useState('')
+  const [hubReasoning, setHubReasoning] = useState<ModelReasoningView | undefined>()
+  const [branchReasoning, setBranchReasoning] = useState<ModelReasoningView | undefined>()
   const [tools, setTools] = useState<ToolView[]>([])
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState<string | undefined>()
@@ -1199,18 +1223,39 @@ export function SupermemoryPanelPage(props: PanelPageProps): ReactElement {
     }
   }, [api, cwd, t])
 
+  // R61: resolve one model's exact reasoning efforts; unknown metadata leaves
+  // the control in free-text mode instead of inventing options.
+  const loadModelReasoning = useCallback(async (
+    value: string,
+    setter: (view: ModelReasoningView | undefined) => void,
+  ) => {
+    const slash = value.indexOf('/')
+    if (slash <= 0) { setter(undefined); return }
+    try {
+      setter(await api.getModelReasoning(value.slice(0, slash), value.slice(slash + 1)))
+    } catch {
+      setter(undefined)
+    }
+  }, [api])
+
   // R41 需求①b: 设置页签的默认模型快照；文本草稿与快照同步。
   const refreshModelDefaults = useCallback(async () => {
     if (!cwd) return
     try {
       const view = await api.getModelDefaults(cwd)
       setModelDefaults(view)
-      setHubModelDraft(view.hub ? `${view.hub.provider}/${view.hub.model}` : '')
-      setBranchModelDraft(view.branch ? `${view.branch.provider}/${view.branch.model}` : '')
+      const hubValue = view.hub ? `${view.hub.provider}/${view.hub.model}` : ''
+      const branchValue = view.branch ? `${view.branch.provider}/${view.branch.model}` : ''
+      setHubModelDraft(hubValue)
+      setBranchModelDraft(branchValue)
+      setHubEffortDraft(view.hub?.reasoningEffort ?? '')
+      setBranchEffortDraft(view.branch?.reasoningEffort ?? '')
+      void loadModelReasoning(hubValue, setHubReasoning)
+      void loadModelReasoning(branchValue, setBranchReasoning)
     } catch (loadError) {
       setError(`${t('error.load')}: ${String(loadError instanceof Error ? loadError.message : loadError)}`)
     }
-  }, [api, cwd, t])
+  }, [api, cwd, t, loadModelReasoning])
 
   // R45: 设置页签的已生成 skills；草稿只在拉到快照时重置，输入中不被覆盖。
   const refreshSkills = useCallback(async () => {
@@ -1413,7 +1458,6 @@ export function SupermemoryPanelPage(props: PanelPageProps): ReactElement {
       const result = await api.renameSessionTitle(cwd, titleEditor.sessionId, value)
       if (result.status !== 'ok') { setTitleError(result.message); return }
       setNotice(result.message)
-      api.invalidateBadges()
       setTitleEditor(undefined)
       refreshAfterTitle()
     } catch (actionError) {
@@ -1430,7 +1474,7 @@ export function SupermemoryPanelPage(props: PanelPageProps): ReactElement {
     setError(undefined)
     try {
       const result = await api.resetSessionTitle(cwd, sessionId)
-      if (result.status === 'ok') { setNotice(result.message); api.invalidateBadges(); refreshAfterTitle() }
+      if (result.status === 'ok') { setNotice(result.message); refreshAfterTitle() }
       else setError(result.message)
     } catch (actionError) {
       setError(t('title.failed', { message: String(actionError instanceof Error ? actionError.message : actionError) }))
@@ -1441,7 +1485,7 @@ export function SupermemoryPanelPage(props: PanelPageProps): ReactElement {
     setError(undefined)
     try {
       const result = await api.repairSessionTitle(cwd, sessionId)
-      if (result.status === 'ok') { setNotice(result.message); api.invalidateBadges(); if (!result.needsOpen) refreshAfterTitle() }
+      if (result.status === 'ok') { setNotice(result.message); if (!result.needsOpen) refreshAfterTitle() }
       else setError(result.message)
     } catch (actionError) {
       setError(t('title.failed', { message: String(actionError instanceof Error ? actionError.message : actionError) }))
@@ -2764,15 +2808,55 @@ export function SupermemoryPanelPage(props: PanelPageProps): ReactElement {
         value && !known(value) ? h('option', { key: 'custom', value }, value) : null,
       )
     const saveDefaults = (): void => void run(async () => {
-      const parse = (text: string): { provider: string; model: string } | null => {
+      const parse = (text: string, effort: string): { provider: string; model: string; reasoningEffort?: string } | null => {
         const slash = text.indexOf('/')
-        return slash > 0 ? { provider: text.slice(0, slash), model: text.slice(slash + 1) } : null
+        if (slash <= 0) return null
+        return {
+          provider: text.slice(0, slash),
+          model: text.slice(slash + 1),
+          ...(effort.trim() ? { reasoningEffort: effort.trim() } : {}),
+        }
       }
       return api.setModelDefaults(cwd, {
-        hub: hubModelDraft ? parse(hubModelDraft) : null,
-        branch: branchModelDraft ? parse(branchModelDraft) : null,
+        hub: hubModelDraft ? parse(hubModelDraft, hubEffortDraft) : null,
+        branch: branchModelDraft ? parse(branchModelDraft, branchEffortDraft) : null,
       })
     }, () => void refreshModelDefaults())
+    // R61: the effort control follows the exact route metadata. Known efforts →
+    // a select; known-empty → empty (model default); unknown metadata → free
+    // text (the host validates on save instead of the UI inventing labels).
+    const effortControl = (
+      key: string,
+      value: string,
+      info: ModelReasoningView | undefined,
+      onChange: (next: string) => void,
+    ): ReactNode => {
+      if (info?.known && info.efforts.length > 0) {
+        const ids = info.efforts.map((effort) => effort.id)
+        return h('select', {
+          key, className: 'sm-opt-select', value,
+          onChange: (event: { target: { value: string } }) => onChange(String(event.target.value)),
+        },
+          h('option', { key: 'follow', value: '' },
+            info.defaultEffort
+              ? t('settings.models.effortDefault', { effort: info.defaultEffort })
+              : t('settings.models.effortFollow')),
+          info.efforts.map((effort) => h('option', { key: effort.id, value: effort.id, title: effort.description || undefined }, effort.id + (effort.name && effort.name !== effort.id ? ' · ' + effort.name : ''))),
+          value && !ids.includes(value) ? h('option', { key: 'custom', value }, value) : null,
+        )
+      }
+      if (info?.known) {
+        return h('input', {
+          key, className: 'sm-input', value: '', disabled: true,
+          placeholder: t('settings.models.effortNone'),
+        })
+      }
+      return h('input', {
+        key, className: 'sm-input', value,
+        placeholder: t('settings.models.effortPlaceholder'),
+        onChange: (event: { target: { value: string } }) => onChange(String(event.target.value)),
+      })
+    }
     return h('div', { key: 'models', className: 'sm-card' },
       h('div', { key: 'head', className: 'sm-row' },
         h('h3', { key: 'title' }, t('settings.models.title')),
@@ -2783,11 +2867,23 @@ export function SupermemoryPanelPage(props: PanelPageProps): ReactElement {
       h('div', { key: 'form', className: 'sm-form' },
         h('label', { key: 'hub', className: 'sm-opt' },
           h('span', { key: 'label', className: 'sm-opt-label' }, t('settings.models.hub')),
-          select('hub', hubModelDraft, setHubModelDraft),
+          select('hub', hubModelDraft, (next) => {
+            setHubModelDraft(next)
+            setHubEffortDraft('')
+            void loadModelReasoning(next, setHubReasoning)
+          }),
+          h('span', { key: 'effortLabel', className: 'sm-opt-label' }, t('settings.models.effort')),
+          effortControl('hubEffort', hubEffortDraft, hubReasoning, setHubEffortDraft),
         ),
         h('label', { key: 'branch', className: 'sm-opt' },
           h('span', { key: 'label', className: 'sm-opt-label' }, t('settings.models.branch')),
-          select('branch', branchModelDraft, setBranchModelDraft),
+          select('branch', branchModelDraft, (next) => {
+            setBranchModelDraft(next)
+            setBranchEffortDraft('')
+            void loadModelReasoning(next, setBranchReasoning)
+          }),
+          h('span', { key: 'effortLabel', className: 'sm-opt-label' }, t('settings.models.effort')),
+          effortControl('branchEffort', branchEffortDraft, branchReasoning, setBranchEffortDraft),
         ),
       ),
       h('div', { key: 'actions', className: 'sm-actions' },

@@ -245,7 +245,10 @@ assert.equal(store.memories.get(memId).status, 'active')
 const createdCollection = store.memories.get(memId).collectionId
 assert.equal(typeof createdCollection, 'string', 'new memory carries a collection id')
 assert.ok(createdCollection && createdCollection.length > 0, 'new memory lands in a collection')
-assert.equal(store.memoryCollections.get(createdCollection).title, '测试标题', 'the collection is seeded from the entry title')
+// R63 (Q01/B5): the console uses the SAME collection write policy as the tools,
+// so a new collection gets a category-style title (legacy style is explicit rollback).
+assert.equal(store.memoryCollections.get(createdCollection).title, '测试标题（记忆集合）',
+  'the collection is seeded from the entry title in category style')
 ok('memory create')
 
 const upd = await fetch(base + '/api/memory/update', json({ ws, id: memId, title: '改过的标题', text: '改过的记忆', keywords: ['c'] }))

@@ -11,6 +11,7 @@ import { newId } from './store.ts'
 import { openQuestionsOfGroup, renderQuestionsBlock } from './questions.ts'
 import { clipMarked } from './clip.ts'
 import { clipRelayResult, episodeResult } from './relay-text.ts'
+import { categoryLabel, stageLabel, type BranchErrorCategory } from './model-errors.ts'
 
 /** Members of one group, in creation order. */
 export function groupMembers(store: Store, groupId: string): Array<[string, Dispatch]> {
@@ -63,7 +64,15 @@ export function groupRelayText(store: Store, groupId: string, episodes: Map<stri
       lines.push(`${index + 1}. ⏹ ${label}\n   中断终态：${record.turnEndReason ?? 'unknown'}（未伪装成答案）`)
     } else {
       failed++
-      lines.push(`${index + 1}. ❌ ${label}\n   失败终态：${record.turnEndReason ?? 'unknown'}（未伪装成答案）`)
+      // R61: a failed member names the REAL error (category/code/message/stage),
+      // not only the generic terminal reason.
+      const error = record.errorCategory
+        ? '\n   真实错误：' + categoryLabel(record.errorCategory as BranchErrorCategory)
+          + (record.errorCode ? ' · ' + record.errorCode : '')
+          + (record.errorStage ? ' · 阶段 ' + stageLabel(record.errorStage) : '')
+          + (record.errorMessage ? '\n   ' + record.errorMessage : '')
+        : ''
+      lines.push(`${index + 1}. ❌ ${label}\n   失败终态：${record.turnEndReason ?? 'unknown'}（未伪装成答案）${error}`)
     }
   })
   lines.push(`汇总：${ok} 成功 / ${failed} 失败 / ${interrupted} 中断。`)

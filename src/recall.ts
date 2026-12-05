@@ -8,6 +8,7 @@
  * @module supermemory/recall
  */
 import { charCount, clipWithNote, dropNote } from './clip.ts'
+import { titleSignalWeight } from './metadata-quality.ts'
 import { renderRecordLine } from './retrieval.ts'
 import { injectionTitle } from './injection-titles.ts'
 import type { Memory } from './schema.ts'
@@ -41,16 +42,20 @@ export interface RecallOptions {
 }
 
 const LATIN = /[a-zA-Z0-9_+#.\-]{2,}/g
-const CJK = /[\u4e00-\u9fff]/g
-
-/** Split text into matchable tokens (latin words + CJK bigrams). */
+const CJK_RUN = /[\u4e00-\u9fff]+/g
+/** Split text into matchable tokens (latin words + boundary-safe CJK bigrams). */
 export function tokenize(text: string): string[] {
   const tokens: string[] = []
   const lower = text.toLowerCase()
   for (const m of lower.matchAll(LATIN)) tokens.push(m[0])
-  const chars = text.match(CJK) ?? []
-  for (let i = 0; i + 1 < chars.length; i++) tokens.push(chars[i] + chars[i + 1])
-  if (chars.length === 1) tokens.push(chars[0])
+  for (const run of lower.matchAll(CJK_RUN)) {
+    const chars = [...run[0]]
+    if (chars.length === 1) {
+      tokens.push(chars[0])
+      continue
+    }
+    for (let index = 0; index + 1 < chars.length; index += 1) tokens.push(chars[index] + chars[index + 1])
+  }
   return tokens
 }
 
@@ -78,6 +83,11 @@ export function rawScore(memory: Memory, queryTokens: Map<string, number>): numb
   const tagBag = fold((memory.keywords ?? []).join(' '))
   const bodyBag = fold(memory.text ?? '')
   if (titleBag.size + tagBag.size + bodyBag.size === 0) return 0
+  // Q01 / T8: a short fact whose title restates the body must not count the same
+  // content twice (title ×4 + body ×1). ONE predicate owns that judgement
+  // (metadata-quality.ts) so recall, the BM25 planner and collection shape
+  // scoring can never disagree. Keep the tag layer; the body still scores.
+  const titleWeight = titleSignalWeight(memory.title, memory.text)
   let raw = 0
   for (const [token, weight] of queryTokens) {
     // Each field contributes at most twice the token weight, and only a body
@@ -85,7 +95,7 @@ export function rawScore(memory: Memory, queryTokens: Map<string, number>): numb
     const titleHits = titleBag.get(token) ?? 0
     const tagHits = tagBag.get(token) ?? 0
     const bodyHits = bodyBag.get(token) ?? 0
-    raw += weight * TITLE_WEIGHT * Math.min(titleHits, 2)
+    raw += weight * titleWeight * TITLE_WEIGHT * Math.min(titleHits, 2)
     raw += weight * TAG_WEIGHT * Math.min(tagHits, 2)
     raw += weight * BODY_WEIGHT * Math.min(bodyHits, 2)
   }

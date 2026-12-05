@@ -18,7 +18,10 @@ import type { Signal } from './schema.ts'
 import type { Store } from './store.ts'
 import { workspaceKeyOf } from './store.ts'
 // R22 需求⑤: 自动抽取的事实记忆与 memory_remember 共用集合归属判定。
-import { resolveCollectionForEntry, touchCollection } from './memory-collections.ts'
+import {
+  collectionWritePolicy, resolveCollectionForEntry, touchCollection,
+  type CollectionProfile, type CollectionWritePolicy,
+} from './memory-collections.ts'
 // R30 需求①: 自动抽取与其他写路径共用同一套版本化创建（不允许绕过）。
 import { createMemoryVersioned } from './memory-versions.ts'
 import './services.ts'
@@ -41,6 +44,11 @@ export interface MaintenanceConfig {
   skillMinSessions: number
   /** R48: recency window (days) for auto-creating/updating task skills. */
   skillRecencyDays: number
+  /**
+   * R63: the collection write policy of auto-extracted facts. Omitted = the new
+   * default (balanced/category); 'legacy' is only an explicit rollback.
+   */
+  collectionProfile?: CollectionProfile
 }
 
 interface BufferedUser {
@@ -73,6 +81,9 @@ export function attachMaintenance(
 ): () => void {
   if (!store || !config.enabled) return () => {}
   const activeStore: Store = store
+  // R63: auto-extracted facts use the SAME collection write policy as the tool,
+  // panel and console entrances (one config profile, legacy = explicit rollback).
+  const collectionPolicy: CollectionWritePolicy = collectionWritePolicy(config.collectionProfile)
 
   const buffers = new Map<string, BufferedUser[]>()
   const cursors = new Map<string, number>()
@@ -166,7 +177,7 @@ export function attachMaintenance(
     const reqIds: string[] = []
     for (const user of users) {
       for (const fact of extractFacts(user.text)) {
-        const memoryId = await rememberFact(activeStore, workspaceKey, fact.text, fact.keywords, task.sessionId, user.seq, now, { ctx, logger })
+        const memoryId = await rememberFact(activeStore, workspaceKey, fact.text, fact.keywords, task.sessionId, user.seq, now, { ctx, logger }, collectionPolicy)
         if (memoryId) {
           createdIds.push(memoryId)
           countSignal(activeStore, workspaceKey, fact.keywords[0] ?? fact.text.slice(0, 12), fact.text, now)
@@ -405,6 +416,7 @@ async function countSequenceSignal(
   now: number,
   // R27 需求④.3: 自动写入同样把集合归属交给大模型判定（无 ctx = 相似度启发式）。
   deps: { ctx: Context; logger: { warn: (msg: string) => void; info?: (msg: string) => void } },
+  write: CollectionWritePolicy = collectionWritePolicy(undefined),
 ): Promise<string | undefined> {
   const normalized = text.trim().toLowerCase()
   for (const [, record] of store.memories.entries()) {
@@ -419,7 +431,7 @@ async function countSequenceSignal(
   // (the migration in recall/remember folds it later).
   const title = deriveTitle(text)
   const tags = mergeTags([], keywords)
-  const assignment = await resolveCollectionForEntry(store, workspaceKey, { title, keywords: tags, text }, { now, deps })
+  const assignment = await resolveCollectionForEntry(store, workspaceKey, { title, keywords: tags, text }, { now, deps, ...write })
   if ('error' in assignment) return undefined
   // R30 需求①: 自动抽取也走版本化创建（v1 + 归档 v1 历史），不绕过版本化写入。
   const memoryId = await createMemoryVersioned(store, workspaceKey, {

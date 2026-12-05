@@ -14,13 +14,22 @@ export const zh = {
   'tab.tools': '固化能力',
   'settings.policy.title': '中枢权限（白名单，默认拒绝）',
   'settings.models.title': '默认模型',
-  'settings.models.hint': '只影响新建会话：中枢默认用于新建中枢会话；分支默认用于新派发分支（话题集/分支级覆盖仍优先）。',
+  // R62: the copy must describe what the code now does — an empty default really
+  // follows the host default (never a bare session), and the resolved route is
+  // recorded on the session so it survives a restart.
+  'settings.models.hint': '用于新建会话，以及恢复/发送时没有记录模型时的兜底：中枢默认用于新建中枢会话；分支默认用于新派发分支（话题集/分支级覆盖仍优先）。解析到的模型会写进会话，重启后仍有效；全都没有时会提示先配置模型，而不是创建一个没有模型的会话。',
   'settings.models.hub': '中枢会话模型',
   'settings.models.branch': '分支会话模型',
-  'settings.models.follow': '跟随默认（宿主链路）',
+  'settings.models.follow': '跟随宿主默认（最终回退）',
   'settings.models.save': '保存默认模型',
   'settings.models.reset': '恢复默认设置',
-  'settings.models.precedence': '优先级：分支级覆盖 > 话题集默认 > 分支会话默认 > 中枢当前模型 > 宿主默认；新建中枢：显式选择 > 中枢默认 > 宿主默认。',
+  'settings.models.precedence': '优先级：显式选择 > 分支级覆盖 > 话题集默认 > 分支会话默认 > 中枢当前模型 > 宿主默认；新建中枢：显式选择 > 中枢默认 > 中枢当前模型 > 宿主默认。全部为空时不创建裸会话，而是提示先配置模型。',
+  // R61: 思考强度（按精确模型的能力校验）。
+  'settings.models.effort': '思考强度',
+  'settings.models.effortFollow': '跟随模型默认',
+  'settings.models.effortDefault': '跟随模型默认（{effort}）',
+  'settings.models.effortPlaceholder': '留空=模型默认；如 low / medium / high',
+  'settings.models.effortNone': '该模型未暴露可选择的思考强度（留空）',
   // R45: 设置页签「已生成的 skills」。
   'settings.skills.title': '已生成的 skills',
   'settings.skills.hint': '能力知识面写在 <仓库>/.dsh/capabilities/<name>.md（不在宿主 skill 根，不进 available_skills）；中枢/分支会话只注入精简索引，正文由 sm_cap_doc 按需读取。可改路由描述或停用；同名更新会升版并保留 changelog，人工编辑的正文不会被覆盖。',
@@ -354,13 +363,19 @@ export const en: Record<string, string> = {
   'tab.tools': 'Fixated capabilities',
   'settings.policy.title': 'Hub permissions (whitelist, default deny)',
   'settings.models.title': 'Default models',
-  'settings.models.hint': 'Affects NEW sessions only: the hub default names new hub sessions; the branch default names new dispatches (topic-set/branch overrides still win).',
+  'settings.models.hint': 'Used for NEW sessions and as the fallback when a resumed/sent session records no model: the hub default names new hub sessions; the branch default names new dispatches (topic-set/branch overrides still win). The resolved model is recorded on the session, so it survives a restart; when nothing is configured you are asked to set a model instead of getting a session with none.',
   'settings.models.hub': 'Hub session model',
   'settings.models.branch': 'Branch session model',
-  'settings.models.follow': 'Follow default (host chain)',
+  'settings.models.follow': 'Follow host default (final fallback)',
   'settings.models.save': 'Save default models',
   'settings.models.reset': 'Restore defaults',
-  'settings.models.precedence': 'Precedence: branch override > topic-set default > branch default > hub current model > host default; new hub: explicit choice > hub default > host default.',
+  'settings.models.precedence': 'Precedence: explicit choice > branch override > topic-set default > branch default > hub current model > host default; new hub: explicit choice > hub default > hub current model > host default. When nothing resolves, no bare session is created — you are asked to configure a model.',
+  // R61: reasoning effort (validated against the exact model capability).
+  'settings.models.effort': 'Reasoning effort',
+  'settings.models.effortFollow': 'Follow the model default',
+  'settings.models.effortDefault': 'Follow model default ({effort})',
+  'settings.models.effortPlaceholder': 'Empty = model default; e.g. low / medium / high',
+  'settings.models.effortNone': 'This model exposes no selectable reasoning effort (leave empty)',
   // R45: Settings tab — generated skills.
   'settings.skills.title': 'Generated skills',
   'settings.skills.hint': 'Capability knowledge lives under <repo>/.dsh/capabilities/<name>.md (outside every skill root, so it never enters available_skills). Hub/branch sessions get a compact index; sm_cap_doc loads the body on demand. You can edit the routing description or disable one; same-name updates bump the version and keep the changelog, and human-edited bodies are never overwritten.',

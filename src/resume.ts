@@ -20,7 +20,7 @@ import type { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import type { UserMessage, createUserMessage as CreateUserMessage } from '@deepseek-ai/dsh-llm'
 import type { SessionEventLike } from './events.ts'
-import { branchHandles, compositionSetup, hubComposition, runDispatch } from './dispatch.ts'
+import { branchHandles, compositionSetup, hubComposition, parseMemberModel, runDispatch } from './dispatch.ts'
 import { deliverRelay, type ObserveConfig, type ObserveDeps } from './observe.ts'
 import { resolveCapabilities, type CapabilityProfile } from './capabilities.ts'
 import { isOpenDispatch, relativeAgo, taskExcerpt } from './hub-branches.ts'
@@ -31,6 +31,11 @@ import type { Dispatch } from './schema.ts'
 import type { Store } from './store.ts'
 import { newId } from './store.ts'
 import { updateMember } from './topicsets.ts'
+import { applyModelSelection, type ModelSelection } from './model.ts'
+// R62: the resume/wake guard — a branch without a route never gets a followup.
+import { agentCwdOf, ensureAgentModel, noModelMessage } from './model-resolve.ts'
+import { categoryLabel, isDeterministicCategory, stageLabel } from './model-errors.ts'
+import { openModelQuestionIdsOfDispatch, resolveQuestions } from './questions.ts'
 import { loadHostModule } from './host.ts'
 import { dispatchSource } from './chat-card.ts'
 import { sessionTitleOf } from './session-title/resolve.ts'
@@ -75,8 +80,20 @@ export interface ResumeOptions {
   exec?: { agent?: { id?: string; session?: { header?: { cwd?: string } } } }
   /** 续跑分支的能力边界（默认 read-write，与 memory_dispatch 一致）。 */
   capabilities?: CapabilityProfile | string
+  /**
+   * R61: the route the user chose after a model/quota failure. Applied to the
+   * SAME branch before the wake; an unrecoverable branch is re-dispatched with it.
+   */
+  model?: ModelSelection
+  /**
+   * R61: allow continuing an honest failed dispatch (not only a cut-off one).
+   * Only set this after the user answered the blocking model-error question.
+   */
+  acceptFailure?: boolean
+  /** R61: retry the SAME model (allowed only for retryable/transient errors). */
+  retrySameModel?: boolean
   /** 测试/定制缝：重派发路径（默认 runDispatch mode=new）。 */
-  redispatch?: (task: string) => Promise<{ status: string; dispatchId?: string; branchSessionId?: string; message?: string }>
+  redispatch?: (task: string, model?: ModelSelection) => Promise<{ status: string; dispatchId?: string; branchSessionId?: string; message?: string }>
   /** 测试缝：宿主消息工厂（默认经 host 锚加载 @deepseek-ai/dsh-llm）。 */
   createMessage?: typeof CreateUserMessage
 }
@@ -269,7 +286,13 @@ async function partialOfBranch(deps: ResumeDeps, dispatchId: string, record: Dis
 }
 
 /** The wake message of a same-session continuation. */
-function resumeMessage(originalId: string, record: Dispatch, partial: string, hubSessionId: string): string {
+function resumeMessage(
+  originalId: string,
+  record: Dispatch,
+  partial: string,
+  hubSessionId: string,
+  extra: { failureContext?: string; routeNote?: string } = {},
+): string {
   const group = record.groupId
     ? '\n原任务来自并行组 ' + record.groupId + '（组汇总已另行交付），本次为单独续跑。'
     : ''
@@ -281,19 +304,39 @@ function resumeMessage(originalId: string, record: Dispatch, partial: string, hu
   return '[supermemory-resume ' + originalId + ']'
     + '\n本消息是被中断任务的续跑（原派发 ' + originalId + '，原分支 ' + record.branchSessionId + '）。' + group
     + hub
+    + (extra.routeNote ? '\n' + extra.routeNote : '')
     + '\n原始任务：' + record.task
+    + (extra.failureContext ? '\n' + extra.failureContext : '')
     + '\n已完成部分：' + (partial || '（无记录）')
     + '\n请先核对以上已完成部分与分支日志中已有的工作，再继续未完成的事项；不要从头重复已完成的工作。'
     + '\n遇到分歧按最合理解释执行；需要用户裁决时用 memory_raise_question 上交中枢，不要直接向用户提问。'
 }
 
+/** R61: the failed attempt's real error, carried into the continuation. */
+function renderFailureContext(record: Dispatch): string {
+  const lines: string[] = []
+  if (record.errorStage) lines.push('- 失败阶段：' + stageLabel(record.errorStage))
+  if (record.errorCategory) lines.push('- 错误类别：' + categoryLabel(record.errorCategory as never))
+  if (record.errorCode) lines.push('- 错误码：' + record.errorCode)
+  if (record.errorMessage) lines.push('- 错误消息：' + record.errorMessage)
+  if (record.errorProvider || record.errorModel) {
+    lines.push('- 失败模型：' + (record.errorProvider || '?') + '/' + (record.errorModel || '?')
+      + (record.reasoningEffort ? '（思考强度 ' + record.reasoningEffort + '）' : ''))
+  }
+  if (record.errorRetryable !== undefined) lines.push('- 可重试：' + (record.errorRetryable ? '是' : '否'))
+  if (lines.length === 0) return ''
+  return ['上次失败上下文（继续前先核对已完成部分与分支日志；不要重复已发生的副作用；若同一错误再次出现，停止并回中枢，不要自行换模型/重试）：', ...lines].join('\n')
+}
+
 /** The re-dispatched task text (original task + continuation context). */
-function redispatchTask(record: Dispatch, originalId: string, partial: string): string {
+function redispatchTask(record: Dispatch, originalId: string, partial: string, routeNote = ''): string {
   const group = record.groupId ? '（原任务来自并行组 ' + record.groupId + '，组汇总已另行交付）' : ''
   return record.task
-    + '\n\n【续跑上下文' + group + '】本任务此前被中断（原派发 ' + originalId + '，原分支 '
-    + record.branchSessionId + '，原因：插件重载/关闭或 DSH 退出；分支会话已保留但无法续接）。'
-    + '已完成部分：' + (partial || '（无记录）')
+    + '\n\n【续跑上下文' + group + '】本任务此前未完成（原派发 ' + originalId + '，原分支 '
+    + record.branchSessionId + '；分支会话已保留但无法续接）。'
+    + (routeNote ? '\n' + routeNote : '')
+    + (renderFailureContext(record) ? '\n' + renderFailureContext(record) : '')
+    + '\n已完成部分：' + (partial || '（无记录）')
     + '。请先核对已完成部分再继续未完成的工作，不要从头重复。'
     + '遇到分歧按最合理解释执行；需要用户裁决时用 memory_raise_question 上交中枢，不要直接向用户提问。'
 }
@@ -337,7 +380,37 @@ export async function resumeDispatch(
           + '若确认分支已死，等待中断巡检（默认 ' + Math.round(DEFAULT_INTERRUPT_AFTER_MS / 60000) + ' 分钟）标记后再续跑。',
       }
     }
-    return { status: 'error', dispatchId, message: '派发 ' + dispatchId + '（' + record.status + '）不是被中断的任务。' }
+    // R61: an honest failure can be continued ONLY after the user answered the
+    // model-error question (acceptFailure). A deterministic quota/auth/route
+    // error requires an explicit new route; retrying the same model is refused.
+    if (record.status === 'failed' && options.acceptFailure === true) {
+      const deterministic = isDeterministicCategory(record.errorCategory)
+      if (deterministic && !options.model) {
+        return {
+          status: 'error', dispatchId,
+          message: '该失败是确定性模型/额度错误（' + categoryLabel((record.errorCategory ?? 'unknown') as never)
+            + '），不能原模型重试：请先把用户裁决的 provider/model（可选 reasoningEffort）传给 memory_resume 的 model 参数。',
+        }
+      }
+      if (!options.model && options.retrySameModel !== true) {
+        return {
+          status: 'error', dispatchId,
+          message: '继续一个自主失败的派发需要显式选择：传 model（修改模型后继续）或 retrySameModel=true（仅适合可重试错误）。',
+        }
+      }
+      if (options.model && options.retrySameModel === true) {
+        return { status: 'error', dispatchId, message: 'model 与 retrySameModel 只能二选一。' }
+      }
+      if (!options.model && record.errorRetryable !== true && record.errorCategory) {
+        return {
+          status: 'error', dispatchId,
+          message: '该错误被判定为不可重试（' + categoryLabel((record.errorCategory ?? 'unknown') as never)
+            + '）：请修改模型后继续，或停止。',
+        }
+      }
+    } else {
+      return { status: 'error', dispatchId, message: '派发 ' + dispatchId + '（' + record.status + '）不是被中断的任务。' }
+    }
   }
   if (record.resumedBy) {
     const next = store.dispatches.get(record.resumedBy)
@@ -356,6 +429,28 @@ export async function resumeDispatch(
 
   const capabilities = resolveCapabilities(options.capabilities)
   const partial = await partialOfBranch(deps, dispatchId, record)
+  // R61: persist/apply the user-chosen route to this branch BEFORE the wake.
+  // The member row is the durable override a later resume follows.
+  if (options.model) {
+    const applied = await applyModelSelection(
+      { ctx, store, logger },
+      { branchSessionId: record.branchSessionId, ...(record.topicSetId ? { topicSetId: record.topicSetId } : {}) },
+      options.model,
+    )
+    if (applied.error) return { status: 'error', dispatchId, message: applied.error }
+    // The user's decision is now executed: close this dispatch's blocking model
+    // questions so the dispatch gate does not keep blocking the workspace.
+    const decided = openModelQuestionIdsOfDispatch(store, dispatchId)
+    if (decided.length > 0) {
+      await resolveQuestions(store, decided, '已改用 ' + options.model.provider + '/' + options.model.model
+        + (options.model.reasoningEffort ? '（思考强度 ' + options.model.reasoningEffort + '）' : '') + ' 继续原分支。')
+    }
+  }
+  const failureContext = renderFailureContext(record)
+  const routeNote = options.model
+    ? '本次已切换到 ' + options.model.provider + '/' + options.model.model
+      + (options.model.reasoningEffort ? '（思考强度 ' + options.model.reasoningEffort + '）' : '（思考强度：模型默认）')
+    : ''
 
   // ---- 1. 续接被保留的分支会话 ----
   const held = branchHandles.get(record.branchSessionId)
@@ -365,6 +460,7 @@ export async function resumeDispatch(
       const composition = hubComposition(ctx, options.exec?.agent)
       const resumed = await ctx.agents.resume({
         resumeSessionId: record.branchSessionId as never,
+        ...(options.model ? { agentOptions: { ...options.model } } : {}),
         setup: compositionSetup(ctx, composition, logger, capabilities),
       })
       agent = resumed.agent
@@ -377,6 +473,32 @@ export async function resumeDispatch(
   }
 
   if (agent) {
+    // A live branch kept its previous route; a newly resumed one already got the
+    // agentOptions above. Selecting again is idempotent and covers both.
+    if (options.model) {
+      try { agent.model.select(options.model as never) } catch { /* reported at the next request */ }
+    }
+    // R62: the branch may carry NO route at all (a pre-R62 branch, or a resume
+    // that found no recorded selection). Resolve by the shared precedence and
+    // persist it, or refuse the continuation BEFORE a receipt row/wake — the
+    // host would otherwise fail the turn as UNKNOWN with no route.
+    const ownerSet = record.topicSetId ? store.topicsets.get(record.topicSetId) : undefined
+    const memberRow = ownerSet?.members.find((row) => row.sessionId === record.branchSessionId)
+    const memberModel = memberRow?.model ? parseMemberModel(memberRow.model, memberRow.reasoningEffort) : undefined
+    const guarded = ensureAgentModel(
+      { ctx, store },
+      {
+        agent,
+        kind: 'branch',
+        ...(agentCwdOf(agent) ? { cwd: agentCwdOf(agent) } : {}),
+        ...(ownerSet?.defaultModel ? { topicSetDefault: ownerSet.defaultModel } : {}),
+        ...(memberModel ? { memberOverride: memberModel } : {}),
+        ...(options.model ? { explicit: options.model } : {}),
+      },
+    )
+    if (!guarded.ok) {
+      return { status: 'error', dispatchId, message: guarded.message ?? noModelMessage('branch', '续跑该分支') }
+    }
     const newDispatchId = newId('dsp')
     const now = Date.now()
     const seqBefore = (ctx.sessions.get(record.branchSessionId as never) as { seq?: number } | undefined)?.seq ?? 0
@@ -391,6 +513,9 @@ export async function resumeDispatch(
       // R33 需求⑦: keep the granted profile on the resumed row (falls back to
       // the profile this resume applied).
       capability: record.capability || capabilities.profile,
+      // R61: the continuation records the route it actually requested.
+      ...(options.model ? { model: options.model.provider + '/' + options.model.model } : {}),
+      ...(options.model?.reasoningEffort ? { reasoningEffort: options.model.reasoningEffort } : {}),
       // R30 需求④: 续跑把标题/标签映射带前进（同一分支、同一身份词表）。
       title: record.title || branchTitleFor(record.task),
       tags: record.tags && record.tags.length > 0
@@ -416,7 +541,7 @@ export async function resumeDispatch(
       const hubTitle = sessionTitleOf(ctx, store, hubSessionId)
       const topicSetTitle = record.topicSetId ? (store.topicsets.get(record.topicSetId)?.title ?? '') : ''
       agent.followup(factory({
-        content: [{ type: 'text', text: resumeMessage(dispatchId, record, partial, hubSessionId) }],
+        content: [{ type: 'text', text: resumeMessage(dispatchId, record, partial, hubSessionId, { failureContext, routeNote }) }],
         // R25: 续跑消息也以人类提示形态落账（kind 'user'，不再用 form
         // 'instructions'）：宿主会话列表的 recency 只认 kind 'user'，续跑一条
         // 已存在的分支才能回到列表顶部。归属由 kind 'user' + observe 的首个
@@ -455,18 +580,21 @@ export async function resumeDispatch(
   }
 
   // ---- 2. 会话无法恢复：带上下文重派发到新分支 ----
-  const redispatch = options.redispatch ?? ((task: string) => runDispatch(
+  const redispatch = options.redispatch ?? ((task: string, model?: ModelSelection) => runDispatch(
     { ctx, store, logger },
     {
       ...(record.topicSetId ? { topicSetId: record.topicSetId } : {}),
       task,
       mode: 'new',
       capabilities: options.capabilities,
+      ...(model ? { model } : {}),
+      // This redispatch IS the user's decision: bypass the pending-question gate.
+      bypassModelBlock: true,
     },
     (options.exec ?? {}) as never,
   ))
   try {
-    const result = await redispatch(redispatchTask(record, dispatchId, partial))
+    const result = await redispatch(redispatchTask(record, dispatchId, partial, routeNote), options.model)
     if (result.status !== 'dispatched' || !result.dispatchId) {
       return { status: 'error', dispatchId, message: '重派发失败：' + (result.message ?? '未知原因') }
     }

@@ -18,8 +18,13 @@ import { sessionTitleOf } from './session-title/resolve.ts'
 import { ensureMemberTitle } from './session-title/member.ts'
 import { applySessionTitle } from './session-title/gate.ts'
 import { dispatchSource, relaySource } from './chat-card.ts'
-import { flushObserve, isDispatchInput, relayCardFields, settleOpenDispatches } from './observe.ts'
+import { flushObserve, isDispatchInput, relayCardFields, reportBranchFailure, settleOpenDispatches } from './observe.ts'
+import type { BranchErrorInfo } from './model-errors.ts'
 import { openQuestionsOfDispatch, renderQuestionsBlock } from './questions.ts'
+// R62: the restart-recovery wake path also refuses to followup a branch that
+// cannot start a turn (no route) — it reports an honest model-route failure.
+import { agentCwdOf, ensureAgentModel, noModelMessage } from './model-resolve.ts'
+import { parseMemberModel } from './dispatch.ts'
 
 export interface ReconcileDeps {
   ctx: Context
@@ -184,6 +189,57 @@ export function runReconciliation(deps: ReconcileDeps): void {
             await failureDelivery(deps, dispatchId, record, '分支在执行前已不存在（重启/重载导致），未伪装成答案。')
             continue
           }
+          // R62: a recovered branch must have a route before the re-dispatch.
+          // The member override wins, then the shared precedence (topic-set
+          // default > workspace branch default > host default).
+          const ownerSet = record.topicSetId ? store.topicsets.get(record.topicSetId) : undefined
+          const memberRow = ownerSet?.members.find((row) => row.sessionId === record.branchSessionId)
+          const memberModel = memberRow?.model ? parseMemberModel(memberRow.model, memberRow.reasoningEffort) : undefined
+          const guarded = ensureAgentModel(
+            { ctx, store },
+            {
+              agent: target,
+              kind: 'branch',
+              ...(agentCwdOf(target) ? { cwd: agentCwdOf(target) } : {}),
+              ...(ownerSet?.defaultModel ? { topicSetDefault: ownerSet.defaultModel } : {}),
+              ...(memberModel ? { memberOverride: memberModel } : {}),
+            },
+          )
+          if (!guarded.ok) {
+            const reason = guarded.message ?? noModelMessage('branch', '恢复该分支')
+            await store.dispatches.update(dispatchId, (r) => ({
+              ...r,
+              status: 'failed',
+              turnEndReason: 'model-unavailable',
+              errorStage: 'branch-wake',
+              errorCategory: 'model-route',
+              errorMessage: reason,
+              errorRetryable: false,
+              errorAt: Date.now(),
+              updatedAt: Date.now(),
+            }))
+            // R61: a missing route is a deterministic model-route failure — it
+            // must also produce the blocking question (the existing
+            // failureDelivery then carries that question block to the hub).
+            const info: BranchErrorInfo = {
+              stage: 'branch-wake',
+              category: 'model-route',
+              code: 'MODEL_UNAVAILABLE',
+              message: reason,
+              retryable: false,
+              deterministic: true,
+              action: 'ask-user',
+            }
+            const failedRow = store.dispatches.get(dispatchId)
+            if (failedRow) {
+              await reportBranchFailure(
+                { ctx, store, logger, config: { enabled: true, maxTokensPolicy: deps.observe.maxTokensPolicy } },
+                dispatchId, failedRow, info, { deliver: false },
+              )
+            }
+            await failureDelivery(deps, dispatchId, record, '该分支没有可用模型，未重新派发：' + reason)
+            continue
+          }
           const make = await ensureFactory()
           // R32 需求③: restart re-dispatch is still a hub→branch request.
           const hubTitle = sessionTitleOf(ctx, store, record.hubSessionId)
@@ -252,6 +308,16 @@ export function runReconciliation(deps: ReconcileDeps): void {
         const hub = ctx.agents.get(hubSessionId as never)
         if (!hub) {
           logger.info(`supermemory: reconcile ${deliveryId}: hub not live; stays pending`)
+          continue
+        }
+        // R62: the same hub-route guard as the live relay path — never start a
+        // turn that would fail as UNKNOWN; the row stays pending (retryable).
+        const hubModel = ensureAgentModel(
+          { ctx, store },
+          { agent: hub, kind: 'hub', ...(agentCwdOf(hub) ? { cwd: agentCwdOf(hub) } : {}) },
+        )
+        if (!hubModel.ok) {
+          logger.warn('supermemory: reconcile ' + deliveryId + ': deferred — ' + String(hubModel.message))
           continue
         }
         const make = await ensureFactory()

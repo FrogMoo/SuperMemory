@@ -1,6 +1,6 @@
 {
   "name": "@frogmoo/dsh-supermemory",
-  "version": "1.5.0",
+  "version": "1.6.0",
   "description": "SuperMemory — DSH 跨会话记忆插件：话题集记忆、派发归档、过程内再召回与统一能力（知识面 SKILL.md + 执行面 sm_cap_*）。",
   "license": "MIT",
   "publishConfig": {
@@ -55,8 +55,15 @@
     "smoke:webui": "node scripts/webui-smoke.mjs",
     "smoke:core": "node scripts/core-smoke.mjs",
     "smoke:skill": "node scripts/skill-smoke.mjs",
+    "smoke:model-recovery": "node scripts/model-recovery-smoke.mjs",
+    "smoke:collections": "node scripts/memory-collections-smoke.mjs",
+    "smoke:metadata": "node scripts/memory-metadata-smoke.mjs",
+    "smoke:retrieval": "node scripts/memory-retrieval-smoke.mjs",
+    "smoke:prestep": "node scripts/memory-prestep-smoke.mjs",
+    "smoke:branch": "node scripts/branch-reuse-smoke.mjs",
+    "smoke:badge": "node --experimental-transform-types scripts/badge-smoke.mjs",
     "skill:cleanup": "node --experimental-transform-types scripts/skill-cleanup.mjs",
-    "smoke": "node scripts/core-smoke.mjs && node scripts/mechanism-smoke.mjs && node scripts/webui-smoke.mjs && node scripts/client-sim-smoke.mjs && node scripts/capability-smoke.mjs && node scripts/workspace-scope-smoke.mjs && node scripts/skill-smoke.mjs"
+    "smoke": "node scripts/core-smoke.mjs && node scripts/mechanism-smoke.mjs && node scripts/memory-collections-smoke.mjs && node scripts/memory-metadata-smoke.mjs && node scripts/memory-retrieval-smoke.mjs && node scripts/memory-prestep-smoke.mjs && node scripts/branch-reuse-smoke.mjs && node scripts/webui-smoke.mjs && node scripts/client-sim-smoke.mjs && node scripts/capability-smoke.mjs && node scripts/workspace-scope-smoke.mjs && node scripts/skill-smoke.mjs && node scripts/model-recovery-smoke.mjs"
   },
   "dsh": {
     "bundle": {
