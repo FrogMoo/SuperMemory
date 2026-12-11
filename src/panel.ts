@@ -15,7 +15,7 @@ import type { Store } from './store.ts'
 import { readFileSync } from 'node:fs'
 import { newId, workspaceKeyOf } from './store.ts'
 import {
-  addMember, createTopicSet, getRouting, getTopicSet, listTopicSets, setRouting,
+  addMember, createTopicSet, getRouting, getTopicSet, listTopicSets, sameWorkspaceKey, setRouting,
   topicSetIdsOf, touchTopicSet, updateTopicSetSummary,
 } from './topicsets.ts'
 import { TOPIC_SET_TITLE_MAX_CHARS, clipEllipsis } from './title.ts'
@@ -647,6 +647,11 @@ export class SupermemoryPanelService {
   async activate(sessionId: string, topicSetId: string): Promise<boolean> {
     const topicSet = this.store.topicsets.get(topicSetId)
     if (!topicSet) return false
+    // R30/D3: explicit activation rejects archived targets and (when the session
+    // workspace is known from its durable hub mark) cross-workspace targets.
+    if (topicSet.status !== 'active') return false
+    const sessionWorkspace = this.store.hubs?.get?.(sessionId)?.workspaceKey
+    if (sessionWorkspace && !sameWorkspaceKey(topicSet.workspaceKey, sessionWorkspace)) return false
     await setRouting(this.store, sessionId, { activeTopicSetId: topicSetId, driftCount: 0 })
     await touchTopicSet(this.store, topicSetId)
     // R19 需求⑥: activation is the generation trigger, but it is fire-and-forget

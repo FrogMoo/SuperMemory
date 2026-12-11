@@ -1,27 +1,33 @@
 /**
  * Pre-step topic-set routing (§1.2): explicit mention → sticky + drift →
- * keyword search (+ optional LLM) → confirmation, then the context card.
+ * keyword candidates, then the context card.
+ *
+ * R30/D1: 决策不再在本文件里各写一套。候选生成、L0 噪声过滤、相关性门控、
+ * 分档、诊断与预算全部由 `topicset-plan.ts` 统一给出；本文件只负责：
+ *  - 把 plan 的四类决策映射成 route 的 outcome（激活卡 / 候选提示 / 无）；
+ *  - 通过共享协调器（`topicset-turn.ts`）保证同一轮只计算一次、只写一次状态；
+ *  - 明确候选卡永不切换激活集（D2），显式 @ 才允许激活（D5）。
  *
  * Waterfall etiquette: always `next()` first and pass the full decision
- * through; we only append the topicset context message. The §1.2 guard (only
- * batches with a `user`-source message) is applied by the caller.
+ * through; we only append the topicset context message.
  * @module supermemory/route
  */
 import type { Context } from '@deepseek-ai/cordis'
 import type { PreStepDecision } from '@deepseek-ai/dsh-agent'
 import type { UserMessage, createUserMessage as CreateUserMessage } from '@deepseek-ai/dsh-llm'
 import { loadHostModule } from './host.ts'
-import { clipWithNote } from './clip.ts'
 import { injectionTitle } from './injection-titles.ts'
 import { injectionSource } from './source.ts'
-import { tokenize } from './recall.ts'
 import type { Store } from './store.ts'
 import { workspaceKeyOf } from './store.ts'
 import { resolveRole } from './role.ts'
-import { noteTopicSetActivated } from './topic-shape.ts'
+import { listTopicSets } from './topicsets.ts'
 import {
-  getRouting, getTopicSet, listTopicSets, setRouting, touchTopicSet, createTopicSet,
-} from './topicsets.ts'
+  renderActiveTopicLines, type TopicPolicyMode, type TopicSetLike,
+} from './topicset-plan.ts'
+import {
+  resolveTopicTurnOnce, type TopicTurnResolver,
+} from './topicset-turn.ts'
 import type { TopicSet } from './schema.ts'
 
 /**
@@ -37,13 +43,28 @@ export const CAPABILITY_ROUTING_RULES = '固化能力（capability）路由规�
   + '④ 用 memory_toolize refresh-builtin 刷新内置能力并查看差异报告与健康度（使用次数、成败分列、连续失败、文档/适用范围缺失、零使用），按信号决定更新还是停用；'
   + '⑤ 职责边界（R55）：中枢只能只读检查——用 sm_cap_doc 读知识面判断是否适用，执行必须 memory_dispatch 派发到分支（sm_cap_* 在中枢被 HUB_CAPABILITY_EXEC_DENIED 拒绝）；分支才是执行者（默认预演，写操作 confirm=true）。'
 
+/** 激活卡尾行的收口文案（中枢专用；与 R24 同源）。 */
+export const TOPIC_ACTIVE_CARD_NOTE = '如需把实质工作分派到分支，调用 memory_dispatch；本会话是中枢，只做判断与整合；派发回执后立即结束本轮回复，分支完成后 relay 会自动开启新一轮对话。'
+
 export interface RouteConfig {
   enabled: boolean
+  /** 连续低相关轮数达到该值即挂起激活卡注入与 sticky 继承（D3）。 */
   driftTurns: number
+  /** **legacy 回滚路径** 的归一化重合度阈值（0~1）。新决策路径不读它。 */
   driftThreshold: number
   /** 关键词命中时注入静默提示卡片（不询问、不切换激活话题集）。 */
   hint: boolean
-  llmFallback: boolean
+  /** R30/D1：legacy / candidate-gated / unified（默认安全灰度 candidate-gated）。 */
+  planProfile: TopicPolicyMode
+  /** R30/P2：candidate-gated 下对 unified 做 shadow（只记录差异）。 */
+  topicShadow: boolean
+  /** 单张话题卡的 token 上限（只能收紧模块硬上限）。 */
+  topicMaxTokens?: number
+  /**
+   * 保留键（**未实现**）：当前版本没有任何 LLM 语义回退路径，这个开关不会生效。
+   * 保留是为了旧配置能继续加载；不要把「已配置」当成「已启用」。
+   */
+  llmFallback?: boolean
 }
 
 export interface RouteDeps {
@@ -52,6 +73,10 @@ export interface RouteDeps {
   logger: { warn: (msg: string) => void; info: (msg: string) => void }
   /** Host context (R19 需求⑥: activation may refresh the set's LLM shape). */
   ctx?: Context
+  /** 与 prestep 共享的每轮协调器；缺省时本文件做一次无缓存决策（测试路径）。 */
+  topicTurn?: TopicTurnResolver
+  /** prestep 负责按共享预算注入话题卡时，route 不再自己追加（避免双卡）。 */
+  suppressCard?: boolean
 }
 
 interface RouteOutcome {
@@ -62,24 +87,31 @@ interface RouteOutcome {
   cardKind?: 'topic' | 'topicCandidate'
 }
 
-/** The session cwd of a pre-step payload's agent. */
-function agentCwd(agent: unknown): string | undefined {
-  return (agent as { session?: { header?: { cwd?: string } } })?.session?.header?.cwd
-}
-
 function textOf(message: UserMessage): string {
   return (message.content ?? [])
     .map((block: { type: string; text?: string }) => (block.type === 'text' ? String(block.text ?? '') : ''))
     .filter(Boolean).join('\n')
 }
 
-/** Score one topic set against the query tokens (title + summary + keywords). */
-function scoreTopicSet(topicSet: TopicSet, tokens: Set<string>): number {
-  if (tokens.size === 0) return 0
-  const bag = new Set(tokenize(`${topicSet.title} ${topicSet.summary} ${topicSet.keywords.join(' ')}`))
-  let hits = 0
-  for (const token of tokens) if (bag.has(token)) hits++
-  return hits / Math.sqrt(bag.size || 1)
+/** 把 plan 的激活卡补上中枢收口文案（卡片本身仍由 plan 渲染/裁剪）。 */
+function withActiveNote(text: string): string {
+  if (!text) return text
+  return text.includes('派发回执后立即结束本轮回复') ? text : text + '\n' + TOPIC_ACTIVE_CARD_NOTE
+}
+
+/** 本轮候选池：同工作区、active（listTopicSets 已按 lastActiveAt 排序）。 */
+function candidatePool(store: Store, workspaceKey: string): TopicSetLike[] {
+  return listTopicSets(store, workspaceKey).map(([id, topicSet]) => ({
+    id,
+    title: topicSet.title,
+    summary: topicSet.summary,
+    keywords: topicSet.keywords,
+    status: topicSet.status,
+    workspaceKey: topicSet.workspaceKey,
+    lastActiveAt: topicSet.lastActiveAt,
+    ...(topicSet.defaultModel ? { defaultModel: topicSet.defaultModel } : {}),
+    members: topicSet.members,
+  }))
 }
 
 /**
@@ -91,12 +123,13 @@ function scoreTopicSet(topicSet: TopicSet, tokens: Set<string>): number {
  * worker is never parked on a routing confirmation.
  */
 export async function routeBatch(
-  ctx: Context,
+  ctx: Context | undefined,
   deps: RouteDeps,
   agent: unknown,
   sessionId: string,
   text: string,
   signal?: AbortSignal,
+  position: { turn?: number; step?: number } = {},
 ): Promise<RouteOutcome> {
   const { store, config, logger } = deps
   if (!config.enabled || !text.trim()) return {}
@@ -104,71 +137,48 @@ export async function routeBatch(
   const workspaceKey = workspaceKeyOf(header?.cwd)
   if ((header?.delegationDepth ?? 0) > 0) return {}
   if (isBranchSession(store, sessionId)) return {}
-  const tokens = new Set(tokenize(text))
-
-  // ---- 1. explicit: @话题集名 ----
-  // Require a boundary before the @ so e-mail addresses never count as a
-  // mention, and require a non-trivial title on both sides: an empty or
-  // one-character title would otherwise match EVERY @-mention.
-  const mention = text.match(/(?:^|[^\w@])@([^\s@,，。;；]{1,30})/)
-  if (mention) {
-    const name = mention[1]
-    for (const [id, topicSet] of listTopicSets(store, workspaceKey)) {
-      const title = topicSet.title.trim()
-      if (title.length < 2) continue
-      if (title === name || title.includes(name) || name.includes(title)) {
-        await setRouting(store, sessionId, { activeTopicSetId: id, driftCount: 0 })
-        await touchTopicSet(store, id)
-        if (deps.ctx) noteTopicSetActivated({ ctx: deps.ctx, store, logger: deps.logger }, id)
-        return { topicSetId: id, card: renderCard(getTopicSet(store, id)), cardKind: 'topic' }
-      }
+  const mode = config.planProfile
+  const request = {
+    sessionId,
+    entry: 'inject' as const,
+    query: text,
+    pool: candidatePool(store, workspaceKey),
+    workspaceKey,
+    mode,
+    driftTurns: config.driftTurns,
+    ...(position.turn !== undefined ? { turn: position.turn } : {}),
+    ...(position.step !== undefined ? { step: position.step } : {}),
+    ...(config.topicMaxTokens !== undefined ? { maxCardTokens: config.topicMaxTokens } : {}),
+  }
+  const state = deps.topicTurn
+    ? await deps.topicTurn.resolve(request)
+    : await resolveTopicTurnOnce({
+        store,
+        ...(deps.ctx ? { ctx: deps.ctx } : {}),
+        logger,
+        mode,
+        driftTurns: config.driftTurns,
+        shadow: config.topicShadow,
+        ...(config.topicMaxTokens !== undefined ? { maxCardTokens: config.topicMaxTokens } : {}),
+      }, request)
+  const plan = state.plan
+  const decision = plan.decision
+  if (decision.kind === 'activate-explicit' && decision.activation === 'allowed') {
+    return {
+      ...(decision.topicSetId ? { topicSetId: decision.topicSetId } : {}),
+      ...(plan.card.injected ? { card: withActiveNote(plan.card.text), cardKind: 'topic' } : {}),
     }
   }
-
-  // ---- 2. sticky + drift ----
-  const routing = getRouting(store, sessionId)
-  if (routing?.activeTopicSetId) {
-    const active = getTopicSet(store, routing.activeTopicSetId)
-    if (active && active.status === 'active') {
-      const overlap = scoreTopicSet(active, tokens)
-      if (overlap >= config.driftThreshold) {
-        await setRouting(store, sessionId, { driftCount: 0 })
-        await touchTopicSet(store, routing.activeTopicSetId)
-        return { topicSetId: routing.activeTopicSetId, card: renderCard(active), cardKind: 'topic' }
-      }
-      const drift = routing.driftCount + 1
-      if (drift < config.driftTurns) {
-        await setRouting(store, sessionId, { driftCount: drift })
-        return { topicSetId: routing.activeTopicSetId, card: renderCard(active), cardKind: 'topic' }
-      }
-      // drifted for K consecutive turns → fall through to search
-      await setRouting(store, sessionId, { driftCount: 0 })
+  if (decision.kind === 'inject-active') {
+    return {
+      ...(decision.topicSetId ? { topicSetId: decision.topicSetId } : {}),
+      ...(plan.card.injected ? { card: withActiveNote(plan.card.text), cardKind: 'topic' } : {}),
     }
   }
-
-  // ---- 3. keyword search: silent hint only (§R1) ----
-  // 直接对话时模型就在当前上下文继续：不询问、不切换激活话题集；
-  // 仅把相似话题作为提示卡片注入，激活只来自 @显式、面板或 /memory switch。
-  if (!config.hint) return {}
-  const candidates = listTopicSets(store, workspaceKey)
-    .map(([id, topicSet]) => ({ id, topicSet, score: scoreTopicSet(topicSet, tokens) }))
-    .filter((c) => c.score > 0)
-    .sort((a, b) => b.score - a.score)
-    .slice(0, 3)
-
-  if (candidates.length === 0) return {}
-  // R47: the summary is clipped at a sentence boundary WITH an omission note —
-  // the old `.slice(0, 80)` stopped mid-sentence and the hub could not tell.
-  const lines = candidates.map((c) => `- 『${c.topicSet.title}』${c.topicSet.summary ? `：${clipWithNote(c.topicSet.summary, 80)}` : ''}`)
-  return {
-    cardKind: 'topicCandidate',
-    card: [
-      injectionTitle('topicCandidate'),
-      '检测到可能与当前对话相关的历史话题（未切换，当前对话继续）：',
-      ...lines,
-      '需要切换时：在消息里 @话题集名，或在 SuperMemory 面板中点击激活。',
-    ].join('\n'),
+  if ((decision.kind === 'hint-candidates' || decision.kind === 'ask-user') && config.hint && plan.card.injected) {
+    return { card: plan.card.text, cardKind: 'topicCandidate' }
   }
+  return {}
 }
 
 /**
@@ -184,31 +194,27 @@ function isBranchSession(store: Store, sessionId: string): boolean {
   return resolveRole(store, { id: sessionId }).role === 'branch'
 }
 
-/** The model-facing topicset context card (§1.2 final step). */
+/** The model-facing topicset context card (§1.2 final step) — command output. */
 export function renderCard(topicSet: TopicSet | undefined): string {
   if (!topicSet) return ''
-  const lines = [
-    `${injectionTitle('topic')} ${topicSet.title}`,
-    topicSet.summary ? `梗概：${topicSet.summary}` : '梗概：（暂无，随对话滚动更新）',
-  ]
-  if (topicSet.defaultModel) {
-    lines.push(`默认模型：${topicSet.defaultModel.provider}/${topicSet.defaultModel.model}`)
-  }
-  if (topicSet.members.length > 0) {
-    lines.push('分支：')
-    for (const m of topicSet.members) {
-      lines.push(`- ${m.title || m.sessionId}（${m.status}${m.model ? ' · ' + m.model : ''}）`)
-    }
-  }
-  // R24: 派发回执后立即结束本轮——本轮里等分支只会把 relay 锁在队列里
-  // （分支不在中枢 subagent 树里，wait_agent 等不到）。
-  lines.push('如需把实质工作分派到分支，调用 memory_dispatch；本会话是中枢，只做判断与整合；派发回执后立即结束本轮回复，分支完成后 relay 会自动开启新一轮对话。')
+  const lines = renderActiveTopicLines({
+    topicSetId: '',
+    title: topicSet.title,
+    summary: topicSet.summary,
+    ...(topicSet.defaultModel ? { defaultModel: topicSet.defaultModel } : {}),
+    members: topicSet.members,
+  })
+  lines.push(TOPIC_ACTIVE_CARD_NOTE)
   return lines.join('\n')
 }
 
 /**
  * Attach routing to the pre-step waterfall. `next()` is always called and the
  * full decision passed through; only the context message is appended.
+ *
+ * When prestep owns topic-card injection (`suppressCard`), this listener still
+ * runs the shared decision (activation/drift) but does not append a card: the
+ * single sink then applies the shared token budget with the other cards.
  */
 export function attachRoute(ctx: Context, deps: RouteDeps): () => void {
   if (!deps.config.enabled) return () => {}
@@ -235,8 +241,16 @@ export function attachRoute(ctx: Context, deps: RouteDeps): () => void {
     try {
       const sessionId = String(payload.agent?.id ?? '')
       const text = messages.map(textOf).filter(Boolean).join('\n')
-      const outcome = await routeBatch(ctx, deps, payload.agent, sessionId, text, payload.signal)
-      if (!outcome.card) return decision
+      // Same numeric defaults as prestep (0 when the host omits them): both
+      // listeners must derive the SAME cache key, or the turn would be planned
+      // twice and drift would be counted twice.
+      const payloadTurn = Number((payload as { turn?: unknown }).turn) || 0
+      const payloadStep = Number((payload as { step?: unknown }).step) || 0
+      const outcome = await routeBatch(ctx, deps, payload.agent, sessionId, text, payload.signal, {
+        turn: payloadTurn,
+        step: payloadStep,
+      })
+      if (!outcome.card || deps.suppressCard) return decision
       const factory = await ensureFactory()
       // R57: the card label (host 「上下文注入 <label>」) names the card the same
       // way its first line does — the registered kind, not a generic kind.

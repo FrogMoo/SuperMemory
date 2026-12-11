@@ -301,10 +301,17 @@ const tsUpd = await fetch(base + '/api/topicset/update', json({ ws, id: tsId, ti
 assert.equal((await tsUpd.json()).ok, true)
 assert.equal(store.topicsets.get(tsId).title, '改名')
 assert.equal(store.topicsets.get(tsId).status, 'archived')
+// R30/D3: an ARCHIVED set is not an activation target (archived ≠ deleted).
+const archivedAct = await fetch(base + '/api/topicset/activate', json({ ws, id: tsId, sessionId: 'sess-2' }))
+assert.equal((await archivedAct.json()).ok, false)
+assert.equal(store.routing.get('sess-2'), undefined)
+// Restore to active, then activation succeeds and binds routing.
+const restoreTs = await fetch(base + '/api/topicset/update', json({ ws, id: tsId, status: 'active' }))
+assert.equal((await restoreTs.json()).ok, true)
 const act = await fetch(base + '/api/topicset/activate', json({ ws, id: tsId, sessionId: 'sess-2' }))
 assert.equal((await act.json()).ok, true)
 assert.equal(store.routing.get('sess-2').activeTopicSetId, tsId)
-ok('topicset CRUD + activate routing')
+ok('topicset CRUD + activate routing（归档拒绝激活，恢复后成功）')
 
 // filemap scan + export
 const scan = await fetch(base + '/api/filemap/scan', json({ ws, cwd }))

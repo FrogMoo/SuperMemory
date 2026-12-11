@@ -4695,3 +4695,63 @@ R61 的显式 `options.model` / `applyBranchModelOverride` / 成员行 `reasonin
   `memory_resume` 裁决参数被本解析器当作最高优先级的显式输入保留；集成轮需按顺序 typecheck/build/smoke
   再重载。
 
+
+## 74. v1.7.0 发布轮：话题集注入治理 D1–D7（2026-12-11）
+
+> 决策文档：[docs/topicset-injection-governance-decision.md](docs/topicset-injection-governance-decision.md)（§10 实施记录）；
+> 发布就绪与复验：[docs/topicset-release-readiness.md](docs/topicset-release-readiness.md)（§0 复验、§0.6 发布执行）。
+> 结论先行：**D1–D7 全部落地，默认 `candidate-gated`**；`lib/` 已重建（13 个 `.js`），全量闸门 exit 0，随 `v1.7.0` 单条发布提交入库。
+
+### 74.1 落地结构（新增 4 个源文件）
+
+| 文件 | 职责 |
+|---|---|
+| `src/topicset-plan.ts` | 唯一候选来源：生成 → 通用词/流程令牌过滤 → 门控 → high/medium/none 分档 → 诊断 → 卡片渲染与 token 预算 |
+| `src/topicset-turn.ts` | 每轮 plan 缓存 + 唯一一次状态写入，让 route 与 prestep 用**同一份** plan（同源同序的物理保证） |
+| `src/topicset-doctor.ts` | `/memory doctor` 的只读体检：findings / 限制 / 建议人工动作，不写库 |
+| `src/topicset-actions.ts` | 显式激活/取消等动作，与 `/memory switch` 共用 `switchTopicSet` |
+
+接线：`src/route.ts`（提示、@ 精确匹配、漂移挂起、候选让位共享预算）、`src/prestep.ts`（话题卡进同一 token 池、分支清单上限、整卡不注入）、`src/dispatch.ts`（sticky 校验 active、自动路径不写 routing、显式 `topicSetId` 优先）、`src/topicset-match.ts`（统一分档与候选顺序）、`src/topicsets.ts`（deactivate / 归档语义）、`src/tools.ts`（`memory_recall` 的 `topicSets` 标注、`memory_topicsets activate|deactivate`）、`src/commands.ts`（`/memory doctor`、`/memory switch off`）、`src/index.ts`（3 个新配置键、topicTurn 装配）、`src/maintenance.ts` / `src/title.ts`（停止摘要追加原话、标题前缀清洗）。
+
+### 74.2 三面显式名字解析（D5 复验修复的关键）
+
+`resolveTopicName` 是唯一入口，`route` 的 @ 分支、`/memory switch`、`memory_topicsets activate` 共用：
+
+1. 规范化：NFKC → 空白折叠 → 去前导 `@` → 拉丁小写；
+2. **完整标题逐字相等**（`R30：记忆版本控制…` 这类带冒号标题可整段 @ 命中）；
+3. **受边界约束的首词/短 ID**：名字后必须是空白 / **冒号** / 句读 / 括号等边界（`@R30` 命中唯一的「R30：…」；`@任务` 命中两个「任务…」集合 → 列候选、`activation=forbidden`、不写 routing）；
+4. 普通消息 `@user: hello …` 仍在第一个冒号处截断，不会被吞长后误激活。
+
+> 12-08 的实现把 `:`/`：` 当终止符，导致带冒号标题既不能整段 @ 也不能首词 @；且旧短名匹配会把「任务：甲 / 任务：乙 / 任务 在…」的歧义误判为唯一命中。复验已修，见 `topicset-plan-smoke` 第 12–13 节。
+
+### 74.3 同一质量门（D4 复验修复）
+
+`topicCandidatesAllowed` 是自动面与显式面共用的**唯一**质量门：empty / short / generic-only 查询在两面都返回零候选；具体查询在显式面可宽查（放宽分数，不放宽查询质量）。prestep 记忆卡的「相关话题集」行与分支清单改用 `autoTopicCandidateItems`，修掉「候选卡已 abstain、记忆卡仍附话题集」的同轮自相矛盾。
+
+### 74.4 默认值与回退
+
+```text
+route.planProfile   = candidate-gated   # legacy | candidate-gated | unified
+route.topicShadow   = true              # unified 灰度期只并行计算、只记 diff
+route.topicMaxTokens= 480               # 单张话题卡上限，只收紧模块硬上限
+route.driftTurns    = 3                 # 连续低相关轮数，达到即挂起
+route.driftThreshold= 0.2               # 只被 legacy 读取，单位=归一化重合度
+```
+
+- `legacy` 可回退匹配与卡片形态，**但 D2（自动路径永不写 `activeTopicSetId`）不随 legacy 回退**——激活只来自显式 @、面板、`/memory switch`、`memory_topicsets activate`。
+- `route.llmFallback` / `classifierProvider` / `classifierModel` **未实现**，开关不生效，别当已启用能力。
+- 挂起 ≠ 删除：routing 计数与成员/episode/requirement 全部保留；显式入口恢复并清零计数。
+
+### 74.5 冒烟与闸门（本轮实测）
+
+- 新增 4 套：`topicset-plan-smoke`（59）/ `topicset-dispatch-smoke`（10）/ `topicset-doctor-smoke`（11）/ `topicset-integration-smoke`（11）；`smoke` 链 13 → **17** 套。
+- `pnpm typecheck` / `pnpm build` / `pnpm smoke`（17 套）/ `pnpm smoke:badge`（7 组）全部 **exit 0**；连续两次 `pnpm build` 的 `lib/` 字节完全一致（确定性自检）。
+- `npm pack --dry-run`：`1.7.0`、**19** 条目、`lib/` **13** 个 `.js`、无旧 hash chunk、无 `src/`/`scripts/`/`node_modules/`。
+
+### 74.6 剩余风险与需要用户执行的动作
+
+- **必须重载插件**才在宿主生效：`plugin_manager` 重载 `dsh-supermemory`，再刷新 GUI（本轮不重载）。
+- 重载后抽检：`/memory doctor` 只读幂等、`/memory switch off` 能取消激活、候选卡不再改激活集、`@带冒号标题` 能显式激活。
+- npm 发布停在 staged：需要用户提供 6 位 OTP 执行 `npm stage approve <id>`；OTP 不落盘、不回显。
+- 存量治理（标题前缀 / 摘要原话 / 碎片化集合）仍是**只读报告 + 人工确认**，没有 apply。
+

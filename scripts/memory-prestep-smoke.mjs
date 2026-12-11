@@ -68,9 +68,14 @@ function memory(id, workspaceKey, title, text, keywords) {
   const setsB = listTopicSets(store, WS_B)
   assert.deepEqual(setsB.map(([id]) => id), ['ts-b'], 'B 区只看到自己的话题集')
   const prestep = read('src/prestep.ts')
-  assert.ok(prestep.includes('matchTopicSets(listTopicSets(activeStore, workspaceKey)'), 'prestep 用 listTopicSets(workspaceKey) 过滤')
-  assert.ok(!prestep.includes('matchTopicSets([...activeStore.topicsets.entries()]'), '不再把全表话题集交给 matcher')
-  ok('R63-P1 prestep 话题集：listTopicSets(workspaceKey) 严格过滤，跨区 0 泄漏')
+  assert.ok(prestep.includes('listTopicSets(activeStore, workspaceKey)'), 'prestep 的候选池用 listTopicSets(workspaceKey) 过滤')
+  assert.ok(prestep.includes('topicset-plan.ts'), 'prestep 候选来自统一决策层（topicset-plan）')
+  assert.ok(!prestep.includes('[...activeStore.topicsets.entries()]'), '不再把全表话题集交给 matcher')
+  // D4 复验（问题 2）：记忆卡的「相关话题集」行与分支清单必须走统一质量门，
+  // 不允许 prestep 自带「decision.kind === hint-candidates 就展示」的旧条件。
+  assert.ok(prestep.includes('autoTopicCandidateItems('), '记忆卡话题行/分支清单使用 topicset-plan 的统一质量门')
+  assert.ok(!prestep.includes("topicPlan.decision.kind === 'hint-candidates'"), '不再自带绕过质量门的旧条件')
+  ok('R63-P1 prestep 话题集：listTopicSets(workspaceKey) 严格过滤，跨区 0 泄漏；记忆卡话题行走统一质量门')
 }
 
 // ---- 2 共享预算：记忆优先、总量不超、无固定 70% ----

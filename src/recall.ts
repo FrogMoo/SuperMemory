@@ -235,7 +235,7 @@ export function renderRecallCard(
         '记忆只存结论性事实/决策（不是过程流水账）。',
       ]
   const hints = topicSets.length > 0
-    ? [`相关话题集：${topicSets.map((topicSet) => topicSet.title).join('、')}（命中记忆时可直接激活或派发到该集）`]
+    ? [`相关话题集：${topicSets.map((topicSet) => topicSet.title).join('、')}（相关候选，不改变当前激活；切换请显式 @ 或面板激活）`]
     : []
   // No budget: the legacy behaviour — every record whole, caller decides.
   if (!budget) {

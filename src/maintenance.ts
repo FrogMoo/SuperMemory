@@ -24,6 +24,8 @@ import {
 } from './memory-collections.ts'
 // R30 需求①: 自动抽取与其他写路径共用同一套版本化创建（不允许绕过）。
 import { createMemoryVersioned } from './memory-versions.ts'
+// R30/D3: the drift-suspension threshold is shared with the routing layer.
+import { STICKY_DRIFT_SUSPEND_TURNS } from './topicsets.ts'
 import './services.ts'
 
 
@@ -196,7 +198,9 @@ export function attachMaintenance(
     cursors.set(task.sessionId, task.seq)
     await persistCursor(task.sessionId, task.seq, createdIds)
     // §2.1 (4): rolling topic-set summary, debounced by turn count.
-    rollSummary(activeStore, task.sessionId, users, config.summaryEveryTurns, logger)
+    // R30/F7: the user's own words no longer enter the shared summary, which is
+    // why this no longer receives the buffered user texts at all.
+    rollSummary(activeStore, task.sessionId, config.summaryEveryTurns, logger)
     if (createdIds.length > 0 || reqIds.length > 0) {
       logger.info(`supermemory: +${createdIds.length} memories, +${reqIds.length} requirements from ${task.sessionId}@${task.seq}`)
     }
@@ -279,38 +283,93 @@ function textOfMessage(message: UserMessageLike): string {
 }
 
 /**
- * §2.1 (4): rolling topic-set summary. Rule-based and debounced by an
- * in-memory turn counter (a remount restarts the count — acceptable for a
- * debounce; the durable state is the summary itself).
+ * Why the rolling topic-set summary did NOT write (R30 / F7 / D7).
+ *
+ * - `user-text-append-disabled`: the target set is healthy, but the legacy rule
+ *   appended a snippet of the user's own utterance — that text then entered the
+ *   retrieval index and every injected card, amplifying wrong matches. The
+ *   policy is now "keep the old summary", not "trim to 300 chars and pretend".
+ */
+export type SummaryRollSkipReason =
+  | 'no-active-topic-set'
+  | 'topic-set-missing'
+  | 'topic-set-archived'
+  | 'sticky-suspended'
+  | 'user-text-append-disabled'
+
+/** One honest, write-free outcome of the rolling-summary debounce. */
+export interface SummaryRollPlan {
+  /** Always false (see {@link planTopicSetSummaryRoll}); tests assert this. */
+  write: false
+  reason: SummaryRollSkipReason
+  topicSetId?: string
+  /** The summary that stays authoritative — the stored one, untouched. */
+  keepSummary?: string
+}
+
+/**
+ * Decide what the rolling summary would do, WITHOUT writing anything.
+ *
+ * D3/D7: the roll is skipped when the activation is suspended by drift, when
+ * the target set is archived/missing, and — in every other case — because
+ * appending user utterances to the shared summary is disabled. A dead set or a
+ * drifted activation must never be written to, and a healthy one keeps its
+ * existing summary. Existing summaries are NOT rewritten in bulk (no silent
+ * migration): cleaning historical pollution is the opt-in doctor's job.
+ */
+export function planTopicSetSummaryRoll(input: {
+  activeTopicSetId?: string
+  topicSet?: { status?: string; summary?: string } | undefined
+  driftCount?: number
+  driftTurns?: number
+}): SummaryRollPlan {
+  const topicSetId = input.activeTopicSetId
+  if (!topicSetId) return { write: false, reason: 'no-active-topic-set' }
+  const topicSet = input.topicSet
+  if (!topicSet) return { write: false, reason: 'topic-set-missing', topicSetId }
+  const keepSummary = String(topicSet.summary ?? '')
+  if (topicSet.status !== 'active') {
+    return { write: false, reason: 'topic-set-archived', topicSetId, keepSummary }
+  }
+  const driftTurns = Math.max(1, Math.trunc(Number(input.driftTurns) || STICKY_DRIFT_SUSPEND_TURNS))
+  const driftCount = Math.max(0, Math.trunc(Number(input.driftCount) || 0))
+  if (driftCount >= driftTurns) {
+    return { write: false, reason: 'sticky-suspended', topicSetId, keepSummary }
+  }
+  return { write: false, reason: 'user-text-append-disabled', topicSetId, keepSummary }
+}
+
+/**
+ * §2.1 (4): rolling topic-set summary, debounced by an in-memory turn counter
+ * (a remount restarts the count — acceptable for a debounce; the durable state
+ * is the summary itself).
+ *
+ * The legacy rule appended 60 characters of the user's own utterance to the old
+ * summary and clipped the result to 300: those words leaked into the retrieval
+ * index, the write happened even mid-drift, and once the cap was reached it
+ * changed nothing while logging success. None of that happens now: the plan is
+ * write-free, the old summary is kept, and the skip is reported with its reason.
  */
 function rollSummary(
   store: Store,
   sessionId: string,
-  users: BufferedUser[],
   everyNTurns: number,
   logger: { info: (msg: string) => void },
 ): void {
-  const routing = store.routing.get(sessionId)
-  if (!routing?.activeTopicSetId) return
-  const topicSet = store.topicsets.get(routing.activeTopicSetId)
-  if (!topicSet) return
   const count = (summaryTurns.get(sessionId) ?? 0) + 1
   summaryTurns.set(sessionId, count)
-  // Debounced by TURN COUNT. The old guard (count % N !== 0 && users.length === 0)
-  // could never debounce: this path always has users, so the summary was
-  // rewritten on every single turn and grew to its 300-char cap.
   if (count % Math.max(1, everyNTurns) !== 0) return
-  const last = users[users.length - 1]?.text?.trim() ?? ''
-  if (!last) return
-  const snippet = last.replace(/\s+/g, ' ').slice(0, 60)
-  const summary = `${topicSet.summary}${topicSet.summary ? ' / ' : ''}${snippet}`.slice(0, 300)
-  void store.topicsets.update(routing.activeTopicSetId, (record) => ({
-    ...record,
-    summary,
-    updatedAt: Date.now(),
-  })).then(() => {
-    logger.info(`supermemory: rolled summary for ${routing.activeTopicSetId}`)
-  }).catch(() => { /* summary roll is best-effort */ })
+  const routing = store.routing.get(sessionId)
+  const activeId = routing?.activeTopicSetId
+  const topicSet = activeId ? store.topicsets.get(activeId) : undefined
+  const plan = planTopicSetSummaryRoll({
+    ...(activeId ? { activeTopicSetId: activeId } : {}),
+    topicSet,
+    driftCount: routing?.driftCount,
+  })
+  logger.info('supermemory: topic-set summary kept as-is (' + plan.reason + ')'
+    + (plan.topicSetId ? ' for ' + plan.topicSetId : '')
+    + ' — 用户原话不再拼进共享摘要，旧摘要保留')
 }
 
 /**

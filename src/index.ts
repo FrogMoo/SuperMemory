@@ -28,6 +28,7 @@ import { applyMemoryOrganize } from './memory-organize.ts'
 import { PLUGIN_REPO_ROOT } from './builtin-capabilities.ts'
 import { notifyInterruptedDispatches, type NotifyState } from './resume.ts'
 import { attachRoute, type RouteDeps } from './route.ts'
+import { createTopicTurnResolver } from './topicset-turn.ts'
 import { attachPanel } from './panel.ts'
 import { openStoreWithRetry, workspaceKeyOf, type Store } from './store.ts'
 import { attachTools, type ToolsDeps } from './tools.ts'
@@ -99,6 +100,13 @@ export interface Config {
     driftTurns: number
     driftThreshold: number
     hint: boolean
+    /** R30/D1：legacy | candidate-gated | unified（默认安全灰度 candidate-gated）。 */
+    planProfile: 'legacy' | 'candidate-gated' | 'unified'
+    /** R30/P2：candidate-gated 下对 unified 做 shadow（只记录 diff）。 */
+    topicShadow: boolean
+    /** 单张话题卡的 token 上限（≤ 模块硬上限 480）。 */
+    topicMaxTokens: number
+    /** 保留键（未实现，不会生效）。 */
     llmFallback: boolean
     classifierProvider: string
     classifierModel: string
@@ -205,12 +213,16 @@ export const Config: Schema<Config> = Schema.object({
   }).description('检索注入参数').default({}),
   route: Schema.object({
     enabled: Schema.boolean().description('话题集路由开关').default(true),
-    driftTurns: Schema.natural().description('连续多少轮低重合才重新路由').default(3),
-    driftThreshold: Schema.natural().description('重合度阈值（命中 token 数）').default(1),
-    hint: Schema.boolean().description('关键词命中话题集时注入静默提示卡片（不询问、不切换）').default(true),
-    llmFallback: Schema.boolean().description('关键词不确定时是否用 LLM 语义匹配（需配置分类器模型）').default(false),
-    classifierProvider: Schema.string().description('分类器 provider（llmFallback 开启时必填）').default(''),
-    classifierModel: Schema.string().description('分类器模型（llmFallback 开启时必填）').default(''),
+    driftTurns: Schema.natural().description('连续多少轮低相关后**挂起**激活卡注入与 sticky 派发继承（默认 3；挂起后保留历史归属，显式激活/恢复才清零）').default(3),
+    driftThreshold: Schema.number().description('legacy 回滚路径的归一化重合度阈值（0~1，默认 0.2）。新决策路径用统一门控，不再读这个值；旧默认 1 表示要求 100% 重合，已修正').default(0.2),
+    hint: Schema.boolean().description('通过门控的话题候选注入静默提示卡（不询问、不切换激活集）').default(true),
+    planProfile: Schema.union([Schema.const('legacy'), Schema.const('candidate-gated'), Schema.const('unified')])
+      .description('话题决策档位：legacy=旧行为可回滚 / candidate-gated=安全灰度默认（统一门控+精确@+统一分档）/ unified=完整统一排序（灰度期建议 candidate-gated + shadow）').default('candidate-gated'),
+    topicShadow: Schema.boolean().description('candidate-gated 下同时计算 unified 并只记录差异（不改变注入/派发结果，默认开）').default(true),
+    topicMaxTokens: Schema.natural().description('单张话题卡 token 上限（硬上限 480；预算不足时整卡不注入，不注入半张卡）').default(480),
+    llmFallback: Schema.boolean().description('（未实现）当前版本没有 LLM 语义回退路径，此开关不会生效；保留键只为旧配置可加载').default(false),
+    classifierProvider: Schema.string().description('（未实现）LLM 分类器 provider；当前版本不读取').default(''),
+    classifierModel: Schema.string().description('（未实现）LLM 分类器模型；当前版本不读取').default(''),
   }).description('话题集路由参数').default({}),
   dispatch: Schema.object({
     enabled: Schema.boolean().description('异步派发开关').default(true),
@@ -251,7 +263,8 @@ const PROMPT_TEXT = [  injectionTitle('pluginPrompt'),
   '- 用户明确要求记住某事、或某事实值得跨会话保留时，调用 memory_remember 写入（按工作区隔离）：',
   '  只写结论性、可复用的事实/决策/约定（标题 + 标签 + 正文），禁止把过程流水账、临时步骤、工具调用日志写进记忆。',
   '- 对话连续性：用户在当前对话框直接对话时，你就在当前对话的上下文中继续回答，不要询问是否切换话题、不要自行切换话题集；',
-  '  话题集只在用户显式 @话题集名、在 SuperMemory 面板中激活、或执行 /memory switch 时才切换。',
+  '  话题集只在用户显式 @话题集名、在 SuperMemory 面板中激活、执行 /memory switch，或调用 memory_topicsets 的 activate 时才切换；',
+  '  /memory switch off 或 memory_topicsets 的 deactivate 可取消激活（历史归属保留）。候选卡/候选列表/recall 的 topicSets 都只是候选，不等于激活或归属。',
   '- 实质工作必须开新对话执行：当用户提出问题需要实际操作（读改文件、执行命令、多步调研、修复与验证等）时，',
   '  调用 memory_dispatch 把任务派发到话题集分支会话中完成，由分支汇报结果——不要在主对话框里直接完成整套操作或长篇大论；',
   '  主对话框（中枢）只做：判断、派发、收到 relay 结果后轻量转述与交付用户要的最终信息；不要直接读改文件、执行命令或长篇推理。',
@@ -305,7 +318,7 @@ export async function apply(ctx: Context, config: Config) {
     const toolsDeps: ToolsDeps = {
       ctx,
       store: store as Store,
-      dispatch: { ctx, store: store as Store, logger },
+      dispatch: { ctx, store: store as Store, logger, planMode: config.route.planProfile, driftTurns: config.route.driftTurns },
       model: modelDeps,
       logger,
     }
@@ -378,6 +391,21 @@ export async function apply(ctx: Context, config: Config) {
   // agent/pre-step is the only supported place to append model-visible, logged
   // messages on EVERY step of a request (see inrequest.ts header).
   const tracker = createTracker()
+  // R30/D6: ONE per-turn topic decision shared by route + prestep. Prestep owns
+  // the card sink (it is the listener that knows every card's demand), so route
+  // suppresses its own card and the shared token budget can include the topic
+  // card without double computation or inconsistent candidates.
+  const topicTurn = store
+    ? createTopicTurnResolver({
+        store,
+        ctx,
+        logger,
+        mode: config.route.planProfile,
+        driftTurns: config.route.driftTurns,
+        shadow: config.route.topicShadow,
+        maxCardTokens: config.route.topicMaxTokens,
+      })
+    : undefined
   ctx.effect(() => attachPreStep(ctx, store, {
     enabled: true,
     maxItems: config.recall.maxItems,
@@ -391,6 +419,15 @@ export async function apply(ctx: Context, config: Config) {
     capabilityIndex: config.recall.capabilityIndex,
     repeat: config.recall.repeat,
     tracker,
+    topic: {
+      enabled: config.route.enabled,
+      hint: config.route.hint,
+      mode: config.route.planProfile,
+      driftTurns: config.route.driftTurns,
+      shadow: config.route.topicShadow,
+      maxTokens: config.route.topicMaxTokens,
+    },
+    ...(topicTurn ? { topicTurn } : {}),
   }, logger), 'supermemory: pre-step')
 
   // Tool activity: repeat-recall input, composite near-miss records and live
@@ -408,8 +445,14 @@ export async function apply(ctx: Context, config: Config) {
       driftTurns: config.route.driftTurns,
       driftThreshold: config.route.driftThreshold,
       hint: config.route.hint,
+      planProfile: config.route.planProfile,
+      topicShadow: config.route.topicShadow,
+      topicMaxTokens: config.route.topicMaxTokens,
       llmFallback: config.route.llmFallback,
     },
+    ...(topicTurn ? { topicTurn } : {}),
+    // Prestep injects the topic card after allocating the shared budget.
+    ...(store ? { suppressCard: true } : {}),
     logger,
   }
   ctx.effect(() => attachRoute(ctx, routeDeps), 'supermemory: route')

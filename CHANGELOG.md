@@ -2,6 +2,96 @@
 
 本仓库采用[语义化版本](https://semver.org/lang/zh-CN/)。首个正式 Release 之前的所有开发轮次（R1–R31，2026-11-16 → 2026-11-23）合并计入 `v1.0.0`。
 
+## [1.7.0] - 2026-12-11
+
+发布轮（话题集注入治理 D1–D7）：落地统一话题候选决策层、显式激活语义、漂移挂起、注入 abstain、精确 @ 匹配、共享 token 预算与只读 doctor。**包名、工具名、存储域与 domain version（`supermemory` v1）均不变，无 schema 迁移、无数据迁移**；默认行为收紧但保留 `route.legacy` 回滚（D2 硬约束除外，见「兼容性」）。
+
+### D1：统一话题决策层（plan / route / prestep / recall / dispatch）
+
+- 新增 `src/topicset-plan.ts`：候选生成 → 通用词/流程令牌过滤 → 相关度门控 → 分档（high/medium/none）→ 诊断 → 卡片与预算，是唯一候选来源；新增 `src/topicset-turn.ts`：每轮把 route 与 prestep 绑定到同一份 plan 与唯一一次状态写入，消除「同轮两个入口算出两套候选」。
+- route 提示、召回卡话题行、分支清单卡、dispatch 匹配四处入口改调同一决策模块，「同源同序」成为可取断言的回归条件而不是口头约定；各入口策略差异保留（提示卡不切换、派发才建集、medium 才确认）。
+- 候选卡与记忆/分支/能力卡共用 `allocateSharedBudget` 同一 token 池；不足最小可读预算时**整卡不注入**，不再截半张卡。
+
+### D2：自动路径永不改变激活集
+
+- 移除所有自动路径（sticky 继承 / high 复用 / 自动新建 / `forceNewTopicSet` / `kind:'verify'`）对 `routing.activeTopicSetId` 的写入；dispatch 只记录派发归属（派发行、成员），回执明确「未改变激活集」。
+- 激活只来自显式意图：`@话题集名`、面板激活、`/memory switch <名称>`、`memory_topicsets activate`。
+- **硬约束：本条不随 `route.legacy` 回退**——回滚只回退匹配与卡片形态，不恢复「自动归属」。
+
+### D3：漂移挂起与显式取消/恢复
+
+- `driftCount` 连续低相关达到 `route.driftTurns`（默认 3）后**保持挂起**：不再注入激活卡、dispatch 不再隐式继承；一轮「看起来相关」不会自动解除（旧行为是停一轮又回来）。
+- 挂起 ≠ 删除：`activeTopicSetId`、成员、episode、requirement 全部保留，历史归属可追溯。
+- 新增取消激活入口：`/memory switch off` 与 `memory_topicsets deactivate`（没有专用 UI 按钮）；显式 `@`、面板激活、`/memory switch`、`memory_topicsets activate` 会清零计数并恢复。归档目标与跨工作区目标一律拒绝（面板/管理台同样拒绝），归档集不再被派发隐式继承。
+
+### D4：低相关一律 abstain（含显式查询质量门）
+
+- 自动注入面：通用词、空查询、单信号一律 abstain；摘要单独命中不构成索引信号；HIGH 必须至少两个独立索引证据，单标题命中即使叠加 active/recent 也不得判 HIGH。
+- 显式 `memory_recall` 的**具体查询**仍可宽查（单信号/低分返回候选），回执与工具描述明确标注「显式查询候选，不代表激活/归属」。
+- **复验修复（D4-R2）**：`empty / short / generic-only` 查询在显式面同样返回**零候选**，与自动 plan 共用 `topicCandidatesAllowed` 一处判定；记忆卡「相关话题集」行与分支清单改走 `autoTopicCandidateItems`，修掉「候选卡已 abstain、记忆卡仍附话题集」的同轮不一致。
+
+### D5：显式 @ 精确匹配（两级解析）
+
+- 规范化（NFKC / 空白折叠 / 去前导 @ / 拉丁小写）后两级匹配：① 完整标题逐字相等；② 受边界约束的首词/短 ID（名字后必须是空白、**冒号**、句读、括号等边界）。不再双向子串匹配，`@R3` 不会命中 `R30`。
+- 多命中只列候选、`activation=forbidden`、不写 routing；零命中不切换。
+- **复验修复（D5-R1）**：冒号曾被当成终止符，导致「`R30：…`」「`任务：…`」「`背景：…`」这类带冒号标题既不能用完整标题 @、也不能用首词 @ 命中，且 `@任务` 把两个集合的歧义误判为唯一。现两级解析把冒号计入边界；`route` / `/memory switch` / `memory_topicsets activate` 共用 `resolveTopicName`，三面语义一致；普通消息 `@user: hello …` 仍在第一个冒号处截断，不会被吞长后误激活。
+
+### D6：候选卡与分支清单的共享预算
+
+- 候选 ≤3 条、激活卡成员 ≤6 行只是上限；话题卡与记忆/分支/能力进入同一 `allocateSharedBudget` 池，不足最小可读预算整卡不注入（不截半张卡）。
+- route 不再独立追加卡片：由 prestep 在收齐全部需求后统一重渲染；R56/R57 的 label 与 `source.kind` 注册语义未改，relay 链路未改。
+
+### D7：只读 doctor 与存量治理边界
+
+- 新增 `src/topicset-doctor.ts` 与 `/memory doctor`：只读扫描当前工作区，输出 findings / 限制 / 建议人工动作（可疑自动标题前缀、摘要尾部像用户原话的片段、重复/碎片化候选簇、被 routing 指向但已归档的集）；**不写库、不 merge、不改名、不归档、不动 routing，连续两次输出稳定**。
+- 停止自动追加用户原话进话题集摘要；自动标题创建前扩展 `stripLeadingDescription` 标签集（`任务：`/`R\d+：` 等），从源头减少索引污染。存量治理仍需人工确认后使用 `/memory merge`、面板改名/归档等显式动作。
+
+### 新增配置与入口
+
+| 配置键 | 默认值 | 说明 |
+|---|---|---|
+| `route.planProfile` | `candidate-gated` | `legacy` / `candidate-gated` / `unified`；三档共用同一决策层 |
+| `route.topicShadow` | `true` | `unified` 灰度期只并行计算并记录 diff，不改变注入与派发结果 |
+| `route.topicMaxTokens` | 480 | 单张话题卡 token 上限（只收紧模块硬上限） |
+| `route.driftTurns` | 3 | 连续低相关轮数，达到即挂起 |
+| `route.driftThreshold` | 0.2 | **只被 legacy 路径读取**，单位是归一化重合度（0~1） |
+
+新增入口：`/memory doctor`（只读）、`/memory switch off`（取消激活）、`memory_topicsets activate|deactivate`。
+
+### 兼容性
+
+1. `route.planProfile` 默认 `candidate-gated`（注入更严、可能更少）；`unified` 与其共用同一决策层，灰度期默认只做 shadow。
+2. `route.driftThreshold` 语义与默认值变更（**命中 token 数 → 归一化重合度 0~1**，默认 1 → 0.2），且**只被 legacy 路径读取**；旧注释里的「命中 token 数」不再成立。
+3. **D2 硬约束**：任何自动路径都不再写 `activeTopicSetId`，激活只来自显式 @、面板激活、`/memory switch`、`memory_topicsets activate`；**此项不随 `route.legacy` 回退**。
+4. `route.llmFallback` / `classifierProvider` / `classifierModel` **未实现**，开关不生效（保留键只为旧配置可加载）。不要把它当成已启用能力。
+5. `/memory doctor` 只读、幂等、不写库；存量治理仍需人工确认后使用 `/memory merge` / 面板改名 / 归档。
+6. 取消激活没有专用 UI 按钮，走 `/memory switch off` 或 `memory_topicsets deactivate`。
+7. 工具名、参数（仅新增可选参数）、包名、`exports`、`cordis.patch.yml`、存储域 `supermemory` v1 与 domain version 全部不变；新增 schema 字段全部 optional，旧记录照常读取，零迁移。
+
+### 新增冒烟
+
+- `scripts/topicset-plan-smoke.mjs`（**59** 项）：候选门控/分档/诊断/卡片预算/两级 @ 解析/短查询零候选。
+- `scripts/topicset-dispatch-smoke.mjs`（**10** 项）：D2/D3/D4 派发回归——自动路径不改 routing、sticky 下 forceNew/verify 生效、归档集不被继承。
+- `scripts/topicset-doctor-smoke.mjs`（**11** 项）：doctor 只读、幂等、无正文外泄。
+- `scripts/topicset-integration-smoke.mjs`（**11** 项）：三面同源同序、D4 门控一致、真实 store 只读回放。
+- `package.json` 新增 `smoke:topicset`（4 套串行）；`smoke` 链由 13 套扩到 **17** 套。
+
+### 闸门（本轮实测，2026-12-11）
+
+- `pnpm typecheck` **exit 0**（`tsc -p tsconfig.json && tsc -p tsconfig.client.json`，0 错）。
+- `pnpm build` **exit 0**：宿主 **12** 文件 1.30 MB（`lib/supermemory.js` 764.15 kB）+ client 200.93 kB（wrap 194,103 bytes）；`lib/` 共 **13** 个 `.js`，无旧 hash chunk 残留；连续两次 build 字节完全一致（确定性验证）。
+- `pnpm smoke` **exit 0**（17 套串行）：core **43** / mechanism **149** / collections **7** / metadata **8** / retrieval **12 组** / prestep **7 组** / branch **21 组** / topicset-plan **59** / topicset-dispatch **10** / topicset-doctor **11** / topicset-integration **11** / webui **35** / client-sim **OK** / capability **20 组** / workspace-scope **6 组** / skill **27 组** / model-recovery **11 组**。
+- `pnpm smoke:badge` **exit 0**（7 组）。
+- `npm pack --dry-run` **exit 0**：版本 **1.7.0**、**19 条目**、包 **470,041 B** / 解包 **1,624,596 B**（`lib/` 13 文件 + package.json / cordis.patch.yml / README / LICENSE / CHANGELOG / INSTALL），**不含** `src/`、`scripts/`、`node_modules/`、`release/`、`.obsidian/`、`.git`、`.dsh/`。
+
+> **打包形态变化（1.6.0 → 1.7.0）**：`retrieval-vocab` 不再单独成 chunk（并入 `lib/supermemory.js`），`lib/` 文件数仍 **13**，`npm pack` 条目仍 **19**；1.6.0 记录的「14 文件 / 20 条目」是 R63 之前的形态。包内 chunk 文件名带内容哈希，版本间 hash 变化属正常，判据是**文件数 13 / 条目 19 且无旧 hash 残留**。
+
+### 发布方式
+
+- 单条发布提交 + 附注 tag `v1.7.0`；Gitea（`origin` fetch 侧）+ GitHub 双远程 `main` 与 tag 一致。
+- GitHub：**source-only** Release（只保留自动生成的 Source code zip/tar.gz，`assets` 为空，不上传自建资产）。
+- npm：`npm stage publish --access public` 后由用户提供 6 位 OTP 执行 `npm stage approve`（bypass-2FA granular token 直接 `npm publish` 会被 403 `E_STAGE_REQUIRED` 拦下）。
+
 ## [1.6.0] - 2026-12-06
 
 发布轮（R61–R63）：合并 1.5.0 之后三轮未发布的改动——**分支真实错误与思考强度（R61）**、**会话模型解析与持久化修复（R62）**、**记忆质量 / 精准检索 / 分支生命周期（R63）**。工具名、包名、存储域与 domain version 均不变。

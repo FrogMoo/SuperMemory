@@ -99,13 +99,16 @@ export function firstLine(text: string): string {
  *     separator OR a single space, because dispatch titles are exactly
  *     «R32 只读复核：…». It is anchored, so a round merely MENTIONED inside a
  *     sentence («参考 R31 的实现») is never touched;
- *   - a LABEL («项目：」「背景：」「仓库：」「任务：」「需求：」「派发：」
- *     「请求：」…) keeps REQUIRING a separator, so a title that merely starts
- *     with a label word («需求分析：…») stays whole.
+ *   - a LABEL («项目：」「背景：」「仓库：」「仓库根：」「工作区：」「目录：」
+ *     「任务：」「需求：」「派发：」「请求：」「说明：」「目标：」…) keeps
+ *     REQUIRING a separator, so a title that merely starts with a label word
+ *     («需求分析：…») stays whole. Path-ish labels are matched BEFORE their
+ *     short form («仓库根» before «仓库»), because the alternation is
+ *     left-to-right.
  * Repeats up to three times so stacked prefixes («R31：任务：…») collapse to
  * the task itself.
  */
-const LEADING_DESCRIPTION = /^(?:(?:(?:R|r)\d{1,3}(?:-[A-Za-z]{1,3})?|第\s*\d+\s*轮|Round\s*\d+)\s*(?:[：:·•・|\-—–]\s*|\s+)|(?:项目|背景|仓库|任务书|任务|工作内容|需求|派发|请求|分支)\s*(?:[：:·•・|\-—–]|\s{2,})\s*)/i
+const LEADING_DESCRIPTION = /^(?:(?:(?:R|r)\d{1,3}(?:-[A-Za-z]{1,3})?|第\s*\d+\s*轮|Round\s*\d+)\s*(?:[：:·•・|\-—–]\s*|\s+)|(?:仓库路径|仓库根|工作区|交付物|任务书|工作内容|说明|目录|目标|项目|背景|仓库|任务|需求|派发|请求|分支)\s*(?:[：:·•・|\-—–]|\s{2,})\s*)/i
 
 /** Remove leading descriptive tokens (round / 任务 / 分支 …) from one line. */
 export function stripLeadingDescription(text: string): string {

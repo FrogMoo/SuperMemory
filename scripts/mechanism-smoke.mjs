@@ -709,14 +709,14 @@ const fakeCtx = (services) => ({
   })
   const routeDeps = {
     store: routeStore,
-    config: { enabled: true, driftTurns: 3, driftThreshold: 0.2, hint: true, llmFallback: false },
+    config: { enabled: true, driftTurns: 3, driftThreshold: 0.2, hint: true, planProfile: 'candidate-gated', topicShadow: false, llmFallback: false },
     logger: { warn: () => {}, info: () => {} },
   }
   const routeAgent = (id) => ({ id, session: { header: { cwd } } })
-  const control = await routeBatch(undefined, routeDeps, routeAgent('session-route-plain'), 'session-route-plain', '构建命令发布')
+  const control = await routeBatch(undefined, routeDeps, routeAgent('session-route-plain'), 'session-route-plain', '构建命令发布 发布流程')
   assert.ok(control.card?.includes('[supermemory-相关话题候选]'),
     'an ordinary session still gets the silent topic hint')
-  const branch = await routeBatch(undefined, routeDeps, routeAgent('session-route-branch'), 'session-route-branch', '构建命令发布')
+  const branch = await routeBatch(undefined, routeDeps, routeAgent('session-route-branch'), 'session-route-branch', '构建命令发布 发布流程')
   assert.deepEqual(branch, {},
     'a dispatch branch (only dispatches.branchSessionId) is not routed like a hub')
   ok('R35-3 路由跳过分支统一走 resolveRole：dispatches.branchSessionId 命中的会话不再注入话题提示，普通会话行为不变')
@@ -4396,8 +4396,8 @@ const { detachIdleBranches, releasableBranches, branchHandles } = await import('
     ok('M0 匹配器纯函数：中等分档 + 候选列表 + 活跃加分不越级')
   }
 
-  // M1: high similarity reuses the set — no new set, receipt/routing/dispatch
-  // row all point at the reused set.
+  // M1: high similarity reuses the set — no new set, and (R30/D2) the dispatch
+  // RECORDS ownership without writing routing.activeTopicSetId.
   {
     const store = fakeStore({ topicsets: [['ts-git', tsRow({ title: '同步并提交 SuperMemory 仓库的 Git', keywords: ['supermemory', 'git'] })]] })
     const { ctx } = stubCtx()
@@ -4405,10 +4405,11 @@ const { detachIdleBranches, releasableBranches, branchHandles } = await import('
     assert.equal(store.topicsets.size, 1, 'high similarity must not create a new set')
     assert.equal(r.status, 'dispatched')
     assert.equal(r.topicSetId, 'ts-git', 'the receipt names the reused set')
-    assert.equal(store.routing.get('hub-m1').activeTopicSetId, 'ts-git')
-    assert.equal([...store.dispatches.entries()][0][1].topicSetId, 'ts-git')
+    assert.equal(store.routing.size, 0, 'D2: high-similarity reuse must NOT activate the set')
+    assert.equal([...store.dispatches.entries()][0][1].topicSetId, 'ts-git', 'ownership is still recorded on the dispatch row')
     assert.ok(r.message.includes('复用') && r.message.includes('同步并提交'), 'the receipt says which set was reused')
-    ok('M1 高相似：复用已有话题集（不新建，回执/routing/派发行都指向被复用集）')
+    assert.ok(r.message.includes('未改变激活集'), 'the receipt says activation was left unchanged')
+    ok('M1 高相似：复用已有话题集（不新建，归属落派发行；routing 不被自动路径改写）')
   }
 
   // M2: medium similarity → need-confirm; nothing created, nothing dispatched.
@@ -4470,9 +4471,9 @@ const { detachIdleBranches, releasableBranches, branchHandles } = await import('
     const second = stubCtx()
     await runDispatch(deps(second.ctx, store), { task: '再验证：只回复 OK', kind: 'verify' }, hubExec('hub-m6b'))
     assert.equal(store.topicsets.size, 1, 'the second verify dispatch reuses the set (no new set)')
-    assert.equal(store.routing.get('hub-m6b').activeTopicSetId, verifyId)
+    assert.equal(store.routing.size, 0, 'D2: verify dispatches never activate the set')
     assert.ok([...store.dispatches.entries()].every(([, row]) => row.topicSetId === verifyId), 'both dispatches land in the verify set')
-    ok("M6 kind='verify'：首次建「<项目> · 验证」，二次复用不新建")
+    ok("M6 kind='verify'：首次建「<项目> · 验证」，二次复用不新建，routing 不被改写")
   }
 
   // M7: an empty task errors BEFORE any set is created.
@@ -5173,7 +5174,10 @@ const { collectBranchRestoreTargets, restoreBranchSessions, renderBranchRestoreS
       at = text.indexOf('[supermemory-', at + 1)
     }
   }
-  for (const name of ['route.ts', 'recall.ts', 'inrequest.ts', 'hub-branches.ts', 'capability.ts', 'hub-role-text.ts', 'index.ts', 'resume.ts']) {
+  // R30/D1: route no longer renders a card itself — the shared decision layer
+  // (topicset-plan.ts) renders the registered title; route/attachRoute keeps the
+  // registered source kinds (checked by R57 below).
+  for (const name of ['topicset-plan.ts', 'recall.ts', 'inrequest.ts', 'hub-branches.ts', 'capability.ts', 'hub-role-text.ts', 'index.ts', 'resume.ts']) {
     const text = readR56(joinR56(srcRoot, name), 'utf8')
     assert.ok(text.includes("from './injection-titles.ts'"), 'R56: ' + name + ' imports the title registry')
     assert.ok(text.includes('injectionTitle('), 'R56: ' + name + ' renders through injectionTitle')

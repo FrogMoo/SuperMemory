@@ -30,8 +30,13 @@ import {
   type Tracker,
 } from './inrequest.ts'
 import { charCount, clipAtBoundary } from './clip.ts'
-import { matchTopicSets, renderRecallCard, type RecallOptions } from './recall.ts'
+import { renderRecallCard, type RecallOptions } from './recall.ts'
 import { listTopicSets } from './topicsets.ts'
+import {
+  autoTopicCandidateItems, rerenderTopicCard, type TopicPlanResult, type TopicPolicyMode, type TopicSetLike,
+} from './topicset-plan.ts'
+import { resolveTopicTurnOnce, type TopicTurnResolver } from './topicset-turn.ts'
+import { TOPIC_ACTIVE_CARD_NOTE } from './route.ts'
 import {
   allocateSharedBudget, createRerankCache,
   planRecall, renderDiagnosticLine, shadowCompare,
@@ -69,6 +74,17 @@ export interface PreStepConfig {
   }
   repeat: RepeatConfig
   tracker: Tracker
+  /** R30/D1/D6：话题决策与候选/激活卡（与 route 共享同一轮 plan 与预算池）。 */
+  topic: {
+    enabled: boolean
+    hint: boolean
+    mode: TopicPolicyMode
+    driftTurns: number
+    shadow: boolean
+    maxTokens?: number
+  }
+  /** 与 route 共享的每轮协调器；缺省时 prestep 自己做一次无缓存决策。 */
+  topicTurn?: TopicTurnResolver
 }
 
 /** Plain text of one message's content blocks. */
@@ -106,18 +122,24 @@ function pickBudgets(input: {
   memoryDemand: number
   branchDemand: number
   capabilityDemand: number
+  topicDemand: number
   memoryRelevance: number
   capabilityRelevance: number
-}): { memory: number; branch: number; capability: number } {
+  topicRelevance: number
+}): { memory: number; branch: number; capability: number; topic: number } {
+  // D6：话题卡与记忆/分支/能力卡进入**同一个**共享 token 池，不是一个独立
+  // 预算。分配顺序不影响「总量不超」；不足时话题卡整卡不注入。
   const allocations = allocateSharedBudget(input.totalTokens, [
     { key: 'memory', demand: input.memoryDemand, relevance: input.memoryRelevance },
     { key: 'branch', demand: input.branchDemand, relevance: 0.25 },
     { key: 'capability', demand: input.capabilityDemand, relevance: input.capabilityRelevance },
+    { key: 'topic', demand: input.topicDemand, relevance: input.topicRelevance },
   ])
   return {
     memory: allocations.get('memory') ?? 0,
     branch: allocations.get('branch') ?? 0,
     capability: allocations.get('capability') ?? 0,
+    topic: allocations.get('topic') ?? 0,
   }
 }
 
@@ -148,7 +170,7 @@ export function attachPreStep(
     const factory = await ensureFactory()
     return factory({ content: [{ type: 'text', text }], source: injectionSource(kind, { form: 'recall' }) })
   }
-  const buildNotice = async (text: string, kind: 'branch' | 'capability') => {
+  const buildNotice = async (text: string, kind: 'branch' | 'capability' | 'topic' | 'topicCandidate') => {
     const factory = await ensureFactory()
     return factory({ content: [{ type: 'text', text }], source: injectionSource(kind) })
   }
@@ -191,9 +213,58 @@ export function attachPreStep(
       if (userText) {
         const state = config.tracker.begin(sessionId, turn, step, userText)
         const rerankRunner = rerankRunnerFor(sessionId)
-        // P0-1: only THIS workspace's topic sets may enter the hint. The old
-        // matcher was handed every workspace's table (R8 cross-workspace leak).
-        const topicSets = matchTopicSets(listTopicSets(activeStore, workspaceKey), userText, 3)
+        const isHub = isHubSession(activeStore, agent)
+        // R30/D1: 话题候选只来自共享决策层（route 内层已算过同一轮时直接复用）。
+        // P0-1 的跨工作区防线保留：池只取 listTopicSets(workspaceKey)。
+        let topicPlan: TopicPlanResult | undefined
+        if (config.topic.enabled && isHub) {
+          const pool: TopicSetLike[] = listTopicSets(activeStore, workspaceKey).map(([id, topicSet]) => ({
+            id,
+            title: topicSet.title,
+            summary: topicSet.summary,
+            keywords: topicSet.keywords,
+            status: topicSet.status,
+            workspaceKey: topicSet.workspaceKey,
+            lastActiveAt: topicSet.lastActiveAt,
+            ...(topicSet.defaultModel ? { defaultModel: topicSet.defaultModel } : {}),
+            members: topicSet.members,
+          }))
+          const request = {
+            sessionId,
+            turn,
+            step,
+            entry: 'prestep' as const,
+            query: userText,
+            pool,
+            workspaceKey,
+            mode: config.topic.mode,
+            driftTurns: config.topic.driftTurns,
+            ...(config.topic.maxTokens !== undefined ? { maxCardTokens: config.topic.maxTokens } : {}),
+          }
+          try {
+            topicPlan = config.topicTurn
+              ? (await config.topicTurn.resolve(request)).plan
+              : (await resolveTopicTurnOnce({
+                  store: activeStore,
+                  ctx,
+                  logger: { warn: (msg) => logger.warn(msg), info: (msg) => logger.info?.(msg) },
+                  mode: config.topic.mode,
+                  driftTurns: config.topic.driftTurns,
+                  shadow: config.topic.shadow,
+                  ...(config.topic.maxTokens !== undefined ? { maxCardTokens: config.topic.maxTokens } : {}),
+                }, request)).plan
+          } catch (error) {
+            logger.warn('supermemory: topic plan skipped: ' + String(error).slice(0, 160))
+          }
+        }
+        // 记忆卡里的「相关话题」行与分支段都用**同一份** plan 结果（同源同序），
+        // 而且与候选卡共用同一质量门（D4 复验，问题 2）：empty / short /
+        // generic-only 查询下，即使某个 ref/回放路径仍给出 hint-candidates，
+        // 记忆卡提示行与分支清单也不得出现。`autoTopicCandidateItems` 是
+        // topicset-plan 里唯一的自动注入面判定，这里不再自带条件。
+        const topicSets = (topicPlan ? autoTopicCandidateItems(topicPlan) : []).map((item) => ({
+          id: item.topicSetId, title: item.title, tags: [] as string[], score: item.normalized,
+        }))
         const recallHint = '复取：memory_recall ' + clipQueryHint(userText)
         const recentIds = [...state.injectedHistory.keys()]
 
@@ -219,7 +290,7 @@ export function attachPreStep(
         let branchesCard = ''
         let branchRows: ReturnType<typeof listHubBranches> = []
         let branchSections: Array<{ title: string; rows: ReturnType<typeof listTopicSetBranches> }> = []
-        if (isHubSession(activeStore, agent)) {
+        if (isHub) {
           try {
             branchSections = topicSets
               .slice(0, 2)
@@ -270,8 +341,32 @@ export function attachPreStep(
         }).text
         const capabilityFull = renderCapability(Math.max(config.capabilityIndex.maxChars, config.maxChars))
 
+        // ---- topic card（D6）：候选/激活卡与记忆/分支/能力进入同一个共享池。
+        // legacy 模式保留旧行为（独立、不进池），这就是可回滚的含义。
+        const topicCard = topicPlan
+        const topicCardAllowed = topicCard !== undefined
+          && topicCard.card.injected
+          && topicCard.decision.kind !== 'none'
+          && topicCard.decision.kind !== 'reuse'
+          && topicCard.decision.kind !== 'create-new'
+          && (topicCard.decision.kind === 'inject-active' || topicCard.decision.kind === 'activate-explicit' || config.topic.hint)
+        const topicProbe = topicCardAllowed && topicCard ? topicCard.card.text : ''
+        const topicDemand = estimateTokens(topicProbe)
+        const topicRelevance = topicPlan
+          ? (topicPlan.decision.kind === 'inject-active' || topicPlan.decision.kind === 'activate-explicit'
+              ? 0.6
+              : (topicPlan.items[0]?.normalized ?? 0))
+          : 0
+        const rebuildTopicCard = (granted: number): string => {
+          if (!topicPlan || !topicCardAllowed) return ''
+          const card = rerenderTopicCard(topicPlan, granted, config.maxChars, config.topic.maxTokens)
+          if (!card.injected) return ''
+          return card.kind === 'active' ? card.text + '\n' + TOPIC_ACTIVE_CARD_NOTE : card.text
+        }
+
         // ---- memory cards
         let card = ''
+        let topicCardText = ''
         let injectedItems: Array<{ memoryId: string; title: string; text: string; score: number; createdAt: number; keywords: string[] }> = []
         if (config.profile === 'legacy') {
           const items = recallScoped(activeStore, workspaceKey, userText, recallOptions(config))
@@ -301,9 +396,12 @@ export function attachPreStep(
             memoryDemand: estimateTokens(memoryFull),
             branchDemand: estimateTokens(branchesCard),
             capabilityDemand: estimateTokens(capabilityFull),
+            topicDemand,
             memoryRelevance: plan.items[0] ? relevance01(plan.items[0].score) : 0,
             capabilityRelevance,
+            topicRelevance,
           })
+          topicCardText = rebuildTopicCard(budgets.topic)
           // budget:0 means "unbounded" to the renderer — never pass it by accident.
           if (memoryFull && budgets.memory >= 160) {
             card = renderRecallCard(plan.items, config.injectStyle, topicSets, { budget: budgets.memory, hint: recallHint })
@@ -346,9 +444,23 @@ export function attachPreStep(
                 query: userText,
               }).text
             : ''
+          if (config.topic.mode === 'legacy') {
+            // 旧行为可回滚：旧 route 卡本来就不进记忆预算。
+            topicCardText = topicProbe
+          } else if (topicProbe) {
+            // 记忆档位回滚时仍守住「四张卡总量不超」：放不下就整张话题卡不注入。
+            const used = estimateTokens(card) + estimateTokens(branchesCard) + estimateTokens(capabilityCard)
+            const room = Math.max(0, config.maxChars - used)
+            topicCardText = rebuildTopicCard(room)
+          }
         }
-        if (!card && !branchesCard && !capabilityCard) return decision
+        if (!card && !branchesCard && !capabilityCard && !topicCardText) return decision
         const appended = []
+        const topicKind = topicPlan?.decision.kind === 'inject-active' || topicPlan?.decision.kind === 'activate-explicit'
+          ? 'topic'
+          : 'topicCandidate'
+        // 激活卡是本轮上下文定义，放在最前；候选卡是提示，放在记忆之后。
+        if (topicCardText && topicKind === 'topic') appended.push(await buildNotice(topicCardText, 'topic'))
         if (card) {
           const message = await build(card, 'memory')
           commitCard(state, step, injectedItems, charCount(card))
@@ -356,8 +468,9 @@ export function attachPreStep(
         }
         if (branchesCard) appended.push(await buildNotice(branchesCard, 'branch'))
         if (capabilityCard) appended.push(await buildNotice(capabilityCard, 'capability'))
-        const totalChars = charCount(card) + charCount(branchesCard) + charCount(capabilityCard)
-        logger.info?.('supermemory: prestep cards chars=' + totalChars + ' tokens≈' + estimateTokens(card + branchesCard + capabilityCard))
+        if (topicCardText && topicKind === 'topicCandidate') appended.push(await buildNotice(topicCardText, 'topicCandidate'))
+        const totalChars = charCount(card) + charCount(branchesCard) + charCount(capabilityCard) + charCount(topicCardText)
+        logger.info?.('supermemory: prestep cards chars=' + totalChars + ' tokens≈' + estimateTokens(card + branchesCard + capabilityCard + topicCardText))
         return { ...decision, messages: [...messages, ...appended] }
       }
       // Tool continuation: requirement A repeat path.

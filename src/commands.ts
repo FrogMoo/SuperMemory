@@ -13,7 +13,8 @@
 import type { Context } from '@deepseek-ai/cordis'
 import type { Store } from './store.ts'
 import { workspaceKeyOf } from './store.ts'
-import { getRouting, getTopicSet, listTopicSets, setRouting, touchTopicSet, createTopicSet, updateTopicSetSummary } from './topicsets.ts'
+import { getRouting, getTopicSet, listTopicSets, setRouting, touchTopicSet, createTopicSet, updateTopicSetSummary, stickySuspension } from './topicsets.ts'
+import { switchTopicSet, topicSetDoctorForWorkspace } from './topicset-actions.ts'
 import { renderCard } from './route.ts'
 import type { ModelDeps } from './model.ts'
 import { askDefaultModel, applyModelSelection } from './model.ts'
@@ -41,7 +42,7 @@ const SUBCOMMANDS: ReadonlyArray<readonly [string, string]> = [
   ['ui', '打开 SuperMemory 可视化管理台（返回带令牌链接，侧边栏 browser tab 可直接打开）'],
   ['status', 'SuperMemory 状态总览（工作区、活跃话题集、各类计数、维护游标）'],
   ['topicsets', '列出当前工作区的话题集（标题/梗概/分支/默认模型）'],
-  ['switch', '激活话题集：/memory-switch <话题集名>'],
+  ['switch', '显式激活/恢复话题集：/memory-switch <话题集名>；取消激活：/memory-switch off'],
   ['new', '新建话题集：/memory-new <标题>'],
   ['model', '话题集/分支模型管理：/memory-model <provider> <model> [effort]'],
   ['tools', '组合工具管理：/memory-tools 列表；edit <id> <JSON> 修改；desc <id> <文本> 改简介；retire <id> 停用'],
@@ -53,6 +54,7 @@ const SUBCOMMANDS: ReadonlyArray<readonly [string, string]> = [
   ['titles', '补正刷新被旧截断逻辑损坏的话题集/分支标题（dry-run 只预览不写库）'],
   ['merge', '话题集合并治理：/memory-merge [dry-run|apply] [--rename <标题>]（默认 dry-run 不写库；--rename 只改「已有主集」簇的目标标题）'],
   ['organize', '整理记忆集合：/memory-organize [preview|apply]（默认查看整理后状态；preview 只预演不写库）'],
+  ['doctor', '只读话题集体检：/memory-doctor（不写库、不合并、不改名、不归档；输出 findings/限制/建议人工动作）'],
   ['help', '查看 /memory 命令族全部用法'],
 ]
 
@@ -61,8 +63,8 @@ export function attachCommands(ctx: Context, deps: CommandsDeps): () => void {
   const disposers: Array<() => void> = []
   disposers.push(ctx.commands.register({
     name: 'memory',
-    description: 'SuperMemory 命令族：ui 可视化管理台 · status 状态 · topicsets 话题集 · switch 激活 · new 新建 · '
-      + 'model 模型 · tools 组合工具 · reqs 需求 · resume 续跑中断任务 · wrap 梗概 · scan 扫描 · export 导出（每个子命令也可直接输 /memory-<名> 快速选择）',
+    description: 'SuperMemory 命令族：ui 可视化管理台 · status 状态 · topicsets 话题集 · switch 显式激活/恢复（off 取消） · new 新建 · '
+      + 'doctor 只读体检 · model 模型 · tools 组合工具 · reqs 需求 · resume 续跑中断任务 · wrap 梗概 · scan 扫描 · export 导出（每个子命令也可直接输 /memory-<名> 快速选择）',
     handler: async (invocation): Promise<Result> => {
       const raw = (invocation.rawInput ?? '').trim()
       const [sub, ...rest] = raw.split(/\s+/)
@@ -154,14 +156,32 @@ async function runMemory(
     case 'topicsets':
       return topicsetsText(store, workspaceKey)
     case 'switch': {
-      if (!arg) return { kind: 'error', text: '用法：/memory switch <话题集名>' }
-      const found = listTopicSets(store, workspaceKey).find(([, t]) => t.title === arg || t.title.includes(arg))
-      if (!found) return { kind: 'error', text: `未找到话题集『${arg}』。` }
-      await setRouting(store, sessionId, { activeTopicSetId: found[0], driftCount: 0 })
-      await touchTopicSet(store, found[0])
-      // R19 需求⑥: activation regenerates the index only when content changed.
-      noteTopicSetActivated({ ctx: deps.ctx, store, logger: deps.logger }, found[0])
-      return { kind: 'success', text: `已激活话题集『${found[1].title}』。\n${renderCard(found[1])}` }
+      if (!arg) {
+        return {
+          kind: 'error',
+          text: '用法：/memory switch <话题集名>（规范化精确匹配；重名时只列候选不切换）或 /memory switch off（取消激活）。'
+            + ' 未给出名称时不会改变当前激活集。',
+        }
+      }
+      const switched = await switchTopicSet(
+        store,
+        { sessionId, workspaceKey, name: arg },
+        { ctx: deps.ctx, logger: deps.logger },
+      )
+      if (!switched.ok) return { kind: 'error', text: switched.message }
+      if (!switched.topicSetId) return { kind: 'success', text: switched.message }
+      const topicSet = getTopicSet(store, switched.topicSetId)
+      return { kind: 'success', text: switched.message + (topicSet ? '\n' + renderCard(topicSet) : '') }
+    }
+    case 'doctor': {
+      // D7：只读体检；没有 apply，也不写 routing/标题/摘要/归档状态。
+      if (arg) return { kind: 'error', text: '用法：/memory doctor（只读；不接受 apply，存量治理请人工确认后使用 /memory merge 或面板）' }
+      try {
+        const { text } = topicSetDoctorForWorkspace(store, workspaceKey)
+        return { kind: 'success', text }
+      } catch (error) {
+        return { kind: 'error', text: '话题集体检失败：' + String((error as { message?: string })?.message ?? error).slice(0, 240) }
+      }
     }
     case 'new': {
       if (!arg) return { kind: 'error', text: '用法：/memory new <标题>' }
@@ -294,7 +314,7 @@ async function runMemory(
   }
 }
 
-const HELP = 'status 状态总览 · topicsets 话题集列表 · switch <名> 激活 · new <标题> 新建 · '
+const HELP = 'status 状态总览 · topicsets 话题集列表 · switch <名> 显式激活（off 取消激活） · new <标题> 新建 · doctor 只读体检 · '
   + 'model 模型管理 · tools 能力（知识面 + 执行面） · reqs 需求 · resume 续跑中断任务 · wrap 更新梗概 · scan/export（P2） · ui 可视化管理台（Plan A）\n'
   + 'merge：存量话题集合并治理（相似簇→主集，源集 archived 不删）。/memory-merge 预览清单（dry-run 不写库）；/memory-merge apply 执行；\n'
   + '  --rename <标题>：同时把「已有主集」簇的目标集改名（dry-run 预览即最终形态；存在多个已有主集簇时请分批或用管理台）。\n'
@@ -384,10 +404,16 @@ function statusText(deps: CommandsDeps, sessionId: string, workspaceKey: string)
   const cursor = hot?.lastMaintainedSeq !== undefined ? String(hot.lastMaintainedSeq) : '无'
   const active = getRouting(store, sessionId)?.activeTopicSetId
   const topicSet = active ? getTopicSet(store, active) : undefined
+  const suspension = stickySuspension(store, sessionId)
+  const activeLine = topicSet
+    ? topicSet.title + (suspension.suspended
+        ? `（连续低相关 ${suspension.driftCount} 轮已挂起：暂停注入与派发继承；/memory switch ${topicSet.title} 可恢复）`
+        : '')
+    : '（未激活）'
   const lines = [
     'SuperMemory 状态',
     `- 工作区：${workspaceKey}`,
-    `- 活跃话题集：${topicSet ? topicSet.title : '（未激活）'}`,
+    `- 活跃话题集：${activeLine}`,
     `- 事实记忆：${ownMemories} 条（全库 ${memories} 条）`,
     `- 归档梗概：${episodes} 条`,
     `- 未完成需求：${requirements} 条`,

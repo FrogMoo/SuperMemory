@@ -13,15 +13,15 @@ import type { Dispatch, TopicSet } from './schema.ts'
 import type { Store } from './store.ts'
 import { newId, workspaceKeyOf } from './store.ts'
 import {
-  createTopicSet, getRouting, getTopicSet, rankMembers, recordBranchAcquisition, setRouting,
-  touchTopicSet, updateMember,
+  checkTopicSetUsable, createTopicSet, getTopicSet, rankMembers, recordBranchAcquisition,
+  resolveStickyTopicSet, touchTopicSet, updateMember,
+  type StickyResolution,
 } from './topicsets.ts'
 import {
-  findVerifyTopicSet, matchTopicSetForTask, renderTopicSetConfirm, verifyTopicSetTitle,
+  autoTopicSetTitle, findVerifyTopicSet, matchTopicSetForTask, renderTopicSetConfirm,
+  verifyTopicSetTitle,
 } from './topicset-match.ts'
-import {
-  TOPIC_SET_TITLE_MAX_CHARS, cleanTitleText, clipEllipsis, firstLine,
-} from './title.ts'
+import type { TopicPolicyMode } from './topicset-plan.ts'
 import { sessionTitleOf } from './session-title/resolve.ts'
 import { ensureMemberTitle } from './session-title/member.ts'
 import { syncDispatchTitle } from './session-title/durable.ts'
@@ -65,6 +65,10 @@ export interface DispatchDeps {
   ctx: Context
   store: Store
   logger: { warn: (msg: string) => void; info: (msg: string) => void }
+  /** R30/D1: 与 route/prestep 相同的决策档位（legacy / candidate-gated / unified）。 */
+  planMode?: TopicPolicyMode
+  /** R30/D3: 与 route 相同的「连续低相关挂起」阈值。 */
+  driftTurns?: number
   /** R24 test seam: host message factory (默认经 host 锚加载 @deepseek-ai/dsh-llm)。 */
   createMessage?: typeof CreateUserMessage
 }
@@ -425,6 +429,57 @@ export function compositionSetup(
 }
 
 /**
+ * Where a dispatch landed and WHY (R30 需求⑥, D2/D3).
+ *
+ * The receipt must name the set AND the path that chose it, so the hub can relay
+ * it without guessing — and so the "auto paths do not change the activation"
+ * rule is visible in the receipt itself (`未改变激活集`).
+ */
+type TopicSetSourceCode = 'explicit' | 'sticky' | 'verify' | 'force-new' | 'reused' | 'auto-created'
+
+interface DispatchLanding {
+  topicSetId: string
+  title: string
+  source: TopicSetSourceCode
+  /** True when this dispatch created the set. */
+  created: boolean
+  /** Rejected candidate landings (archived / cross-workspace / suspended sticky). */
+  skipped: string[]
+}
+
+/** Human-readable reason why a sticky activation was NOT inherited. */
+function stickySkipNote(sticky: StickyResolution): string {
+  if (sticky.available) return ''
+  const title = sticky.title ? `『${sticky.title}』` : ''
+  switch (sticky.reason) {
+    case 'archived': return `原激活话题集${title}已归档，未继承`
+    case 'cross-workspace': return `原激活话题集${title}属于其他工作区，未继承`
+    case 'suspended': return `原激活话题集${title}连续低相关已挂起，未继承`
+    case 'missing': return '原激活话题集已不存在，未继承'
+    default: return ''
+  }
+}
+
+/** The model-facing landing line of a receipt (id + title + why). */
+function renderLanding(landing: DispatchLanding): string {
+  const set = `话题集『${landing.title}』（${landing.topicSetId}）`
+  const head = (() => {
+    switch (landing.source) {
+      case 'explicit': return `落点：显式指定${set}`
+      case 'sticky': return `落点：继承本会话激活${set}`
+      case 'verify': return `落点：验证集${set}${landing.created ? '（首次新建）' : '（复用已有）'}`
+      case 'force-new': return `落点：强制新建${set}`
+      case 'reused': return `落点：高相似复用${set}`
+      default: return `落点：自动新建${set}`
+    }
+  })()
+  // D2 (decision A): a dispatch RECORDS ownership but never writes routing.
+  const parts = [head, '未改变激活集']
+  if (landing.skipped.length > 0) parts.push(...landing.skipped)
+  return parts.join('；')
+}
+
+/**
  * The dispatch tool body. `tasks[]` (2+) becomes one parallel group (D6);
  * a single `task` is the single-dispatch path. Returns receipts immediately;
  * the hub never blocks beyond branch acquisition.
@@ -500,65 +555,98 @@ export async function runDispatch(
     return { status: 'error', message: 'task 不能为空。' }
   }
 
-  // ---- resolve the topic set (R23 three-tier gate) ----
-  // explicit id > sticky routing > kind:'verify' > forceNewTopicSet >
-  // similarity match (high=reuse / medium=ask the user / none=auto-create).
-  let topicSetId = args.topicSetId?.trim()
-  if (topicSetId && !getTopicSet(store, topicSetId)) {
-    return { status: 'error', message: `话题集 ${topicSetId} 不存在。` }
-  }
-  let topicSetSource: 'explicit' | 'sticky' | 'verify' | 'reused' | 'force-new' | 'auto-created'
-    = topicSetId ? 'explicit' : 'auto-created'
+  // ---- resolve the topic set (R23 gate + R30 D2/D3) ----
+  // Precedence: explicit id > forceNewTopicSet > kind:'verify' > sticky
+  // inheritance (same workspace, still ACTIVE, not drift-suspended) >
+  // similarity match (high=reuse / medium=ask / none=auto-create).
+  //
+  // F5: forceNew/verify are EXPLICIT intents and therefore come BEFORE plain
+  // sticky inheritance; a sticky that is archived, cross-workspace or suspended
+  // is not even resolvable, so it cannot swallow them either.
+  //
+  // D2 (decision A): NO branch below writes routing.activeTopicSetId. A dispatch
+  // records its own topicSetId (ownership stays traceable) while activation
+  // stays an explicit user act (@ / panel / /memory switch). The old setRouting
+  // calls are gone on purpose.
+  let topicSetId: string | undefined
+  let topicSetSource: TopicSetSourceCode = 'auto-created'
+  let landingCreated = false
+  const skipped: string[] = []
 
-  if (!topicSetId) {
-    topicSetId = getRouting(store, hubSessionId)?.activeTopicSetId
-    if (topicSetId) topicSetSource = 'sticky'
+  if (args.topicSetId?.trim()) {
+    // ② explicit: it must be a LIVE set of THIS workspace (never a foreign or
+    // archived one), validated before anything is created or recorded.
+    const explicitId = args.topicSetId.trim()
+    const check = checkTopicSetUsable(store, explicitId, workspaceKey, { requireActive: true })
+    if (!check.ok) return { status: 'error', message: check.message, reason: check.code }
+    topicSetId = explicitId
+    topicSetSource = 'explicit'
   }
+
+  if (!topicSetId && args.forceNewTopicSet) {
+    topicSetId = await createTopicSet(store, { workspaceKey, title: autoTopicSetTitle(firstTask) })
+    topicSetSource = 'force-new'
+    landingCreated = true
+    // R19 需求⑥: the set's own shape (tags/summary) is refreshed by content, not
+    // by "activation" — dispatch no longer activates anything.
+    noteTopicSetActivated({ ctx, store, logger }, topicSetId)
+    logger.info(`supermemory: dispatch force-created topic set ${topicSetId} (activation unchanged)`)
+  }
+
   if (!topicSetId && args.kind === 'verify') {
     // 按项目验证集：一次性验证任务归拢到「<目录名> · 验证」，优先复用已有的。
     const existing = findVerifyTopicSet(store, workspaceKey)
     if (existing) {
       topicSetId = existing
-      topicSetSource = 'reused'
-      logger.info(`supermemory: dispatch reused verify topic set ${topicSetId}`)
+      topicSetSource = 'verify'
+      logger.info(`supermemory: dispatch reused verify topic set ${topicSetId} (activation unchanged)`)
     } else {
       topicSetId = await createTopicSet(store, { workspaceKey, title: verifyTopicSetTitle(workspaceKey) })
       topicSetSource = 'verify'
-      logger.info(`supermemory: dispatch created verify topic set ${topicSetId}`)
+      landingCreated = true
+      logger.info(`supermemory: dispatch created verify topic set ${topicSetId} (activation unchanged)`)
     }
-    await setRouting(store, hubSessionId, { activeTopicSetId: topicSetId, driftCount: 0 })
     noteTopicSetActivated({ ctx, store, logger }, topicSetId)
   }
 
-  if (!topicSetId && args.forceNewTopicSet) {
-    topicSetId = await createTopicSet(store, {
-      workspaceKey,
-      title: clipEllipsis(firstLine(cleanTitleText(firstTask)), TOPIC_SET_TITLE_MAX_CHARS),
-    })
-    topicSetSource = 'force-new'
-    await setRouting(store, hubSessionId, { activeTopicSetId: topicSetId, driftCount: 0 })
-    noteTopicSetActivated({ ctx, store, logger }, topicSetId)
-    logger.info(`supermemory: dispatch force-created topic set ${topicSetId}`)
+  // Sticky is resolved ONCE: it is both the inheritance candidate (③) and the
+  // ordering bonus input of the similarity match (④).
+  const sticky = resolveStickyTopicSet(store, hubSessionId, {
+    workspaceKey,
+    ...(deps.driftTurns !== undefined ? { driftTurns: deps.driftTurns } : {}),
+  })
+  if (!topicSetId) {
+    if (sticky.available) {
+      topicSetId = sticky.topicSetId
+      topicSetSource = 'sticky'
+      logger.info(`supermemory: dispatch inherits sticky topic set ${topicSetId} (activation unchanged)`)
+    } else if (sticky.reason !== 'none') {
+      // D3/F4: an archived / cross-workspace / drifted activation is NOT
+      // inherited; the dispatch falls through to matching instead of landing in
+      // a dead set, and the receipt names the skipped candidate.
+      skipped.push(stickySkipNote(sticky))
+      logger.info(`supermemory: sticky topic set not inherited (${sticky.reason}); falling back to similarity match`)
+    }
   }
 
   if (!topicSetId) {
     // R23 匹配复用：同工作区内按任务与现有话题集的相似度三档处置。
     const match = matchTopicSetForTask(store, {
       task: firstTask,
-      tasks: args.tasks,
+      ...(args.tasks ? { tasks: args.tasks } : {}),
       workspaceKey,
-      activeTopicSetId: getRouting(store, hubSessionId)?.activeTopicSetId,
+      ...(sticky.available ? { activeTopicSetId: sticky.topicSetId } : {}),
+      ...(deps.planMode ? { mode: deps.planMode } : {}),
     })
     if (match.tier === 'high' && match.topicSetId) {
       topicSetId = match.topicSetId
       topicSetSource = 'reused'
-      await setRouting(store, hubSessionId, { activeTopicSetId: topicSetId, driftCount: 0 })
-      // R19 需求⑥: activation refreshes the shape only when content changed.
+      // R19 需求⑥: the shape refresh is content-gated and throttled.
       noteTopicSetActivated({ ctx, store, logger }, topicSetId)
-      logger.info(`supermemory: dispatch reused topic set ${topicSetId} (score ${match.score})`)
+      logger.info(`supermemory: dispatch reused topic set ${topicSetId} (score ${match.score}, signals ${match.signals}, activation unchanged)`)
     } else if (match.tier === 'medium') {
       // Neither create nor dispatch: the hub turns this into ONE user question.
-      logger.info(`supermemory: dispatch needs topic-set confirmation (top score ${match.score})`)
+      logger.info(`supermemory: dispatch needs topic-set confirmation (top score ${match.score}, signals ${match.signals})`)
       return {
         status: 'need-confirm',
         message: renderTopicSetConfirm(match),
@@ -566,25 +654,29 @@ export async function runDispatch(
         reason: match.reason,
       }
     } else {
-      topicSetId = await createTopicSet(store, {
-        workspaceKey,
-        // An auto-created set is named after the task that created it: first
-        // line, markup stripped, shown whole up to TOPIC_SET_TITLE_MAX_CHARS
-        // and clipped with "…" beyond that (the old slice(0, 12) cut every
-        // auto-created title at 12 characters with no marker).
-        title: clipEllipsis(firstLine(cleanTitleText(firstTask)), TOPIC_SET_TITLE_MAX_CHARS),
-      })
+      // An auto-created set is named after the task that created it, through the
+      // SAME cleaning chain as session titles (F8): markup, descriptive lead-ins
+      // («任务：」「背景：」「仓库根：」「R31：»), first line, ellipsis clip.
+      topicSetId = await createTopicSet(store, { workspaceKey, title: autoTopicSetTitle(firstTask) })
       topicSetSource = 'auto-created'
-      await setRouting(store, hubSessionId, { activeTopicSetId: topicSetId, driftCount: 0 })
-      // R19 需求⑥: a dispatch that auto-created/bound a set activates it; the
-      // shape refresh is content-gated and throttled, so this is cheap.
+      landingCreated = true
       noteTopicSetActivated({ ctx, store, logger }, topicSetId)
-      logger.info(`supermemory: dispatch auto-created topic set ${topicSetId}`)
+      logger.info(`supermemory: dispatch auto-created topic set ${topicSetId} (activation unchanged)`)
     }
   }
-  const topicSet = getTopicSet(store, topicSetId)
+  if (!topicSetId) return { status: 'error', message: '话题集解析失败（未解析出目标集）。' }
+  const resolvedTopicSetId = topicSetId
+  const topicSet = getTopicSet(store, resolvedTopicSetId)
   if (!topicSet) return { status: 'error', message: '话题集解析失败。' }
-  await touchTopicSet(store, topicSetId)
+  await touchTopicSet(store, resolvedTopicSetId)
+  const landing: DispatchLanding = {
+    topicSetId: resolvedTopicSetId,
+    title: String(topicSet.title ?? ''),
+    source: topicSetSource,
+    created: landingCreated,
+    skipped,
+  }
+  const landingText = renderLanding(landing)
 
   const hubModel = hubSelection(exec.agent)
   const composition = hubComposition(ctx, exec.agent)
@@ -608,7 +700,7 @@ export async function runDispatch(
       let result: DispatchResult
       if (blocked) {
         const skippedId = await recordGroupBlocked(deps, {
-          topicSetId, task, hubSessionId, groupId,
+          topicSetId: resolvedTopicSetId, task, hubSessionId, groupId,
           category: blocked.category,
           message: blocked.message,
           source: blocked.source,
@@ -616,7 +708,7 @@ export async function runDispatch(
         receipts.push({
           task,
           result: {
-            status: 'error', dispatchId: skippedId, groupId, topicSetId,
+            status: 'error', dispatchId: skippedId, groupId, topicSetId: resolvedTopicSetId,
             message: '未派发：并行组前序成员发生确定性模型错误，等待用户裁决。',
           },
         })
@@ -624,7 +716,7 @@ export async function runDispatch(
       }
       try {
         result = await dispatchOne(deps, {
-          topicSetId, topicSet, task, cwd, hubSessionId, hubModel, composition, capabilities,
+          topicSetId: resolvedTopicSetId, topicSet, task, cwd, hubSessionId, hubModel, composition, capabilities,
           mode: groupMode, kind: args.kind, groupId, excludeBranches: claimed,
           ...(args.purpose ? { purpose: args.purpose } : {}),
           ...(args.model ? { modelOverride: args.model } : {}),
@@ -633,10 +725,10 @@ export async function runDispatch(
         // One task must not abort the group: record it as a failed member so
         // groupComplete() waits for every task and the relay annotates it.
         const failed = await recordGroupFailure(deps, {
-          topicSetId, task, hubSessionId, groupId, error,
+          topicSetId: resolvedTopicSetId, task, hubSessionId, groupId, error,
         })
         result = {
-          status: 'error', dispatchId: failed, groupId, topicSetId,
+          status: 'error', dispatchId: failed, groupId, topicSetId: resolvedTopicSetId,
           message: `分支派发异常：${String(error).slice(0, 200)}`,
         }
       }
@@ -655,7 +747,7 @@ export async function runDispatch(
       status: ok > 0 ? 'dispatched' : 'error',
       ...(firstId ? { dispatchId: firstId } : {}),
       groupId,
-      topicSetId,
+      topicSetId: resolvedTopicSetId,
       nextAction: DISPATCH_NEXT_ACTION,
       branches: receipts.map((row) => ({
         ...(row.result.branchSessionId ? { branchSessionId: row.result.branchSessionId } : {}),
@@ -666,33 +758,26 @@ export async function runDispatch(
       })),
       message: ok > 0
         ? `已派发 ${ok}/${tasks.length} 个分支任务（组 ${groupId}，每个任务独占一个分支并行执行；`
-          + renderGroupAcquireSummary(store, receipts) + '）；'
-          + '全部到达终态后只回送一次汇总，失败成员会单独标注。'
-          + (topicSetSource === 'explicit' || topicSetSource === 'sticky'
-            ? ''
-            : `（${topicSetSource === 'reused' ? '复用' : topicSetSource === 'verify' ? '验证集' : '新建'}话题集『${topicSet.title}』）`)
-        : `全部任务派发失败（组 ${groupId}）。`,
+          + renderGroupAcquireSummary(store, receipts) + '）；' + landingText
+          + '；全部到达终态后只回送一次汇总，失败成员会单独标注。'
+        : `全部任务派发失败（组 ${groupId}）。`
+          + `；话题集落点：『${landing.title}』（${landing.topicSetId}）；未改变激活集。`,
     }
   }
 
   const task = firstTask
   if (!task) return { status: 'error', message: 'task 不能为空。' }
   const one = await dispatchOne(deps, {
-    topicSetId, topicSet, task, cwd, hubSessionId, hubModel, composition, capabilities, mode, kind: args.kind,
+    topicSetId: resolvedTopicSetId, topicSet, task, cwd, hubSessionId, hubModel, composition, capabilities, mode, kind: args.kind,
     ...(args.purpose ? { purpose: args.purpose } : {}),
     ...(args.model ? { modelOverride: args.model } : {}),
   })
   // R63: the receipt explains WHY the branch was reused or created.
   const acquireNote = acquireNoteFor(store, one.dispatchId)
-  if (one.status === 'dispatched' && topicSetSource !== 'explicit' && topicSetSource !== 'sticky') {
-    // R23: the receipt names the set it landed in, so the hub can relay it.
-    const how = topicSetSource === 'reused' ? '复用'
-      : topicSetSource === 'verify' ? '验证集'
-        : topicSetSource === 'force-new' ? '强制新建' : '自动新建'
-    return { ...one, message: `已派发到分支 ${one.branchSessionId ?? ''}（${how}话题集『${topicSet.title}』）${acquireNote}；完成后结果会主动送回本会话。` }
-  }
-  if (one.status === 'dispatched' && acquireNote) {
-    return { ...one, message: `已派发到分支 ${one.branchSessionId ?? ''}${acquireNote}；完成后结果会主动送回本会话。` }
+  if (one.status === 'dispatched') {
+    // R30 需求⑥: EVERY landing states the set (id + title) and the path that
+    // chose it — explicit/sticky used to be silent, which left the hub guessing.
+    return { ...one, message: `已派发到分支 ${one.branchSessionId ?? ''}；${landingText}${acquireNote}；完成后结果会主动送回本会话。` }
   }
   return one
 }

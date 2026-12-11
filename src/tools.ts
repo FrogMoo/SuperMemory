@@ -12,7 +12,9 @@ import { runDispatch, type DispatchDeps } from './dispatch.ts'
 import { listInterruptedDispatches, renderInterruptedList, resumeDispatch, type ResumeDeps, type ResumeResult } from './resume.ts'
 import { loadHostModule } from './host.ts'
 import { applyModelSelection, askDefaultModel, enumerateModels, type ModelDeps } from './model.ts'
-import { matchTopicSets, recallMemories, type RecallOptions } from './recall.ts'
+import { recallMemories, type RecallOptions } from './recall.ts'
+import { rankTopicSetsForRecall } from './topicset-plan.ts'
+import { deactivateTopicSet, switchTopicSet } from './topicset-actions.ts'
 import { createRerankCache, planRecall, type RerankCache } from './retrieval-plan.ts'
 import { createModelRerankRunner } from './rerank-model.ts'
 import {
@@ -34,7 +36,7 @@ import { fillTopicShapeOnCreate, noteTopicSetActivated } from './topic-shape.ts'
 import type { Episode, FileMapEntry, Memory, Requirement, Signal } from './schema.ts'
 import type { Store } from './store.ts'
 import { newId, workspaceKeyOf } from './store.ts'
-import { createTopicSet, listTopicSets, setRouting, topicSetIdsOf } from './topicsets.ts'
+import { createTopicSet, getRouting, listTopicSets, setRouting, topicSetIdsOf } from './topicsets.ts'
 import { TOPIC_SET_TITLE_MAX_CHARS, clipEllipsis } from './title.ts'
 import { questionsForHub, raiseQuestion, renderQuestionList, resolveQuestions } from './questions.ts'
 import { RESUME_NEXT_ACTION } from './round-end.ts'
@@ -419,7 +421,9 @@ export async function attachTools(ctx: Context, deps: ToolsDeps, config: ToolsCo
       + '记忆采用两级检索：先按查询匹配「记忆集合」，再在集合内精选条目（标题×4/标签×3/正文×1 + 集合级上下文），'
       + '命中的记忆条目会带上所属集合的 id/标题/标签与 version（当前版本号；历史版本用 memory_history 溯源）；'
       + 'collections 是命中的记忆集合（按分排序）。'
-      + '返回的 topicSets 是命中的话题集（结论属于哪个集），命中时优先直接回答或把任务派发到该集，不要重复检索。',
+      + '返回的 topicSets 是**显式查询**得到的相关话题候选（同一候选层与排序；具体查询可宽查，空/短/通用词查询不返回候选；只是候选）。'
+      + '候选不等于激活或归属：不要因为命中就新建/切换话题集；需要归属时用返回的 id 显式派发，'
+      + '要切换当前对话的激活集只能由用户显式 @、面板激活、/memory switch 或 memory_topicsets 的 activate。',
     parameters: {
       query: { type: 'string', required: true, description: '检索问题或关键词' },
       limit: { type: 'integer', description: `返回条数上限，默认 ${config.recall.maxItems}` },
@@ -452,11 +456,10 @@ export async function attachTools(ctx: Context, deps: ToolsDeps, config: ToolsCo
             },
           },
           total: { type: 'integer', required: true },
-          // R19 需求⑧: which topic set the matched conclusions belong to, so the
-          // hub can answer from / dispatch to the right set immediately.
+          // R19 需求⑧ / R30 D4: 显式查询的相关话题候选；不代表激活或归属。
           topicSets: {
             type: 'array',
-            description: '命中的话题集（按匹配分排序）：命中记忆时优先用该集',
+            description: '显式查询返回的相关话题候选（同一候选层/排序；具体查询可宽查，低质量查询为空；只是候选，不代表激活或归属）',
             items: {
               type: 'object',
               properties: {
@@ -530,7 +533,7 @@ export async function attachTools(ctx: Context, deps: ToolsDeps, config: ToolsCo
         const topicSets = (value as { topicSets?: Array<{ title: string }> }).topicSets ?? []
         const collections = (value as { collections?: Array<{ title: string }> }).collections ?? []
         const collectionHint = collections.length > 0 ? `\n相关记忆集合：${collections.map((c) => c.title).join('、')}` : ''
-        const hint = (topicSets.length > 0 ? `\n相关话题集：${topicSets.map((topicSet) => topicSet.title).join('、')}` : '') + collectionHint
+        const hint = (topicSets.length > 0 ? `\n相关话题集（显式查询候选，不代表激活/归属）：${topicSets.map((topicSet) => topicSet.title).join('、')}` : '') + collectionHint
         const explain = (value as { explain?: string }).explain ? `\n${(value as { explain?: string }).explain}` : ''
         if (items.length === 0) return [{ type: 'text', text: `（未检索到相关记忆）${hint}${explain}` }]
         return [{
@@ -670,9 +673,35 @@ export async function attachTools(ctx: Context, deps: ToolsDeps, config: ToolsCo
         items.push({ kind: 'file', id: item.memoryId, title: item.title, tags: item.keywords, text: item.text, score: item.score, createdAt: item.createdAt })
       }
       items.sort((a, b) => b.score - a.score || b.createdAt - a.createdAt)
-      // R19 需求⑧: rank the workspace's topic sets by the same query so a
-      // remembered conclusion points at the set it came from.
-      const topicSets = matchTopicSets(listTopicSets(store, workspaceKey), query, 3)
+      // R30/D4: topic candidates come from the SAME candidate layer / ordering as
+      // route/prestep/dispatch. Explicit recall may be broader (single signal),
+      // but it stays a CANDIDATE list — never an activation or ownership claim.
+      const topicRows = listTopicSets(store, workspaceKey)
+      const topicRanking = rankTopicSetsForRecall(
+        topicRows.map(([id, topicSet]) => ({
+          id,
+          title: topicSet.title,
+          summary: topicSet.summary,
+          keywords: topicSet.keywords,
+          status: topicSet.status,
+          workspaceKey: topicSet.workspaceKey,
+          lastActiveAt: topicSet.lastActiveAt,
+        })),
+        query,
+        { workspaceKey, maxCandidates: 5 },
+      )
+      const topicTags = new Map(topicRows.map(([id, topicSet]) => [id, [...topicSet.keywords]]))
+      const topicSets = topicRanking.items.map((item) => ({
+        id: item.topicSetId,
+        title: item.title,
+        tags: topicTags.get(item.topicSetId) ?? [],
+        score: Math.round(item.normalized * 1000) / 1000,
+      }))
+      const topicNote = topicSets.length > 0
+        ? '；topicSets 是显式查询的候选（不代表激活/归属；切换只走显式 @、面板或 /memory switch）'
+        : (topicRanking.query.quality !== 'ok'
+            ? '；查询为空/过短/过泛，未返回话题候选（显式查询的宽查只放宽分数，不放宽查询质量）'
+            : '')
       return {
         items: items.slice(0, options.limit),
         total: items.length,
@@ -680,7 +709,7 @@ export async function attachTools(ctx: Context, deps: ToolsDeps, config: ToolsCo
         collections: collectionRecall.collections.map((match) => ({
           id: match.collectionId, title: match.title, tags: match.keywords, score: match.score, tier: match.tier,
         })),
-        explain,
+        explain: explain + topicNote,
         diagnostics: plan.diagnostics,
       }
     },
@@ -786,9 +815,13 @@ export async function attachTools(ctx: Context, deps: ToolsDeps, config: ToolsCo
   disposers.push(ctx.tools.register(tools.defineTool({
     name: 'memory_topicsets',
     description: '列出当前工作区的话题集（标题/梗概/分支状态/默认模型），或查看单个话题集的详情。'
-      + '需要激活某个话题集时用 /memory switch，或在消息里 @话题集名。',
+      + '显式动作（唯一会改变当前对话激活集的工具入口）：action=activate 且 topicSet=<名称> 做规范化唯一匹配后激活/恢复（重名只列候选、不切换）；'
+      + 'action=deactivate 取消激活（保留历史归属）。'
+      + '注意：列表/候选不等于激活；用户没显式要求时不要自行激活或新建重复集。',
     parameters: {
       topicSetId: { type: 'string', description: '可选；提供则返回该话题集详情' },
+      action: { type: 'string', enum: ['list', 'activate', 'deactivate'], description: '默认 list；activate/deactivate 是显式用户动作' },
+      topicSet: { type: 'string', description: 'action=activate 时的名称（规范化精确匹配；也接受标题+空格的唯一前缀）' },
     },
     output: {
       schema: {
@@ -812,13 +845,19 @@ export async function attachTools(ctx: Context, deps: ToolsDeps, config: ToolsCo
             },
           },
           total: { type: 'integer', required: true },
+          status: { type: 'string', enum: ['ok', 'error'], description: '显式动作结果；list 时为 ok' },
+          activeTopicSetId: { type: 'string', description: '当前会话的激活话题集 id（未激活时缺省）' },
+          message: { type: 'string', description: '显式动作的回执（拒绝/歧义/取消都会说明）' },
         },
         additionalProperties: false,
       },
       render: (_args, value) => {
+        const v = value as { status?: string; message?: string }
+        if (v.status === 'error') return [{ type: 'text', text: v.message ?? '操作失败。' }]
         const items = (value as {
           items?: Array<{ title: string; tags?: string[]; summary: string; sessions?: number; branches?: number; model?: string }>
         }).items ?? []
+        if (v.message && items.length === 0) return [{ type: 'text', text: v.message }]
         if (items.length === 0) return [{ type: 'text', text: '（当前工作区暂无话题集）' }]
         return [{
           type: 'text',
@@ -830,10 +869,36 @@ export async function attachTools(ctx: Context, deps: ToolsDeps, config: ToolsCo
         }]
       },
     },
-    async execute(args: { topicSetId?: string }, exec: ToolExec) {
+    async execute(args: { topicSetId?: string; action?: 'list' | 'activate' | 'deactivate'; topicSet?: string }, exec: ToolExec) {
       const cwd = exec.agent?.session?.header?.cwd
-      if (!cwd) return { items: [], total: 0 }
+      if (!cwd) return { items: [], total: 0, status: 'error' as const, message: '无法确定当前工作区。' }
       const workspaceKey = workspaceKeyOf(cwd)
+      const sessionId = String(exec.agent?.id ?? '')
+      const action = args.action ?? 'list'
+      if (action !== 'list' && !sessionId) {
+        return { items: [], total: 0, status: 'error' as const, message: '无法确定当前会话，显式激活/取消未执行。' }
+      }
+      if (action === 'deactivate') {
+        const result = await deactivateTopicSet(store, sessionId)
+        return { items: [], total: 0, status: 'ok' as const, message: result.message }
+      }
+      if (action === 'activate') {
+        if (!String(args.topicSet ?? '').trim()) {
+          return { items: [], total: 0, status: 'error' as const, message: 'action=activate 需要 topicSet=<话题集名称>；未改变激活集。' }
+        }
+        const result = await switchTopicSet(
+          store,
+          { sessionId, workspaceKey, name: String(args.topicSet).trim() },
+          { ctx, logger: deps.logger },
+        )
+        const active = getRouting(store, sessionId)?.activeTopicSetId
+        return {
+          items: [], total: 0,
+          status: result.ok ? 'ok' as const : 'error' as const,
+          message: result.message,
+          ...(active ? { activeTopicSetId: active } : {}),
+        }
+      }
       const toItem = (id: string, topicSet: {
         title: string
         summary: string

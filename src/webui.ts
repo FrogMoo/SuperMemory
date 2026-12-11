@@ -529,6 +529,7 @@ async function handleApi(
       const sessionId = text(body.sessionId)
       const existing = store.topicsets.get(id)
       if (!existing || existing.workspaceKey !== ws) return fail('话题集不存在')
+      if (existing.status !== 'active') return fail('话题集已归档，不能激活（归档不参与匹配，也不等于删除）')
       if (!sessionId) return fail('sessionId 不能为空')
       await setRouting(store, sessionId, { activeTopicSetId: id, driftCount: 0 })
       await touchTopicSet(store, id)
