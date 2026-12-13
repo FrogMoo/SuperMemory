@@ -113,8 +113,10 @@ export function attachWebui(ctx: Context, store: Store | undefined, config: Webu
   const collectionPolicy: CollectionWritePolicy = collectionWritePolicy(config.collectionProfile)
   const token = config.token === 'off' ? '' : (config.token || randomUUID())
 
-  // Static assets live next to the sources; the bundle is symlinked into the
-  // profile, so `import.meta.url` resolves back to the repo checkout.
+  // Static assets are read from `src/web/` next to the package root: with a
+  // checkout/symlink install (manual zip) `import.meta.url` points back at the
+  // unzipped tree, and with a registry/git install it points at the package
+  // root — both carry `src/web/` (package.json `files` + the staging script).
   const staticDir = resolveStaticDir()
 
   const router: RouteHandler = async (req, res) => {
@@ -231,15 +233,23 @@ export function attachWebui(ctx: Context, store: Store | undefined, config: Webu
   }, 'supermemory: web-console')
 }
 
-/** First existing asset directory: repo checkout, then a bundled `web/`. */
-function resolveStaticDir(): string {
+/**
+ * First existing asset directory: packaged `src/web/` (shipped by package.json
+ * `files` + the manual-zip staging), then a bundled `web/`.
+ *
+ * `from` is the module URL the candidates are resolved against; it defaults to
+ * this module and is only overridden by the release-shape smoke, which proves
+ * the lookup lands in an installed-package tree that contains nothing but the
+ * shipped files.
+ */
+export function resolveStaticDir(from: string | URL = import.meta.url): string {
   for (const candidate of ['../src/web/', '../web/']) {
     try {
-      const dir = fileURLToPath(new URL(candidate, import.meta.url))
+      const dir = fileURLToPath(new URL(candidate, from))
       if (statSync(join(dir, 'index.html')).isFile()) return dir
     } catch { /* try the next candidate */ }
   }
-  return fileURLToPath(new URL('../src/web/', import.meta.url))
+  return fileURLToPath(new URL('../src/web/', from))
 }
 
 const MIME: Record<string, string> = {
@@ -248,8 +258,14 @@ const MIME: Record<string, string> = {
   '.css': 'text/css; charset=utf-8',
 }
 
-/** Serve the console shell and its two assets; everything else 404s. */
-async function serveStatic(res: ServerResponse, sub: string, head: boolean, staticDir: string, token: string): Promise<void> {
+/**
+ * Serve the console shell and its two assets; everything else 404s.
+ *
+ * Exported (with `resolveStaticDir`) so the release-shape smoke can drive the
+ * exact serving path against an installed-package asset directory instead of
+ * the repo checkout. The HTTP surface below is unchanged.
+ */
+export async function serveStatic(res: ServerResponse, sub: string, head: boolean, staticDir: string, token: string): Promise<void> {
   if (sub === '/' || sub === '/index.html') {
     let html: string
     try {

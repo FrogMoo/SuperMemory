@@ -21,7 +21,7 @@
 打开「侧边栏 → 插件 → 安装插件」，在「包名或地址」填以下**之一**：
 
 0. **npm 包名（scoped 名自 1.4.0 起；npm 首发 1.4.1）**：`@frogmoo/dsh-supermemory`
-   （或带版本 `@frogmoo/dsh-supermemory@^1.7.0`）。这是**唯一**会让插件页出现
+   （或带版本 `@frogmoo/dsh-supermemory@^1.7.1`）。这是**唯一**会让插件页出现
    「版本 → 重新检查 / 可更新到 x」的来源：DSH 0.2.2 只对 registry 来源做版本检查，
    Git / 本地目录 / tgz 来源都没有检查更新入口。
    > ⚠️ **npm 包名 `@frogmoo/dsh-supermemory` 与 GitHub 仓库名 `FrogMoo/SuperMemory`
@@ -91,7 +91,7 @@ pnpm package-release
 - Windows：`C:\Users\<你>\Apps\dsh-supermemory-1.3.5`
 - macOS/Linux：`~/Apps/dsh-supermemory-1.3.5`
 
-解压后目录应包含：`lib/`（预构建产物）、`node_modules/`（内置依赖）、`package.json`、`cordis.patch.yml`、`scripts/install-into-dsh.mjs`、`README.md`、`CHANGELOG.md`、`LICENSE`、本文件。
+解压后目录应包含：`lib/`（预构建产物）、`node_modules/`（内置依赖）、`package.json`、`cordis.patch.yml`、`scripts/install-into-dsh.mjs`、`src/web/`（Web 管理台静态资源 `index.html` / `app.js` / `style.css`，缺失时 `/memory ui` 管理台只剩降级页且静态资源 404）、`README.md`、`CHANGELOG.md`、`LICENSE`、本文件。
 
 ### 3. 挂载到 DSH profile
 
@@ -105,7 +105,7 @@ node scripts/install-into-dsh.mjs
 
 1. 前置检查（插件入口 `lib/supermemory.js`、客户端入口 `lib/client.js`、bundle patch 齐全）；
 2. 备份 DSH profile 的 `package.json` / `cordis.patch.yml`（`.bak-<时间戳>-bundle-install`）；
-3. profile `package.json` 增加依赖 `"dsh-supermemory": "link:<解压目录>"` 并激活 `dsh.profile.bundles`；
+3. profile `package.json` 增加依赖 `"@frogmoo/dsh-supermemory": "link:<解压目录>"` 并激活 `dsh.profile.bundles`（旧草稿名 `dsh-supermemory` 的同类条目会被自动迁移/清理，避免重复挂载）；
 4. 清理 profile patch 里可能残留的旧式路径 insert（防重复注册）；
 5. 在 profile 目录执行 `pnpm install` 建立符号链接；
 6. 自检（链接存在、依赖声明、激活态、patch 干净）全部 PASS。
@@ -116,7 +116,7 @@ node scripts/install-into-dsh.mjs
 ### 4. 重启 DSH Desktop
 
 1. 完全退出并重启 DSH Desktop（客户端 bundle 图仅在启动时构建，必须重启）；
-2. 「侧边栏 → 插件」页应出现 `dsh-supermemory` 且为**启用**态（列表实时读盘，刷新页面即可见）；
+2. 「侧边栏 → 插件」页应出现 `@frogmoo/dsh-supermemory` 且为**启用**态（列表实时读盘，刷新页面即可见）；
 3. 侧边栏出现 SuperMemory 面板入口；新会话中模型可见 14 个 `memory_*` 工具与 `sm_cap_doc`（按需读取能力知识面正文；能力知识面不会出现在 `available_skills` 里）。
 
 ## 升级
@@ -172,9 +172,9 @@ node scripts/install-into-dsh.mjs
 
 ## 卸载
 
-1. 「侧边栏 → 插件」页禁用 `dsh-supermemory`；
-2. 删除 DSH profile 目录下 `node_modules/dsh-supermemory` 符号链接；
-3. 从 profile `package.json` 移除 `"dsh-supermemory"` 依赖与 `dsh.profile.bundles` 中的条目；
+1. 「侧边栏 → 插件」页禁用 `@frogmoo/dsh-supermemory`；
+2. 删除 DSH profile 目录下 `node_modules/@frogmoo/dsh-supermemory` 符号链接；
+3. 从 profile `package.json` 移除 `"@frogmoo/dsh-supermemory"` 依赖与 `dsh.profile.bundles` 中的条目；
 4. 删除解压的发布包目录。存储数据位于 DSH 存储域 `supermemory`，如需一并清除请在插件页禁用后按 DSH 存储域管理指引处理。
 
 ## 故障排查
@@ -190,4 +190,4 @@ node scripts/install-into-dsh.mjs
 | 插件面板报“找不到插件 / invalid spec” | 不要填裸 `FrogMoo/SuperMemory`、Release 页面、Source code 归档或 zip 资产；按方式 A 填完整 git URL 或本地 `.tgz` 绝对路径 |
 | 插件面板报“无法访问 GitHub / 连接超时” | 安装器对 GitHub 有 5 秒连接检查；网络慢时改用本地 `.tgz` 绝对路径，或走方式 B 手动安装 |
 | 旧稳定 tgz 链接报 404 | 新 Release 不再上传自建资产，该链接从下一个发布版本起失效；改用 Git 地址或本地 `.tgz`（v1.3.5 及以前的资产仍可直接下载） |
-| 插件面板安装 `.tgz` 后没反应 | 完全退出并重启 DSH Desktop；到插件页确认 `dsh-supermemory` 已启用 |
+| 插件面板安装 `.tgz` 后没反应 | 完全退出并重启 DSH Desktop；到插件页确认 `@frogmoo/dsh-supermemory` 已启用 |

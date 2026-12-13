@@ -245,7 +245,8 @@ package.json  → 新增 smoke:topicset；smoke 链串入 4 套 topicset 冒烟�
 | `node_modules/` | 依赖 | 已忽略 |
 | `.npmrc` / `.npmrc.*` | **当前不存在** | 永远不要创建/提交（含 token） |
 | `.supermemory-export.md` | **已被跟踪**（历史提交） | 本轮未改动；发布轮**不要**跑 `memory_export` 生成新内容混进发布提交 |
-| `_dsh_src/`、`.ego-check/`、`memory-cleanup-20261122/`、`可行性分析与实现方案.md`、`R20-REPORT.md`、`IMPLEMENTATION-REPORT.md` | 已跟踪、本轮未改动 | 不动 |
+| `_dsh_src/` | 已跟踪、本轮未改动 | 不动 |
+| `.ego-check/`、`memory-cleanup-20261122/`、`可行性分析与实现方案.md`、`R20-REPORT.md`、`IMPLEMENTATION-REPORT.md` | **磁盘上已不存在**（清理轮删除；HEAD 中曾跟踪，工作树现状为未暂存删除） | 已清理，不再需要排除；提交时按 `git status` 核对其删除，不要误判为产物丢失 |
 
 **提交前自检（必须做，避免 `git add -A` 误收）**
 

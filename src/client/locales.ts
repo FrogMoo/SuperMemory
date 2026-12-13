@@ -130,6 +130,11 @@ export const zh = {
   'memory.title': '标题',
   'memory.tags': '标签',
   'memory.body': '正文',
+  // R44 删除「增加记忆」表单时，编辑器仍在用的三个 placeholder 被一并删掉，
+  // 导致输入框直接显示 raw key；这里补齐（记忆编辑器与能力编辑表单共用）。
+  'memory.title.placeholder': '记忆标题：一句话结论…',
+  'memory.tags.placeholder': '标签：用逗号分隔，供检索…',
+  'memory.new.placeholder': '要记住的结论性事实或决策…',
   'memory.empty': '（没有匹配的记忆）',
   'memory.empty.hint': '记忆由中枢/分支在会话中写入（memory_remember），这里只浏览与管理。',
   'memory.locate': '定位会话',
@@ -474,6 +479,12 @@ export const en: Record<string, string> = {
   'memory.title': 'Title',
   'memory.tags': 'Tags',
   'memory.body': 'Body',
+  // R44 removed the add-memory form but also dropped the placeholders the editor
+  // still uses (raw keys showed up in inputs); restored here, shared with the
+  // capability edit form.
+  'memory.title.placeholder': 'Memory title: a one-line conclusion…',
+  'memory.tags.placeholder': 'Tags: comma separated, used for search…',
+  'memory.new.placeholder': 'The reusable fact or decision to remember…',
   'memory.empty': '(no matching memories)',
   'memory.empty.hint': 'Memories are written in the conversation (memory_remember); this tab browses and manages them.',
   'memory.locate': 'Locate session',

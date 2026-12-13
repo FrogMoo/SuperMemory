@@ -8,9 +8,10 @@
 import assert from 'node:assert/strict'
 import http from 'node:http'
 import { spawnSync } from 'node:child_process'
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync, existsSync } from 'node:fs'
+import { cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync, existsSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { dirname, join, resolve } from 'node:path'
+import { fileURLToPath, pathToFileURL } from 'node:url'
 
 // src/panel.ts 用了 TypeScript 参数属性，Node 的 strip-only 模式会拒绝——整体
 // 重放一次带 transform 的节点（与 capability/workspace-scope 两套 smoke 一致）。
@@ -23,7 +24,7 @@ if (!process.execArgv.includes('--experimental-transform-types')) {
   process.exit(child.status ?? 1)
 }
 
-const { attachWebui, getWebui } = await import('../src/webui.ts')
+const { attachWebui, getWebui, resolveStaticDir, serveStatic } = await import('../src/webui.ts')
 const { workspaceKeyOf } = await import('../src/store.ts')
 
 /** In-memory Table stub with the same surface as the domain layer. */
@@ -147,6 +148,112 @@ for (const [asset, marker] of [['app.js', 'SuperMemory 管理台'], ['style.css'
   assert.ok(text.includes(marker), asset + ' content')
 }
 ok('app.js / style.css served from src/web')
+
+// ---- release-shape regression (v1.7.0 fix) ----
+// The console reads its shell from `<package root>/src/web/`. The checks above
+// read the same files from the checkout, which is why a release could ship
+// without them and still look green here. These checks pin the SHIPPED shape:
+// package.json's `files` list, the manual-zip staging helper, and the
+// resolution/serving path in a tree that contains only packaged files.
+{
+  const repoRoot = fileURLToPath(new URL('..', import.meta.url))
+  const manifest = JSON.parse(readFileSync(join(repoRoot, 'package.json'), 'utf8'))
+  // npm `files` entries are paths or directories (a directory ships its whole
+  // subtree); trailing slashes/globs are tolerated so the check does not depend
+  // on cosmetic manifest edits.
+  const coveredBy = (files, relPath) => files.some((entry) => {
+    const norm = String(entry).replace(/^\.\//, '').replace(/\/\*\*?$/, '').replace(/\/$/, '')
+    return norm !== '' && (relPath === norm || relPath.startsWith(norm + '/'))
+  })
+  for (const rel of ['src/web/index.html', 'src/web/app.js', 'src/web/style.css']) {
+    assert.ok(coveredBy(manifest.files ?? [], rel), 'package.json files must ship ' + rel + ' (the console 404s without it)')
+  }
+  ok('package.json files whitelist ships src/web assets')
+
+  // Authoritative npm view: --dry-run lists exactly what the registry tarball
+  // would contain (no build, no network, no artifact written; package.json has
+  // no prepack/prepare hook).
+  // A single command string (not an args array) with the shell keeps Windows
+  // .cmd resolution working without Node's DEP0190 args+shell warning.
+  const packedRun = spawnSync('npm pack --dry-run --json', {
+    cwd: repoRoot, encoding: 'utf8', shell: true, timeout: 120000,
+  })
+  assert.equal(packedRun.status, 0, 'npm pack --dry-run must succeed: ' + String(packedRun.stderr || packedRun.error || '').slice(0, 300))
+  const packText = String(packedRun.stdout || '')
+  const packed = JSON.parse(packText.slice(packText.indexOf('['), packText.lastIndexOf(']') + 1))
+  const packedPaths = new Set((packed[0]?.files ?? []).map((file) => file.path))
+  for (const rel of ['src/web/index.html', 'src/web/app.js', 'src/web/style.css']) {
+    assert.ok(packedPaths.has(rel), 'npm tarball must contain ' + rel)
+  }
+  ok('npm tarball (npm pack --dry-run) carries the three console assets')
+
+  // Manual zip staging: run the release script's self-check, which stages the
+  // assets through the exact helper the zip staging path uses.
+  const verify = spawnSync(process.execPath, ['scripts/package-release.mjs', '--verify-web'], {
+    cwd: repoRoot, encoding: 'utf8', timeout: 120000,
+  })
+  assert.equal(verify.status, 0, 'package-release --verify-web must succeed: ' + String(verify.stderr || verify.stdout || '').slice(0, 300))
+  const verifyLine = String(verify.stdout || '').split(/\r?\n/).find((line) => line.includes('--verify-web '))
+  assert.ok(verifyLine, 'the release script must report the staged console assets')
+  const staged = JSON.parse(verifyLine.slice(verifyLine.indexOf('{')))
+  assert.deepEqual(staged.files.map((file) => file.path), ['src/web/index.html', 'src/web/app.js', 'src/web/style.css'])
+  for (const file of staged.files) assert.ok(file.bytes > 1000, file.path + ' must be staged with real content')
+  ok('manual-zip staging copies real src/web assets')
+
+  // Installed-package shape: a root holding only what the release ships
+  // (package.json + the lib entry + src/web) must still serve the console.
+  const pkgRoot = mkdtempSync(join(tmpdir(), 'sm-release-pkg-'))
+  try {
+    mkdirSync(join(pkgRoot, 'lib'), { recursive: true })
+    writeFileSync(join(pkgRoot, 'package.json'), JSON.stringify({ name: '@frogmoo/dsh-supermemory', version: '0.0.0-smoke', main: 'lib/supermemory.js' }))
+    writeFileSync(join(pkgRoot, 'lib', 'supermemory.js'), '// packaged host entry (smoke stand-in)\n')
+    for (const file of staged.files) {
+      const target = join(pkgRoot, file.path)
+      mkdirSync(dirname(target), { recursive: true })
+      cpSync(join(repoRoot, file.path), target)
+    }
+    const resolvedDir = resolveStaticDir(pathToFileURL(join(pkgRoot, 'lib', 'supermemory.js')))
+    assert.equal(resolve(resolvedDir), resolve(join(pkgRoot, 'src', 'web')),
+      'asset lookup must land in the packaged src/web, not the checkout')
+    assert.ok(resolve(resolvedDir).startsWith(resolve(pkgRoot)), 'the lookup must not escape the installed package')
+
+    // Drive the real serving function against that directory (a minimal
+    // ServerResponse stand-in: writeHead + end are the whole surface used).
+    const fakeRes = () => ({
+      statusCode: 0,
+      headers: {},
+      body: '',
+      writeHead(code, headers) { this.statusCode = code; this.headers = headers },
+      end(chunk) { this.body = chunk === undefined ? '' : Buffer.isBuffer(chunk) ? chunk.toString('utf8') : String(chunk) },
+    })
+    const pkgShell = fakeRes()
+    await serveStatic(pkgShell, '/', false, resolvedDir, 'pkg-token')
+    assert.equal(pkgShell.statusCode, 200, 'the packaged shell must serve')
+    assert.match(pkgShell.body, /<meta name="sm-token" content="pkg-token">/)
+    const pkgApp = fakeRes()
+    await serveStatic(pkgApp, '/app.js', false, resolvedDir, '')
+    assert.equal(pkgApp.statusCode, 200, 'app.js must be served from the packaged tree')
+    assert.equal(pkgApp.headers['content-type'], 'text/javascript; charset=utf-8')
+    assert.ok(pkgApp.body.includes('SuperMemory 管理台'))
+    assert.equal(pkgApp.body, readFileSync(join(pkgRoot, 'src', 'web', 'app.js'), 'utf8'), 'served bytes are the packaged asset')
+    const pkgCss = fakeRes()
+    await serveStatic(pkgCss, '/style.css', false, resolvedDir, '')
+    assert.equal(pkgCss.statusCode, 200, 'style.css must be served from the packaged tree')
+    assert.equal(pkgCss.headers['content-type'], 'text/css; charset=utf-8')
+    assert.ok(pkgCss.body.includes('--accent'))
+    ok('console serves app.js/style.css from an installed-package-only tree')
+
+    // Degraded mode stays explicit: a package that lost the assets must not
+    // answer 200 with unrelated content.
+    const degraded = fakeRes()
+    await serveStatic(degraded, '/app.js', false, join(pkgRoot, 'src', 'missing'), '')
+    assert.equal(degraded.statusCode, 404)
+    assert.match(degraded.body, /src\/web/)
+    ok('missing packaged assets 404 with the src/web hint (no silent 200)')
+  } finally {
+    rmSync(pkgRoot, { recursive: true, force: true })
+  }
+}
 
 // R18 需求⑥: the console ships a fixed nav with the five memory-centre
 // sections, card lists instead of wide tables, and the responsive fold.

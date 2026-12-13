@@ -2,6 +2,51 @@
 
 本仓库采用[语义化版本](https://semver.org/lang/zh-CN/)。首个正式 Release 之前的所有开发轮次（R1–R31，2026-11-16 → 2026-11-23）合并计入 `v1.0.0`。
 
+## [1.7.1] - 2026-12-13
+
+发布轮（补丁）：修复**发布包静默丢掉 Web 管理台静态资源**与**编辑器 placeholder 回退成 raw key**，并完成源码按子域拆分与仓库一次性材料清理。**包名、工具名、存储域与 domain version（`supermemory` v2）均不变，无 schema 迁移、无数据迁移，公开导出与 HEAD 对拍 0 缺失。**
+
+### 修复：发布包静默丢掉 Web 管理台静态资源
+
+- 症状：从 npm registry（以及手动 zip 包）安装后，`/memory ui` 管理台只有降级页，`/app.js`、`/style.css` 404。根因是 `package.json` 的 `files` 白名单没有 `src/web/`，而 `src/webui.ts` 运行时按 `../src/web/` 读这三个文件；手动 zip 的 staging 也没有复制它们。仓库内冒烟读的是 checkout 里的文件，所以「发布形态缺资产」此前没有任何断言覆盖。
+- `package.json`：`files` 增加 `src/web`（npm tarball 现含 `index.html` / `app.js` / `style.css`）。
+- `scripts/package-release.mjs`：新增 `WEB_ASSETS` / `stageWebAssets()`，手动 zip staging 复制三个静态文件，并计入前置检查与 `.tgz` 结构校验；新增 `--verify-web`（只做 staging 自检，不构建、不落盘）。
+- `src/webui.ts`：`resolveStaticDir(from)` / `serveStatic(...)` 导出并支持注入模块 URL，便于对「只含发布文件的安装树」做回归；运行时 HTTP 面不变，缺资产仍是 404 并附 `src/web` 提示（不会静默 200）。
+- `scripts/webui-smoke.mjs`：新增 5 项 release-shape 回归——`files` 白名单覆盖、`npm pack --dry-run` 实际条目、`package-release --verify-web` staging、只含发布文件的临时包根能解析并服务三个资源、缺资产时 404。
+
+### 修复：编辑器 placeholder 回退成 raw key
+
+- `src/client/locales.ts`：补回 `memory.title.placeholder` / `memory.tags.placeholder` / `memory.new.placeholder` 的中英文案（R44 删除「增加记忆」表单时一并删掉，但记忆编辑器与能力编辑表单仍在用）。
+- `scripts/core-smoke.mjs`：新增 i18n 完整性回归——扫描 `src/client/**` 中的字面量 `t('key')`，断言 zh/en 均存在、非空、键集对称；三个 placeholder 另有中英文可读性断言（不接受与 key 相同的回退）。
+
+### 仓库清理与源码结构
+
+- 源码按子域拆分，公开入口保持 facade（行为不变）：
+  - `src/capability.ts` → `src/capability/{records,proposals,migration,executor,index-doc}.ts`；
+  - `src/panel.ts` → `src/panel/{types,descriptors,memories,settings,capabilities,sessions}.ts`；
+  - `src/skill-forge.ts` → `src/skill-forge/{types,naming,detect,markdown,storage}.ts`；
+  - `src/tools.ts` → `src/tools/{memory,topicset,collab,capability}-handlers.ts`；
+  - `src/client/panel-page.tsx` → `src/client/panel/{types,primitives,styles,chat-and-settings,hub-tab,sets-tab,memories-tab}.ts(x)`。
+- 拆分同时清掉旧 monolith 里不再被引用的重复实现与失效注释（`src/` 净减约 250 行）；公开导出集合与 HEAD 对拍 **0 缺失**。
+- 删除历史一次性材料：`IMPLEMENTATION-REPORT.md`、`R20-REPORT.md`、`可行性分析与实现方案.md`、`memory-cleanup-20261122/`（报告 + decisions.json + 4 个一次性脚本）、`release/` 下 4 个历史 zip（本地资产本就不入库）；`DEV-NOTES.md` 的 R1–R58 正文归档到 `docs/archive/DEV-NOTES-R1-R58.md`，根文件只保留 R59 起的近期记录。
+- 新增 `docs/architecture.md`（分层架构、19 表存储模型、子域目录、核心流程图）；README / INSTALL 同步目录结构、版本与安装说明（手动 zip 必须含 `src/web/`）。
+- `lib/` 重建：宿主 **14** 个 `.js` 1.26 MB（`lib/supermemory.js` 388.37 kB）+ client 203.99 kB（wrap 197,539 bytes），`lib/` 共 **15** 个 `.js`（新增 `panel-*` / `webui-*` chunk，无旧 hash 残留）。
+
+### 闸门（本轮实测，2026-12-13）
+
+- `pnpm typecheck` **exit 0**（宿主 + client 双工程 0 错）。
+- `pnpm build` **exit 0**（连续两次构建产物字节一致，确定性验证）；体量见上。
+- `pnpm smoke` **exit 0**（17 套串行）：core **44** / mechanism **149** / collections **7** / metadata **8** / retrieval **12 组** / prestep **7 组** / branch **21 组** / topicset-plan **59** / topicset-dispatch **10** / topicset-doctor **11** / topicset-integration **11** / webui **40**（+5 release-shape）/ client-sim **OK** / capability **20 组** / workspace-scope **6 组** / skill **27 组** / model-recovery **11 组**。
+- `pnpm smoke:badge` **exit 0**（7 组）。
+- `npm pack --dry-run` **exit 0**：version **1.7.1**、**24 条目**（新增 `src/web` 3 个）、包 **486.3 kB** / 解包 **1,667,239 B**；**不含** `node_modules/`、`release/`、`.obsidian/`、`.git`、`.dsh/`、`.supermemory-export.md`。
+- **未做**：真实 GUI 验证（需用户在 DSH 中重载插件后确认管理台与面板、记忆编辑器 placeholder）；本轮不重载、不修改用户 profile。
+
+### 发布方式
+
+- 单条发布提交 + 附注 tag `v1.7.1`；Gitea（`origin` fetch 侧）+ GitHub 双远程的 `main` 与 tag 一致。
+- GitHub：**source-only** Release（`assets` 为空，不上传自建 zip/tgz）。
+- npm：`npm stage publish --access public` → 由账号持有人提供 6 位 OTP 后 `npm stage approve`（OTP 不落盘、不回显）。
+
 ## [1.7.0] - 2026-12-11
 
 发布轮（话题集注入治理 D1–D7）：落地统一话题候选决策层、显式激活语义、漂移挂起、注入 abstain、精确 @ 匹配、共享 token 预算与只读 doctor。**包名、工具名、存储域与 domain version（`supermemory` v1）均不变，无 schema 迁移、无数据迁移**；默认行为收紧但保留 `route.legacy` 回滚（D2 硬约束除外，见「兼容性」）。

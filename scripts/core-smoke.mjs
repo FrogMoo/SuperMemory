@@ -1250,9 +1250,10 @@ passed += await runMemoryOrganizeChecks({ ok, now })
     'R44②: a branch row click reuses the existing openChat interaction')
 
   // ③ 「增加记忆」的 i18n 文案一并清理（中英对称，不残留死键）。
-  for (const key of ['memory.new', 'memory.add', 'memory.new.placeholder', 'memory.title.placeholder',
-    'memory.tags.placeholder', 'memory.shape.hint', 'memory.shape.auto', 'hub.allSets',
-    'hub.allSets.hint', 'hub.allSets.new']) {
+  //    注意：三个 .placeholder 不在此列——记忆编辑器与能力编辑表单仍在用它们
+  //    （R44 曾把它们当死键删掉，导致输入框显示 raw key；见下方 i18n 完整性回归）。
+  for (const key of ['memory.new', 'memory.add', 'memory.shape.hint', 'memory.shape.auto',
+    'hub.allSets', 'hub.allSets.hint', 'hub.allSets.new']) {
     assert.equal(zh[key], undefined, 'zh drops the removed key: ' + key)
     assert.equal(en[key], undefined, 'en drops the removed key: ' + key)
   }
@@ -1279,6 +1280,46 @@ passed += await runMemoryOrganizeChecks({ ok, now })
   assert.equal(zh['branches.stats'], '显示 {shown} / {total} 个分支会话')
   assert.equal(en['branches.stats'], 'Showing {shown} of {total} branch sessions')
   ok('R44-1 面板页签结构：中枢页签去掉两张管理卡 + 新增「分支会话」页签（跨话题集/筛选/搜索/沿用行交互）+ 记忆页签去掉增加入口（i18n 同步清理）+ 页签顺序断言')
+}
+
+// ---- i18n 完整性回归：面板里的字面量 t('key') 必须在 zh/en 都存在且非空 ----
+{
+  const { readdirSync, readFileSync } = await import('node:fs')
+  const { join } = await import('node:path')
+  const { zh, en } = await import('../src/client/locales.ts')
+  const files = readdirSync('src/client', { recursive: true })
+    .map((name) => String(name))
+    .filter((name) => /\.(ts|tsx)$/.test(name))
+    .map((name) => join('src/client', name))
+  const literalKeys = new Map()
+  for (const file of files) {
+    const src = readFileSync(file, 'utf8')
+    for (const match of src.matchAll(/\bt\(\s*'([^']+)'/g)) {
+      const key = match[1]
+      // 拼接出来的动态键（如 'chat.card.kind.' + kind）以 '.' 结尾，跳过。
+      if (key.length === 0 || key.endsWith('.')) continue
+      if (!literalKeys.has(key)) literalKeys.set(key, [])
+      literalKeys.get(key).push(file)
+    }
+  }
+  assert.ok(literalKeys.size > 100, 'the panel t() scan finds the literal dictionary keys it uses')
+  for (const [key, usedIn] of literalKeys) {
+    assert.equal(typeof zh[key], 'string', 'zh defines the t() key used at ' + usedIn.join(', ') + ': ' + key)
+    assert.equal(typeof en[key], 'string', 'en defines the t() key used at ' + usedIn.join(', ') + ': ' + key)
+    assert.ok(zh[key].trim() !== '' && en[key].trim() !== '',
+      'the t() key has copy in both dictionaries: ' + key)
+  }
+  assert.deepEqual(Object.keys(zh).sort(), Object.keys(en).sort(),
+    'zh/en dictionaries stay key-symmetric (a one-sided key renders as a raw key)')
+
+  // 记忆编辑器 / 能力编辑表单共用的三个 placeholder：R44 曾误删，必须存在且可读。
+  for (const key of ['memory.title.placeholder', 'memory.tags.placeholder', 'memory.new.placeholder']) {
+    assert.ok(/[\u4e00-\u9fa5]/.test(zh[key]), 'zh placeholder reads as Chinese: ' + key)
+    assert.ok(/[A-Za-z]{2}/.test(en[key]), 'en placeholder reads as English: ' + key)
+    assert.notEqual(zh[key], key, 'zh placeholder is copy, not the raw key: ' + key)
+    assert.notEqual(en[key], key, 'en placeholder is copy, not the raw key: ' + key)
+  }
+  ok('i18n 完整性：面板字面量 t() 键在中英字典齐全、非空、键集对称；记忆/能力编辑器三个 placeholder 已补齐')
 }
 
 // ---- R58: Release is source-only (GitHub-generated archives, no custom assets) ----
@@ -1512,7 +1553,13 @@ ok('R58-1 发布策略：默认 source-only（无资产上传）+ --with-assets 
   const inrequest = source('src/inrequest.ts')
   assert.ok(!/return clampText\(text,/.test(inrequest) && !/card\.slice\(0,/.test(inrequest),
     'the in-request path no longer clamps/slices the assembled card')
-  const toolsSrc = source('src/tools.ts')
+  const toolsSrc = [
+    source('src/tools.ts'),
+    source('src/tools/memory-handlers.ts'),
+    source('src/tools/topicset-handlers.ts'),
+    source('src/tools/collab-handlers.ts'),
+    source('src/tools/capability-handlers.ts'),
+  ].join('\n')
   for (const gone of ['row.text.slice(0, 80)', 'i.summary.slice(0, 80)', 'row.task.slice(0, 40)']) {
     assert.ok(!toolsSrc.includes(gone), 'tools.ts drops the raw cut: ' + gone)
   }

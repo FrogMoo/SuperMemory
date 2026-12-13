@@ -1,11 +1,12 @@
 /**
- * Storage domain declaration (storageDomain: `supermemory`, version 1).
+ * Storage domain declaration (storageDomain: `supermemory`, version 2,
+ * `compatibleVersions: [1]`, 19 tables).
  *
  * Every business table carries `workspaceKey` from v1 (decision D4): the schema
  * is effectively impossible to walk back once published. Session-scoped tables
- * (`routing`, `hotcache`) are keyed by sessionId and stay workspace-free by
- * design. Record schemas are zod, loaded from the host copy at apply time so
- * validation runs on the same zod instance the domain layer uses.
+ * (`routing`, `hotcache`, `session_titles`) are keyed by sessionId and stay
+ * workspace-free by design. Record schemas are zod, loaded from the host copy
+ * at apply time so validation runs on the same zod instance the domain layer uses.
  * @module supermemory/schema
  */
 import type * as z from 'zod'

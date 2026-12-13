@@ -1,10 +1,11 @@
 /**
- * SuperMemory — DSH 记忆插件。
+ * SuperMemory — DSH 跨会话记忆与中枢/分支协同插件。
  *
- * 实现依据《可行性分析与实现方案.md》v4.2：D1–D8 定稿；P0（事实记忆 + 跨会话
- * recall + 维护循环）+ P1（话题集路由 + 异步派发 + relay 交付 + 模型管理）。
- * 宿主包经 loadHostModule 锚定 `process.argv[1]` 解析（dsh-vscode-mode 实证模式）；
- * Config 用 schemastery；存储走 storageDomain。
+ * 架构与模块说明见 `docs/architecture.md`：覆盖事实记忆与版本控制、两级检索与
+ * 去偏（R63）、话题集注入治理（D1–D7）、中枢/分支异步派发与 relay 交付、
+ * 会话命名独立化（R59）、统一能力（R50–R55）及双管理界面（DSH 面板 + Web 管理台）。
+ * 宿主包经 loadHostModule 锚定 `process.argv[1]` 解析；Config 用 schemastery；
+ * 存储走 storageDomain `supermemory`（v2，兼容 v1，共 19 表）。
  * @module supermemory
  */
 import type { Context } from '@deepseek-ai/cordis'

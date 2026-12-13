@@ -8,7 +8,8 @@
 //
 // 产物（release/）：
 //   1. dsh-supermemory-<version>.zip — 手动安装包（自包含：lib/ + node_modules/
-//      + package.json / cordis.patch.yml / scripts/install-into-dsh.mjs + 文档）；
+//      + src/web/（管理台静态资源）+ package.json / cordis.patch.yml /
+//      scripts/install-into-dsh.mjs + 文档）；
 //   2. dsh-supermemory-<version>.tgz — npm-pack 结构（package/ 根），面板可装；
 //   3. dsh-supermemory.tgz — 稳定别名（保留给本地脚本/旧流程；不会再上传，
 //      因此 /releases/latest/download/dsh-supermemory.tgz 从下一个发布版本起会 404）。
@@ -24,9 +25,10 @@
 import { spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import {
-  cpSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync,
+  cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync,
   renameSync, rmSync, statSync, symlink, unlinkSync, writeFileSync,
 } from 'node:fs'
+import { tmpdir } from 'node:os'
 import { basename, dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
@@ -48,8 +50,32 @@ const tarballOnly = process.argv.includes('--tarball-only')
 // Offline plan: print the three local artifact paths and the "not published"
 // notice without writing anything. R58 tests pin the notice text through this.
 const planMode = process.argv.includes('--plan')
+// Self-check of the console-asset part of the release (no lib/ build, no
+// dependency install, no artifacts written): stage ONLY `src/web/` through the
+// same helper the manual zip uses and print what landed. scripts/webui-smoke.mjs
+// runs this to keep the packaged console from regressing to a 404 shell.
+const verifyWebMode = process.argv.includes('--verify-web')
 const log = (...a) => console.log('[package-release]', ...a)
 const fail = (...a) => { console.error('[package-release] ERROR:', ...a); process.exit(1) }
+
+/**
+ * Console static assets read at runtime by src/webui.ts `resolveStaticDir()`
+ * from `<package root>/src/web/`. Both release shapes need the real files:
+ * the npm tarball through package.json's `files` whitelist, the manual zip
+ * through `stageWebAssets()` below.
+ */
+const WEB_ASSETS = ['index.html', 'app.js', 'style.css']
+
+if (verifyWebMode) {
+  const probe = mkdtempSync(join(tmpdir(), 'sm-web-stage-'))
+  try {
+    const staged = stageWebAssets(probe)
+    log('--verify-web', JSON.stringify({ files: staged }))
+  } finally {
+    rmSync(probe, { recursive: true, force: true })
+  }
+  process.exit(0)
+}
 
 if (planMode) {
   log('plan（离线；不写盘）:')
@@ -61,7 +87,8 @@ if (planMode) {
 }
 
 // ---------- 1. 前置检查 ----------
-for (const f of ['lib/supermemory.js', 'lib/client.js', 'cordis.patch.yml', 'scripts/install-into-dsh.mjs', 'README.md', 'CHANGELOG.md', 'INSTALL.md', 'LICENSE']) {
+for (const f of ['lib/supermemory.js', 'lib/client.js', 'cordis.patch.yml', 'scripts/install-into-dsh.mjs', 'README.md', 'CHANGELOG.md', 'INSTALL.md', 'LICENSE',
+  'src/web/index.html', 'src/web/app.js', 'src/web/style.css']) {
   if (!existsSync(join(root, f))) fail('缺少文件: ' + f + '（先 pnpm build？）')
 }
 if (tarballOnly) {
@@ -84,6 +111,10 @@ log('staging:', stageDir)
 cpSync(join(root, 'package.json'), join(stageDir, 'package.json'))
 cpSync(join(root, 'cordis.patch.yml'), join(stageDir, 'cordis.patch.yml'))
 cpSync(join(root, 'lib'), join(stageDir, 'lib'), { recursive: true })
+// The built webui chunk resolves `../src/web/` against `import.meta.url`, so an
+// unzipped install MUST carry `src/web/` or the console serves a 404/fallback.
+const stagedWeb = stageWebAssets(stageDir)
+log('管理台静态资源:', stagedWeb.map((f) => f.path).join(', '))
 mkdirSync(join(stageDir, 'scripts'), { recursive: true })
 cpSync(join(root, 'scripts/install-into-dsh.mjs'), join(stageDir, 'scripts/install-into-dsh.mjs'))
 for (const doc of ['README.md', 'CHANGELOG.md', 'INSTALL.md', 'LICENSE']) {
@@ -209,7 +240,8 @@ function packPanelTarball() {
     fail('无法校验 .tgz 目录结构：' + String(listing.stderr || listing.error).slice(0, 300))
   }
   const entries = new Set(String(listing.stdout).split(/\r?\n/).filter(Boolean))
-  for (const required of ['package/package.json', 'package/lib/supermemory.js', 'package/lib/client.js', 'package/cordis.patch.yml']) {
+  for (const required of ['package/package.json', 'package/lib/supermemory.js', 'package/lib/client.js', 'package/cordis.patch.yml',
+    ...WEB_ASSETS.map((name) => 'package/src/web/' + name)]) {
     if (!entries.has(required)) fail('.tgz 缺少 ' + required + '（npm tarball 必须以 package/ 为根）')
   }
   const badEntry = [...entries].find((entry) => entry.includes(String.fromCharCode(92)))
@@ -221,6 +253,28 @@ function packPanelTarball() {
   cpSync(tgzPath, stableTgzPath)
   const bytes = readFileSync(tgzPath)
   return { tgzPath, stableTgzPath, bytes, sha256: createHash('sha256').update(bytes).digest('hex') }
+}
+
+/**
+ * Copy the console static assets into a build/staging root, preserving the
+ * `src/web/` layout that src/webui.ts resolves at runtime (bundle: lib/*.js,
+ * so `../src/web/` is `<root>/src/web/`).
+ * @param targetRoot Absolute staging/package root.
+ * @returns Staged files as relative paths + byte sizes (each non-empty).
+ */
+function stageWebAssets(targetRoot) {
+  const staged = []
+  for (const name of WEB_ASSETS) {
+    const from = join(root, 'src', 'web', name)
+    if (!existsSync(from)) fail('缺少管理台静态资源: src/web/' + name)
+    const to = join(targetRoot, 'src', 'web', name)
+    mkdirSync(dirname(to), { recursive: true })
+    cpSync(from, to)
+    const bytes = statSync(to).size
+    if (bytes === 0) fail('管理台静态资源为空: src/web/' + name)
+    staged.push({ path: 'src/web/' + name, bytes })
+  }
+  return staged
 }
 
 /** The R58 contract: these artifacts are local-only, never Release assets. */

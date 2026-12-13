@@ -1,6 +1,6 @@
 {
   "name": "@frogmoo/dsh-supermemory",
-  "version": "1.7.0",
+  "version": "1.7.1",
   "description": "SuperMemory — DSH 跨会话记忆插件：话题集记忆、派发归档、过程内再召回与统一能力（知识面 SKILL.md + 执行面 sm_cap_*）。",
   "license": "MIT",
   "publishConfig": {
@@ -16,6 +16,7 @@
   },
   "files": [
     "lib",
+    "src/web",
     "cordis.patch.yml",
     "CHANGELOG.md",
     "INSTALL.md"

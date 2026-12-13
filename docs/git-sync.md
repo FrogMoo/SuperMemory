@@ -203,7 +203,7 @@ git remote set-url --add --push origin http://zrynas.7766.org:8418/Zry/SuperMemo
 ## 6. 提交前闸门（提交 / 推送前必须全绿）
 
 1. `pnpm typecheck` —— 0 错；
-2. `pnpm smoke` —— 七套冒烟全绿（core / mechanism / webui / client-sim / capability / workspace-scope / skill；`pnpm smoke` 一次跑完，也可单独跑 `pnpm smoke:core` / `pnpm smoke:webui` / `pnpm smoke:skill` 或 `node scripts/<名>-smoke.mjs`）；
+2. `pnpm smoke` —— **17 套**主冒烟全绿（core / mechanism / memory-collections / memory-metadata / memory-retrieval / memory-prestep / branch-reuse / topicset-plan / topicset-dispatch / topicset-doctor / topicset-integration / webui / client-sim / capability / workspace-scope / skill / model-recovery；`pnpm smoke` 一次串行跑完，也可按 `pnpm smoke:*` 或 `node scripts/<名>-smoke.mjs` 单独跑）。链外另有 `pnpm smoke:badge`（徽标 7 组）；`scripts/memory-organize-smoke.mjs` 不单独入链，其检查由 `core-smoke` 导入执行；
 3. 提交信息用**中文**写进文件，再 `git commit -F <文件>`（不要用 `-m` 传长消息，避免引号/换行问题）；
 4. 全部通过后，再跑 `pnpm git:sync` 推送。
 

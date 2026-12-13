@@ -1,5 +1,5 @@
 /**
- * Slash commands: the `/memory` family (`5). Command names are lowercase
+ * Slash commands: the `/memory` family (17 subcommands). Command names are lowercase
  * without the leading slash; sub-arguments arrive verbatim in
  * `invocation.rawInput` and are parsed by the handler.
  *
@@ -45,7 +45,7 @@ const SUBCOMMANDS: ReadonlyArray<readonly [string, string]> = [
   ['switch', '显式激活/恢复话题集：/memory-switch <话题集名>；取消激活：/memory-switch off'],
   ['new', '新建话题集：/memory-new <标题>'],
   ['model', '话题集/分支模型管理：/memory-model <provider> <model> [effort]'],
-  ['tools', '组合工具管理：/memory-tools 列表；edit <id> <JSON> 修改；desc <id> <文本> 改简介；retire <id> 停用'],
+  ['tools', '固化能力管理：/memory-tools 列表；edit <id> <JSON> 修改；desc <id> <文本> 改简介；retire <id> 停用'],
   ['reqs', '列出未完成需求'],
   ['resume', '继续被中断的任务：/memory-resume 查看清单；/memory-resume <dispatchId...> 续跑（可多个）'],
   ['wrap', '更新当前话题集梗概'],
@@ -64,7 +64,7 @@ export function attachCommands(ctx: Context, deps: CommandsDeps): () => void {
   disposers.push(ctx.commands.register({
     name: 'memory',
     description: 'SuperMemory 命令族：ui 可视化管理台 · status 状态 · topicsets 话题集 · switch 显式激活/恢复（off 取消） · new 新建 · '
-      + 'doctor 只读体检 · model 模型 · tools 组合工具 · reqs 需求 · resume 续跑中断任务 · wrap 梗概 · scan 扫描 · export 导出（每个子命令也可直接输 /memory-<名> 快速选择）',
+      + 'doctor 只读体检 · model 模型 · tools 固化能力 · reqs 需求 · resume 续跑中断任务 · wrap 梗概 · scan 扫描 · export 导出（每个子命令也可直接输 /memory-<名> 快速选择）',
     handler: async (invocation): Promise<Result> => {
       const raw = (invocation.rawInput ?? '').trim()
       const [sub, ...rest] = raw.split(/\s+/)

@@ -5177,9 +5177,9 @@ const { collectBranchRestoreTargets, restoreBranchSessions, renderBranchRestoreS
   // R30/D1: route no longer renders a card itself — the shared decision layer
   // (topicset-plan.ts) renders the registered title; route/attachRoute keeps the
   // registered source kinds (checked by R57 below).
-  for (const name of ['topicset-plan.ts', 'recall.ts', 'inrequest.ts', 'hub-branches.ts', 'capability.ts', 'hub-role-text.ts', 'index.ts', 'resume.ts']) {
+  for (const name of ['topicset-plan.ts', 'recall.ts', 'inrequest.ts', 'hub-branches.ts', 'capability/index-doc.ts', 'hub-role-text.ts', 'index.ts', 'resume.ts']) {
     const text = readR56(joinR56(srcRoot, name), 'utf8')
-    assert.ok(text.includes("from './injection-titles.ts'"), 'R56: ' + name + ' imports the title registry')
+    assert.ok(/from '\.\.?\/injection-titles\.ts'/.test(text), 'R56: ' + name + ' imports the title registry')
     assert.ok(text.includes('injectionTitle('), 'R56: ' + name + ' renders through injectionTitle')
   }
   const libRoot = fileURLToPath(new URL('../lib/', import.meta.url))

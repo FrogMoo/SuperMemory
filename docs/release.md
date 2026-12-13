@@ -49,7 +49,7 @@ GitHub 对每个已发布 Release 自动提供两个源码归档（由 tag 指�
    ```bash
    pnpm typecheck   # 宿主 + client 双工程 0 错
    pnpm build       # 宿主 + 客户端产物落 lib/
-   pnpm smoke       # 七套冒烟全绿
+   pnpm smoke       # 17 套主冒烟全绿（另有链外 pnpm smoke:badge，7 组）
    ```
 
 5. 确认 v1.3.5 及以前的 tag / Release / 资产没有被改动。
