@@ -335,6 +335,9 @@ export async function buildSchemas() {
     errorProvider: z.string().optional(),
     errorModel: z.string().optional(),
     errorAt: z.number().int().optional(),
+    // Timestamp when the user explicitly ignored/dismissed this failure in the
+    // panel so the branch returns to idle and remains reusable by future hubs.
+    failureIgnoredAt: z.number().int().optional(),
     // R42: 中断清单已向中枢公告过的时间戳（relay 重复投递修复的持久增量标记）。
     // 「检测到 N 个被中断的任务」notice 原来只靠内存签名去重——插件重载后签名表
     // 清空，同一批中断任务会被再次整批送达中枢。落库后每个派发最多被公告一次，
@@ -554,6 +557,13 @@ export async function buildSchemas() {
     hubPolicyLockedMergedAt: z.number().int().optional(),
     hubPolicyLockedRows: z.number().int().optional(),
     hubPolicyLockedUpdated: z.number().int().optional(),
+    // One-time legacy branch unarchive migration marker (meta row
+    // 'legacy-branch-unarchive'): records which workspaces have already had
+    // pre-origin='side' auto-archived branches restored so later manual
+    // archives by the user are never undone on restart.
+    legacyBranchUnarchiveVersion: z.number().int().optional(),
+    legacyBranchUnarchiveAt: z.number().int().optional(),
+    legacyBranchUnarchiveWorkspaces: z.array(z.string()).optional(),
   })
 
   return {
@@ -581,6 +591,7 @@ export type FileMapEntry = z.infer<Schemas['filemap']>
 export type ToolMemory = z.infer<Schemas['tool_memory']>
 export type Signal = z.infer<Schemas['signals']>
 export type Dispatch = z.infer<Schemas['dispatches']>
+export type DispatchStatus = Dispatch['status']
 /** R33 需求②: one positive hub record (workspace-scoped). */
 export type HubSession = z.infer<Schemas['hub_sessions']>
 /** R59: the durable session-naming state machine row. */

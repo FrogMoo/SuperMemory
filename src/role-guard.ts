@@ -39,8 +39,16 @@
  *     whitelist, so a hub can still judge and summarise.
  * @module supermemory/role-guard
  */
-import type { Store } from './store.ts'
+import { workspaceKeyOf, type Store } from './store.ts'
 import { agentSessionId, agentWorkspaceKey, resolveRole, type SessionRole } from './role.ts'
+import {
+  capabilityAppliesToWorkspace,
+  capabilityRows,
+  capabilityToolName,
+  isExecutable,
+  scopeContains,
+} from './capability/records.ts'
+import { callerCwdOf } from './capability/executor.ts'
 import {
   CAPABILITY_DOC_TOOL,
   isCapabilityExecutionTool,
@@ -74,6 +82,13 @@ export function hubToolNotAllowed(toolName: string): string {
 export function hubCapabilityExecDenied(toolName: string): string {
   return '中枢不能执行固化能力；请用 memory_dispatch 派发到分支，任务里写明能力名、是否先预演、写操作需 confirm=true。'
     + '（被拒绝的工具：' + toolName + '）'
+}
+
+/** Refusal when any session attempts to run a capability outside its workspace/scope. */
+export function capabilityWorkspaceDenied(toolName: string, targetWorkspace?: string): string {
+  return '固化能力「' + toolName + '」属于其他工作区'
+    + (targetWorkspace ? '（' + targetWorkspace + '）' : '')
+    + '，当前会话工作区不允许跨工作区调用（工作区隔离）。'
 }
 
 /**
@@ -111,6 +126,7 @@ export type GuardCode =
   // R55: capability division of labour — a hub reads the knowledge face only.
   | 'HUB_CAPABILITY_EXEC_DENIED'
   | 'CAPABILITY_DOC_ROLE_DENIED'
+  | 'CAPABILITY_WORKSPACE_DENIED'
 
 /** The shape `ctx.tools.guard()` accepts: a reason plus structured identity. */
 export interface RoleGuardDenial {
@@ -216,6 +232,28 @@ export function roleGuardDecision(
   }
   if (role === 'hub' && isCapabilityExecutionTool(toolName)) {
     return guardDenial(hubCapabilityExecDenied(toolName), 'HUB_CAPABILITY_EXEC_DENIED')
+  }
+  // Defense-in-depth workspace isolation for capability execution tools: even
+  // if a call arrives via PTC or stale tool schema, refuse cross-workspace runs
+  // monotonically before execution.
+  if (agent && isCapabilityExecutionTool(toolName) && store.toolMemory) {
+    try {
+      const matching = capabilityRows(store).filter((entry) =>
+        isExecutable(entry.record) && capabilityToolName(entry.record.name) === toolName)
+      if (matching.length > 0) {
+        const cwd = callerCwdOf(agent)
+        const callerWs = cwd ? workspaceKeyOf(cwd) : 'unknown'
+        const allowed = matching.some((entry) => {
+          if (!capabilityAppliesToWorkspace(entry.record, callerWs, entry.row.workspaceKey)) return false
+          if (entry.record.scope && (!cwd || !scopeContains(entry.record.scope, cwd))) return false
+          return true
+        })
+        if (!allowed) {
+          const owner = matching[0]?.row.workspaceKey || matching[0]?.record.scope
+          return guardDenial(capabilityWorkspaceDenied(toolName, owner), 'CAPABILITY_WORKSPACE_DENIED')
+        }
+      }
+    } catch { /* store read failure degrades to the tool's own execute check */ }
   }
   if (toolName === 'plugin_manager' && isPluginManagementMutation(toolName, args)) {
     if (role === 'branch') return guardDenial(BRANCH_RELOAD_DENIED, 'BRANCH_RELOAD_DENIED')

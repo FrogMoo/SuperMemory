@@ -2589,6 +2589,14 @@ const modelAgent = (sessionId, initial) => {
   const noTools = new SupermemoryPanelService(fakeStore(), serviceCtx({}))
   assert.equal(noTools.getHubPolicy(cwd).catalogMeta.mode, 'fallback',
     'a host without ctx.tools also degrades to the fallback instead of throwing')
+
+  // DSH 0.3.x compatibility: `ctx.tools.getAll()` replaces `ctx.tools.definitions()`.
+  const host03 = new SupermemoryPanelService(store, serviceCtx({ tools: { getAll: () => definitions } }))
+  const view03 = host03.getHubPolicy(cwd)
+  assert.equal(view03.catalogMeta.mode, 'dynamic', 'DSH 0.3.x ctx.tools.getAll() builds the dynamic catalog')
+  assert.equal(view03.catalogMeta.warning, undefined, 'no fallback warning when ctx.tools.getAll() is present')
+  assert.ok(view03.catalog.some((group) => group.id === 'source:supermemory'))
+  assert.ok(view03.catalog.some((group) => group.id === 'source:mcp:rea'))
   ok('R39-1 中枢权限动态目录：运行时工具按来源分组（推断标注）+ 未知工具默认拒绝且可勾选 + 失效条目单列/可清理 + 刷新反映新增工具 + 枚举失败回退内置清单并告警')
 }
 
@@ -2949,7 +2957,9 @@ const presetCtx = (overrides = {}) => ({
     entry: JSON.stringify({ schema: 'sm.capability/1', name: 'release-flow', kind: 'capability', title: '发布流程', description: '能力：bash → test', tags: ['bash', 'test'], entry: 'echo release', runnable: true, steps: [], parameters: [] }), useCount: 3, status: 'active',
   }]])
 
-  const service = new SupermemoryPanelService(store, serviceCtx({}))
+  const service = new SupermemoryPanelService(store, serviceCtx({
+    agents: { get: (id) => (id === 'b1' ? { status: 'running' } : undefined), create: async () => ({}) },
+  }))
   const sets = service.listTopicSets('ws')
   assert.deepEqual(sets[0].tags, ['markdown', 'export'], 'topic sets expose their tags')
   assert.equal(sets[0].sessions, 2, 'the 话题集 view carries the session count')
@@ -5314,6 +5324,755 @@ const { collectBranchRestoreTargets, restoreBranchSessions, renderBranchRestoreS
     assert.equal(libText57.includes(label), true, 'R57: the built product labels a card ' + label + ' — run pnpm build first')
   }
   ok('R57-4 旧卡片标题归零：src/ 与 lib/ 无「SuperMemory 中枢分支概览」，构建产物带新标签')
+}
+
+// ---- Panel UX optimizations: honest topic-set statuses, branch detail & failure diagnosis, rail hub selection ----
+{
+  const { isRailCurrent } = await import('../src/rail-selection.ts')
+  const { topicSetViewOf, getBranchDetail, ignoreBranchFailure, explainFailureReason } = await import('../src/panel/sessions.ts')
+  const { branchHealth, branchLedgerFacts } = await import('../src/branch-purpose.ts')
+  const { openModelBlockingQuestion } = await import('../src/questions.ts')
+  const { workspaceKeyOf } = await import('../src/store.ts')
+
+  // 1) Rail selection highlights the explicitly selected hub in { kind: 'hub', id }
+  assert.equal(isRailCurrent({ kind: 'hub', id: 'hub-b' }, 'hub-b', 'hub-a'), true, 'selected sidebar hub is current')
+  assert.equal(isRailCurrent({ kind: 'hub', id: 'hub-b' }, 'hub-a', 'hub-a'), false, 'shell hub is not current when another hub is selected')
+
+  // 2) Topic-set member statuses reflect real runtime + dispatch states (not all "live")
+  const nowP = Date.now()
+  const cwdP = 'f:\\10-SuperMemory'
+  const wsP = workspaceKeyOf(cwdP)
+  const storeP = fakeStore({
+    topicsets: [[
+      'ts-ux-1',
+      {
+        title: '面板状态校准',
+        workspaceKey: wsP,
+        summary: '验证运行中/空闲/失败/离线状态',
+        keywords: ['panel', 'status'],
+        status: 'active',
+        createdAt: nowP - 10_000,
+        updatedAt: nowP,
+        members: [
+          { sessionId: 'hub-live', title: '运行中中枢', kind: 'root', status: 'live', addedAt: nowP - 9000 },
+          { sessionId: 'hub-off', title: '离线中枢', kind: 'root', status: 'live', addedAt: nowP - 8000 },
+          { sessionId: 'b-work', title: '工作中分支', kind: 'fork', status: 'live', addedAt: nowP - 7000 },
+          { sessionId: 'b-idle', title: '空闲分支', kind: 'fork', status: 'live', addedAt: nowP - 6000 },
+          { sessionId: 'b-fail', title: '失败分支', kind: 'fork', status: 'live', addedAt: nowP - 5000, tags: ['bug', 'model'], purpose: '验证模型失败诊断' },
+        ],
+      },
+    ]],
+    dispatches: [
+      ['d-work', { id: 'd-work', hubSessionId: 'hub-live', branchSessionId: 'b-work', topicSetId: 'ts-ux-1', workspaceKey: wsP, task: '执行构建', status: 'dispatched', createdAt: nowP - 3000, updatedAt: nowP - 1000 }],
+      ['d-idle', { id: 'd-idle', hubSessionId: 'hub-live', branchSessionId: 'b-idle', topicSetId: 'ts-ux-1', workspaceKey: wsP, task: '完成排查', status: 'delivered', createdAt: nowP - 4000, updatedAt: nowP - 2000 }],
+      ['d-fail', {
+        id: 'd-fail', hubSessionId: 'hub-live', branchSessionId: 'b-fail', topicSetId: 'ts-ux-1', workspaceKey: wsP,
+        task: '分析日志并生成报告', status: 'failed',
+        errorStage: 'branch-turn', errorCategory: 'quota', errorCode: '429',
+        errorMessage: 'insufficient balance for current api key',
+        errorProvider: 'openai', errorModel: 'gpt-5',
+        errorRetryable: false, errorDeterministic: true,
+        turnEndReason: 'error',
+        createdAt: nowP - 3500, updatedAt: nowP - 500,
+      }],
+    ],
+    episodes: [
+      ['ep-fail', {
+        topicSetId: 'ts-ux-1', branchSessionId: 'b-fail', sourceSessionId: 'b-fail',
+        timeStart: nowP - 1000, timeEnd: nowP - 400,
+        summary: '已完成前两步日志扫描，在第三步汇总时因额度不足中断。',
+        decisions: ['先保留原始日志快照'],
+        files: ['src/panel/sessions.ts'],
+        nextSteps: ['切换可用模型后续跑汇总'],
+        sourceSeqStart: 1, sourceSeqEnd: 4,
+      }],
+    ],
+    questions: [
+      ['q-fail-block', {
+        dispatchId: 'd-fail', topicSetId: 'ts-ux-1', branchSessionId: 'b-fail', hubSessionId: 'hub-live',
+        branchTask: '分析日志并生成报告',
+        title: '模型错误需裁决：额度/配额用尽',
+        question: '当前模型额度不足，请选择新模型或停止。',
+        options: ['切换模型续跑', '停止'],
+        severity: 'high', blocking: true, progress: '', defaultPlan: '',
+        status: 'open', createdAt: nowP - 450, updatedAt: nowP - 450,
+      }],
+    ],
+  })
+  const fakeCtxP = {
+    agents: {
+      // Deliberately omit 'b-work' from live agents so the test proves the
+      // dispatch status path (`dispatched` -> `working`) works without runtime fallback.
+      get: (id) => (id === 'hub-live' ? { status: 'running' } : undefined),
+    },
+    sessions: { get: () => undefined },
+    get: () => undefined,
+  }
+  const tsView = topicSetViewOf(storeP, 'ts-ux-1', storeP.topicsets.get('ts-ux-1'), fakeCtxP)
+  assert.equal(tsView.sessions, 5)
+  assert.equal(tsView.live, 2, 'only running hub + working branch (via dispatched ledger state) count as live')
+  assert.equal(tsView.idle, 1, 'delivered fork counts as idle')
+  assert.equal(tsView.failed, 1, 'failed fork counts as failed')
+  assert.equal(tsView.offline, 1, 'unattached root counts as offline')
+  // Low #1: when host runtime state is unknown (no ctx), root/branch without
+  // dispatch evidence reports 'unknown' instead of falsely claiming 'idle'.
+  const tsViewUnknown = topicSetViewOf(storeP, 'ts-ux-1', storeP.topicsets.get('ts-ux-1'))
+  const unknownById = new Map(tsViewUnknown.branches.map((m) => [m.sessionId, m.status]))
+  assert.equal(unknownById.get('hub-live'), 'unknown', 'root member reports unknown when host runtime is unavailable')
+  assert.equal(unknownById.get('b-work'), 'working', 'dispatched branch still resolves to working without host runtime')
+  assert.equal(unknownById.get('b-idle'), 'idle', 'delivered branch still resolves to idle without host runtime')
+  const byId = new Map(tsView.branches.map((m) => [m.sessionId, m.status]))
+  assert.equal(byId.get('hub-live'), 'live')
+  assert.equal(byId.get('hub-off'), 'offline')
+  assert.equal(byId.get('b-work'), 'working')
+  assert.equal(byId.get('b-idle'), 'idle')
+  assert.equal(byId.get('b-fail'), 'failed')
+
+  // 3) Branch detail returns tags, failure diagnosis, and lazy episode fallback ONLY when failed without outbox partial.
+  let episodesScans = 0
+  const trackedEpisodes = {
+    ...storeP.episodes,
+    entries: () => {
+      episodesScans += 1
+      return storeP.episodes.entries()
+    },
+  }
+  const trackedStoreP = { ...storeP, episodes: trackedEpisodes }
+  const workDetail = getBranchDetail({ store: trackedStoreP, ctx: fakeCtxP }, cwdP, 'b-work')
+  assert.ok(workDetail, 'getBranchDetail returns detail for working branch')
+  assert.equal(episodesScans, 0, 'working branch detail never scans episodes table during polling')
+
+  const detail = getBranchDetail({ store: trackedStoreP, ctx: fakeCtxP }, cwdP, 'b-fail')
+  assert.ok(detail, 'getBranchDetail returns detail for known branch')
+  assert.equal(detail.status, 'failed')
+  assert.equal(detail.title, '失败分支')
+  assert.deepEqual(detail.tags, ['bug', 'model'])
+  assert.ok(detail.failure, 'failed branch exposes failure detail')
+  assert.ok(detail.failure.partial?.includes('额度不足'), 'failed branch lazily falls back to episode summary for partial progress')
+  assert.equal(detail.failure.needsModelChange, true, 'quota-exceeded requires model change')
+  assert.equal(detail.failure.canResume, true)
+  assert.ok(detail.failure.reason.includes('insufficient balance'), 'failure reason surfaces error message')
+  assert.ok(detail.failure.suggestions.length >= 2, 'failure provides actionable suggestions')
+  // 3b) Host-synthesized reasons carry stable keys; provider evidence stays raw.
+  const providerReason = explainFailureReason({ status: 'failed', errorMessage: 'insufficient balance' })
+  assert.equal(providerReason.reasonKey, undefined, 'a real provider message never gets a synthesized reasonKey')
+  assert.equal(providerReason.reason, 'insufficient balance', 'the provider message is returned verbatim')
+  assert.equal(explainFailureReason({ status: 'failed', turnEndReason: 'resume-wake-failed' }).reasonKey, 'resumeWakeFailed')
+  assert.equal(explainFailureReason({ status: 'failed', turnEndReason: 'silent' }).reasonKey, 'silent')
+  assert.equal(explainFailureReason({ status: 'failed', turnEndReason: 'branch-died' }).reasonKey, 'branchDied')
+  assert.equal(explainFailureReason({ status: 'failed', turnEndReason: 'max-tokens' }).reasonKey, 'maxTokens')
+  const interruptedReason = explainFailureReason({ status: 'interrupted', turnEndReason: 'no-output' })
+  assert.equal(interruptedReason.reasonKey, 'interrupted')
+  assert.deepEqual(interruptedReason.reasonParams, { reason: 'no-output' })
+  const failedReason = explainFailureReason({ status: 'failed', turnEndReason: 'turn-1' })
+  assert.equal(failedReason.reasonKey, 'failed')
+  assert.deepEqual(failedReason.reasonParams, { reason: 'turn-1' })
+
+  // 4) Ignoring the failure clears failed status, resolves blocking questions,
+  //    and restores branch health so future hub dispatches can reuse the branch.
+  assert.ok(openModelBlockingQuestion(storeP, wsP), 'blocking model question is open before ignore')
+  assert.equal(branchHealth(branchLedgerFacts(storeP, 'b-fail')), 'failed', 'branch health is failed before ignore')
+  const ignored = await ignoreBranchFailure({ store: storeP, ctx: fakeCtxP }, cwdP, 'b-fail')
+  assert.equal(ignored.status, 'ok', 'ignoreBranchFailure succeeds')
+  assert.equal(openModelBlockingQuestion(storeP, wsP), undefined, 'blocking model question is resolved after ignore')
+  assert.equal(branchHealth(branchLedgerFacts(storeP, 'b-fail')), 'healthy', 'branch health becomes healthy so hubs can reuse it')
+  assert.equal(isCutOffDispatch(storeP.dispatches.get('d-fail')), false, 'ignored failure is no longer cut-off/interrupted')
+  const detailAfter = getBranchDetail({ store: storeP, ctx: fakeCtxP }, cwdP, 'b-fail')
+  assert.equal(detailAfter.status, 'idle', 'branch detail returns to idle')
+  assert.equal(detailAfter.failure, undefined, 'failure card is cleared after ignore')
+  assert.equal(detailAfter.recentDispatches[0].ignored, true, 'dispatch history preserves failure with ignored flag')
+  const tsViewAfter = topicSetViewOf(storeP, 'ts-ux-1', storeP.topicsets.get('ts-ux-1'), fakeCtxP)
+  assert.equal(tsViewAfter.failed, 0, 'topic set failed count drops to 0')
+  assert.equal(tsViewAfter.idle, 2, 'ignored branch now counts as idle in topic set')
+  ok('面板优化回归：侧边栏选定中枢 / 话题集真实状态统计 / 分支详情梗概与失败诊断 / 忽略失败并恢复可调起')
+}
+
+// ---- Option 1 + Review #2/#3/#Low-3: one-time workspace-scoped unarchive, narrow origin fallback, unified failure suggestions ----
+{
+  const { unarchiveLegacyBranches, LEGACY_BRANCH_UNARCHIVE_MARKER } = await import('../src/workspace.ts')
+  const { workspaceKeyOf } = await import('../src/store.ts')
+  const wsA = workspaceKeyOf('/ws/unarchive-a')
+  const wsB = workspaceKeyOf('/ws/unarchive-b')
+  const archivedSet = new Set([
+    'session-user-archived',
+    'branch-legacy-1',
+    'fork-legacy-2',
+    'branch-other-ws',
+  ])
+  const unarchiveCalls = []
+  const fakeRegistry = {
+    get archivedSessionIds() { return [...archivedSet] },
+    unarchiveSession: async (id) => { unarchiveCalls.push(id); archivedSet.delete(id) },
+    resolveByPath: async () => undefined,
+    create: async () => ({ attachSession: async () => {} }),
+  }
+  const fakeCtxH = {
+    workspaceRegistry: fakeRegistry,
+    get: (name) => (name === 'workspaceRegistry' ? fakeRegistry : undefined),
+  }
+  const migrationStore = {
+    meta: table(),
+    topicsets: table([
+      ['ts-a', {
+        workspaceKey: wsA, title: 'A', summary: '', keywords: [], status: 'active',
+        members: [
+          { sessionId: 'branch-legacy-1', kind: 'fork', title: 'B1', summary: '', status: 'idle', lastActiveAt: now },
+          { sessionId: 'fork-legacy-2', kind: 'fork', title: 'F2', summary: '', status: 'idle', lastActiveAt: now },
+        ],
+        createdAt: now, updatedAt: now, lastActiveAt: now,
+      }],
+      ['ts-b', {
+        workspaceKey: wsB, title: 'B', summary: '', keywords: [], status: 'active',
+        members: [{ sessionId: 'branch-other-ws', kind: 'fork', title: 'BO', summary: '', status: 'idle', lastActiveAt: now }],
+        createdAt: now, updatedAt: now, lastActiveAt: now,
+      }],
+    ]),
+    dispatches: table(),
+    hubs: table(),
+    sessionTitles: table(),
+  }
+
+  // First run for workspace A: restores ONLY wsA's legacy branches, never touches wsB or session-*.
+  const pass1 = await unarchiveLegacyBranches(fakeCtxH, { store: migrationStore, workspaceKey: wsA, logger })
+  assert.deepEqual([...pass1.unarchived].sort(), ['branch-legacy-1', 'fork-legacy-2'],
+    'unarchives only current workspace legacy branches/forks')
+  assert.equal(pass1.skipped, false)
+  assert.equal(archivedSet.has('session-user-archived'), true, 'never unarchives user-archived session-*')
+  assert.equal(archivedSet.has('branch-other-ws'), true, 'never unarchives branches belonging to another workspace')
+  assert.ok(migrationStore.meta.get(LEGACY_BRANCH_UNARCHIVE_MARKER)?.legacyBranchUnarchiveWorkspaces?.includes(wsA),
+    'persists workspace completion marker in store.meta')
+
+  // User later manually archives branch-legacy-1: second startup for wsA MUST NOT undo manual archive.
+  archivedSet.add('branch-legacy-1')
+  const pass2 = await unarchiveLegacyBranches(fakeCtxH, { store: migrationStore, workspaceKey: wsA, logger })
+  assert.equal(pass2.skipped, true, 'second startup skips already-migrated workspace')
+  assert.equal(pass2.unarchived.length, 0)
+  assert.equal(archivedSet.has('branch-legacy-1'), true, 'manually archived branch stays archived after restart')
+  assert.equal(archivedSet.has('branch-other-ws'), true, 'other workspace branch still untouched')
+
+  // Unrelated install dir (e.g. process.cwd() when launched from shortcut) with 0 owned branches
+  // must NOT stamp a bogus completion marker into store.meta.
+  const installDirWs = workspaceKeyOf('/Program Files/DeepSeekHarness')
+  const bogusPass = await unarchiveLegacyBranches(fakeCtxH, { store: migrationStore, workspaceKey: installDirWs, logger })
+  assert.equal(bogusPass.skipped, true, 'unrelated install directory is skipped')
+  assert.equal(
+    migrationStore.meta.get(LEGACY_BRANCH_UNARCHIVE_MARKER)?.legacyBranchUnarchiveWorkspaces?.includes(installDirWs),
+    false,
+    'unrelated install dir never gets stamped into completion marker',
+  )
+
+  // Production startup wiring: unarchiveAllKnownLegacyBranches discovers real workspaces from
+  // topicsets / sessionTitles / hubs regardless of process.cwd(), restores wsB once, and skips wsA.
+  const { unarchiveAllKnownLegacyBranches } = await import('../src/workspace.ts')
+  const prodRun1 = await unarchiveAllKnownLegacyBranches(fakeCtxH, migrationStore, logger)
+  assert.deepEqual(prodRun1.unarchived, ['branch-other-ws'], 'production wiring restores wsB even when process.cwd() differs')
+  assert.equal(archivedSet.has('branch-legacy-1'), true, 'wsA manually archived branch remains untouched')
+  assert.equal(archivedSet.has('session-user-archived'), true, 'user-archived session-* remains untouched')
+  const prodRun2 = await unarchiveAllKnownLegacyBranches(fakeCtxH, migrationStore, logger)
+  assert.equal(prodRun2.unarchived.length, 0, 'second production startup is a complete no-op')
+  assert.equal(prodRun2.workspaces.length, 0)
+
+  // Verify index.ts uses unarchiveAllKnownLegacyBranches (not process.cwd()), dispatch.ts keeps origin: 'side', and client invalidates badges.
+  const { readFileSync: readHide } = await import('node:fs')
+  const indexSrcH = readHide('src/index.ts', 'utf8')
+  assert.ok(indexSrcH.includes('unarchiveAllKnownLegacyBranches(ctx, releaseStore, logger)'),
+    'index.ts wires production startup to unarchiveAllKnownLegacyBranches (not process.cwd())')
+  const dispatchSrcH = readHide('src/dispatch.ts', 'utf8')
+  assert.ok(dispatchSrcH.includes("origin: 'side'"), 'dispatch.ts stamps origin: side on new/forked branches')
+  const clientIdxSrc = readHide('src/client/index.ts', 'utf8')
+  assert.ok(clientIdxSrc.includes('invalidateBadge()'), 'client re-validates sidebar badges when re-enabled')
+  ok('选项 1 + 迁移收窄回归：旧分支解档按真实工作区发现与隔离、不依赖 process.cwd()、无效目录不落标记、用户手动归档不恢复')
+}
+
+// ---- Review #3: narrow origin fallback (no false retry on similar errors, no duplicate on half-created, fork degradation logged) ----
+{
+  const { isUnsupportedOriginError, createAgentWithSideOrigin, forkFromParent } = await import('../src/dispatch.ts')
+
+  // Positive: structured & exact schema-rejection errors
+  assert.equal(isUnsupportedOriginError({ code: 'UNSUPPORTED_ORIGIN' }), true)
+  assert.equal(isUnsupportedOriginError({ issues: [{ code: 'unrecognized_keys', keys: ['origin'] }] }), true)
+  assert.equal(isUnsupportedOriginError(new Error("Unrecognized key(s) in object: 'origin'")), true)
+  assert.equal(isUnsupportedOriginError(new Error("unknown field: origin")), true)
+  assert.equal(isUnsupportedOriginError(new Error("'meta.origin' is not supported")), true)
+
+  // Negative: similar errors mentioning "origin" must NOT trigger fallback retry
+  for (const msg of [
+    'CORS origin mismatch',
+    'origin server timed out',
+    'git push origin rejected',
+    'original session handle was disposed',
+    'blocked by same-origin policy',
+  ]) {
+    assert.equal(isUnsupportedOriginError(new Error(msg)), false, 'must not match unrelated origin error: ' + msg)
+  }
+
+  // 1) Similar error does NOT retry ctx.agents.create
+  let similarCalls = 0
+  const warnLogs1 = []
+  await assert.rejects(
+    () => createAgentWithSideOrigin(
+      { agents: { create: async () => { similarCalls++; throw new Error('CORS origin mismatch') }, get: () => undefined } },
+      { sessionId: 'branch-sim-1', meta: { cwd: '/tmp', origin: 'side' } },
+      { warn: (m) => warnLogs1.push(m) },
+      'branch',
+    ),
+    /CORS origin mismatch/,
+  )
+  assert.equal(similarCalls, 1, 'similar origin error never retries create')
+
+  // 2) Half-created session (already exists after create threw) does NOT retry duplicate creation
+  let halfCalls = 0
+  const halfCreated = new Set()
+  const warnLogs2 = []
+  await assert.rejects(
+    () => createAgentWithSideOrigin(
+      {
+        agents: {
+          create: async (opts) => {
+            halfCalls++
+            halfCreated.add(opts.sessionId)
+            throw new Error("Unrecognized key(s) in object: 'origin'")
+          },
+          get: (id) => (halfCreated.has(id) ? { session: {} } : undefined),
+        },
+      },
+      { sessionId: 'branch-half-1', meta: { cwd: '/tmp', origin: 'side' } },
+      { warn: (m) => warnLogs2.push(m) },
+      'branch',
+    ),
+    /Unrecognized key/,
+  )
+  assert.equal(halfCalls, 1, 'half-created session is never created a second time')
+  assert.ok(warnLogs2.some((m) => m.includes('already exists')), 'half-created skip logs explicit warning')
+
+  // 3) Genuine DSH 0.2 unsupported-origin error retries ONCE without origin and logs warning
+  const seenMetas = []
+  const warnLogs3 = []
+  const okHandle = await createAgentWithSideOrigin(
+    {
+      agents: {
+        create: async (opts) => {
+          seenMetas.push(opts.meta)
+          if (opts.meta && 'origin' in opts.meta) throw new Error("Unrecognized key(s) in object: 'origin'")
+          return { agent: {}, dispose: async () => {} }
+        },
+        get: () => undefined,
+      },
+    },
+    { sessionId: 'branch-compat-1', meta: { cwd: '/tmp', origin: 'side' } },
+    { warn: (m) => warnLogs3.push(m) },
+    'branch',
+  )
+  assert.ok(okHandle, 'compat retry succeeds without origin')
+  assert.equal(seenMetas.length, 2)
+  assert.equal('origin' in seenMetas[0], true)
+  assert.equal('origin' in seenMetas[1], false)
+  assert.ok(warnLogs3.some((m) => m.includes('retrying without origin')), 'compat fallback logs warning')
+
+  // 4) forkFromParent non-compatibility failure logs explicit degradation warning (no silent degrade, no origin retry)
+  let forkCreateCalls = 0
+  const forkWarns = []
+  const fakeForkCtx = {
+    agents: {
+      get: (id) => (id === 'parent-1' ? { session: {} } : undefined),
+      turnBoundaryOf: () => ({ openTurnStartSeq: 2, lastTurn: 1 }),
+      create: async () => { forkCreateCalls++; throw new Error('disk full while writing seed') },
+    },
+    sessionPersistence: {
+      open: async () => ({ read: async () => ({ events: [] }), close: async () => {} }),
+    },
+  }
+  const forked = await forkFromParent(
+    fakeForkCtx,
+    { dispatches: table(), topicsets: table(), modelDefaults: table() },
+    'parent-1',
+    '/tmp',
+    { provider: 'openai', model: 'gpt-5' },
+    { presetId: undefined, tools: undefined, instructions: undefined },
+    { profile: 'read', allow: [] },
+    { warn: (m) => forkWarns.push(m) },
+  )
+  assert.equal(forked, undefined)
+  assert.equal(forkCreateCalls, 1, 'non-compatibility fork failure never retries origin fallback')
+  assert.ok(forkWarns.some((m) => m.includes('non-compatibility error') && m.includes('degrading to fresh branch')),
+    'fork degradation logs explicit warning')
+  ok('Review #3 回归：origin 回退收窄（相似错误不重试 / 半创建不重复 / 兼容降级与 fork 非兼容降级均记录明确告警）')
+}
+
+// ---- Review Low #3: single source of truth for failure suggestions (host === client) ----
+{
+  const { failureSuggestionKeys } = await import('../src/failure-suggestions.ts')
+  const { getBranchDetail } = await import('../src/panel/sessions.ts')
+  const { workspaceKeyOf } = await import('../src/store.ts')
+  const cwdS = '/ws/suggestions-parity'
+  const wsS = workspaceKeyOf(cwdS)
+  const cases = [
+    { id: 'b-sug-quota', row: { status: 'failed', errorCategory: 'quota', errorRetryable: false, turnEndReason: 'error' }, blocking: true },
+    { id: 'b-sug-int', row: { status: 'interrupted', turnEndReason: 'aborted' }, blocking: false },
+    { id: 'b-sug-retry', row: { status: 'failed', errorCategory: 'timeout', errorRetryable: true, turnEndReason: 'error' }, blocking: false },
+    { id: 'b-sug-sup', row: { status: 'failed', errorCategory: 'timeout', errorRetryable: true, resumedBy: 'dsp-done', turnEndReason: 'error' }, blocking: false },
+  ]
+  const dispatchesArr = [['dsp-done', { topicSetId: 'ts-s', branchSessionId: 'b-other', hubSessionId: 'hub-s', task: 'ok', startSeq: 0, status: 'delivered', createdAt: now, updatedAt: now }]]
+  const questionsArr = []
+  for (const c of cases) {
+    dispatchesArr.push(['dsp-' + c.id, { topicSetId: 'ts-s', branchSessionId: c.id, hubSessionId: 'hub-s', task: 't', startSeq: 0, createdAt: now - 1000, updatedAt: now - 500, ...c.row }])
+    if (c.blocking) {
+      questionsArr.push(['q-' + c.id, { dispatchId: 'dsp-' + c.id, topicSetId: 'ts-s', branchSessionId: c.id, hubSessionId: 'hub-s', branchTask: 't', title: 'q', question: 'q', options: [], severity: 'high', blocking: true, progress: '', defaultPlan: '', status: 'open', createdAt: now, updatedAt: now }])
+    }
+  }
+  const storeS = {
+    topicsets: table([['ts-s', { workspaceKey: wsS, title: 'S', summary: '', keywords: [], status: 'active', members: [], createdAt: now, updatedAt: now, lastActiveAt: now }]]),
+    dispatches: table(dispatchesArr),
+    episodes: table(),
+    questions: table(questionsArr),
+    outbox: table(),
+    hubs: table(),
+    sessionTitles: table(),
+  }
+  for (const c of cases) {
+    const detail = getBranchDetail({ store: storeS, ctx: undefined }, cwdS, c.id)
+    assert.ok(detail?.failure, `detail.failure exists for ${c.id}`)
+    assert.deepEqual(
+      detail.failure.suggestions,
+      failureSuggestionKeys(detail.failure, c.blocking),
+      `host and client suggestion keys match identically for ${c.id}`,
+    )
+  }
+  ok('Review Low #3 回归：失败建议由单一模块计算，宿主 getBranchDetail 与客户端 failureSuggestionKeys 完全一致')
+}
+
+// ---- Regression: completed branch must not flip back to "failed" after interrupt sweep ----
+// Root cause: group members never write individual `dlv-<dispatchId>` outbox rows
+// (their relay is `dlv-grp-<groupId>`), so settleInterruptedDispatches rewrote every
+// historical failed/interrupted group member on every startup & 5-minute sweep,
+// bumping its updatedAt to Date.now() and making it overtake newer delivered dispatches.
+{
+  const { settleInterruptedDispatches } = await import('../src/observe.ts')
+  const { listWorkspaceBranches } = await import('../src/hub-branches.ts')
+  const { topicSetViewOf, getBranchDetail } = await import('../src/panel/sessions.ts')
+  const { branchHealth, branchLedgerFacts } = await import('../src/branch-purpose.ts')
+  const { workspaceKeyOf } = await import('../src/store.ts')
+
+  const t1 = now - 600_000
+  const t2 = now - 300_000
+  const tDone = now - 120_000
+  const cwdG = '/ws/group-sweep-bug'
+  const wsG = workspaceKeyOf(cwdG)
+  const storeG = {
+    topicsets: table([
+      ['ts-g1', {
+        workspaceKey: wsG, title: '并行组回归', summary: '', keywords: [], status: 'active',
+        members: [{ sessionId: 'branch-g1', kind: 'fork', title: '并行分支一', summary: '', status: 'idle', lastActiveAt: tDone }],
+        createdAt: t1, updatedAt: tDone, lastActiveAt: tDone,
+      }],
+    ]),
+    dispatches: table([
+      ['dsp-g1-old', {
+        topicSetId: 'ts-g1', groupId: 'grp-g1', branchSessionId: 'branch-g1', hubSessionId: 'hub-g1',
+        task: '旧并行任务', startSeq: 0, status: 'failed', turnEndReason: 'aborted',
+        resumedBy: 'dsp-g1-new', createdAt: t1, updatedAt: t1 + 10_000,
+      }],
+      ['dsp-g1-new', {
+        topicSetId: 'ts-g1', branchSessionId: 'branch-g1', hubSessionId: 'hub-g1',
+        task: '续跑已完成任务', startSeq: 5, status: 'delivered', turnEndReason: 'completed',
+        resumeOf: 'dsp-g1-old', createdAt: t2, updatedAt: tDone,
+      }],
+    ]),
+    outbox: table([
+      ['dlv-grp-grp-g1', { dispatchId: 'grp-g1', groupId: 'grp-g1', kind: 'group', payload: '组回执', status: 'relayed', enqueuedAt: t1 + 10_000 }],
+      ['dlv-dsp-g1-new', { dispatchId: 'dsp-g1-new', kind: 'single', payload: '完成回执', status: 'relayed', enqueuedAt: tDone }],
+    ]),
+    episodes: table(),
+    questions: table(),
+    hubs: table([['hub-g1', { workspaceKey: wsG, title: '中枢', source: 'panel', createdAt: t1, updatedAt: tDone }]]),
+    sessionTitles: table(),
+  }
+  const depsG = {
+    ctx: { agents: { get: () => undefined } },
+    store: storeG,
+    config: { enabled: true, maxTokensPolicy: 'deliver-partial' },
+    logger,
+  }
+
+  // 1) Startup terminalOnly pass & periodic sweep must NOT rewrite already-terminal group member.
+  const s1 = await settleInterruptedDispatches(depsG, { timeoutMs: 0, terminalOnly: true, now })
+  const s2 = await settleInterruptedDispatches(depsG, { timeoutMs: 60_000, now })
+  assert.deepEqual(s1, [], 'terminalOnly sweep ignores already-relayed terminal group member')
+  assert.deepEqual(s2, [], 'periodic sweep ignores already-relayed terminal group member')
+  assert.equal(storeG.dispatches.get('dsp-g1-old').status, 'failed', 'status is preserved as failed (not clobbered to interrupted)')
+  assert.equal(storeG.dispatches.get('dsp-g1-old').updatedAt, t1 + 10_000, 'updatedAt is never bumped on already-terminal group member')
+
+  // 2) Even if a legacy store already had updatedAt corrupted to a future timestamp on the older row,
+  //    every branch projection still treats the newer delivered dispatch as the branch's current state.
+  await storeG.dispatches.update('dsp-g1-old', (r) => ({ ...r, status: 'interrupted', updatedAt: now + 50_000 }))
+  const projected = listWorkspaceBranches(storeG, wsG, 20).find((row) => row.branchSessionId === 'branch-g1')
+  assert.equal(projected?.status, 'idle', 'listWorkspaceBranches projects completed branch as idle despite corrupted older updatedAt')
+  assert.equal(projected?.task, '续跑已完成任务', 'latest task comes from the newer createdAt dispatch')
+  const tsView = topicSetViewOf(storeG, 'ts-g1', storeG.topicsets.get('ts-g1'))
+  assert.equal(tsView.failed, 0, 'topicSetViewOf does not count completed branch as failed')
+  assert.equal(tsView.idle, 1, 'topicSetViewOf counts completed branch as idle')
+  const detail = getBranchDetail({ store: storeG, ctx: undefined }, cwdG, 'branch-g1')
+  assert.equal(detail?.status, 'idle', 'getBranchDetail returns idle')
+  assert.equal(detail?.failure, undefined, 'getBranchDetail has no failure card')
+  assert.equal(detail?.recentDispatches[0]?.dispatchId, 'dsp-g1-new', 'recentDispatches orders newer createdAt dispatch first')
+  assert.equal(branchHealth(branchLedgerFacts(storeG, 'branch-g1')), 'healthy', 'branchHealth remains healthy for reuse')
+
+  // 3) Missing group relay backfill closes the group without overwriting member status/updatedAt.
+  const storeG2 = {
+    dispatches: table([
+      ['dsp-g2-a', {
+        topicSetId: 'ts-g1', groupId: 'grp-g2', branchSessionId: 'branch-g2a', hubSessionId: 'hub-g1',
+        task: '任务A', startSeq: 0, status: 'failed', turnEndReason: 'error', createdAt: t1, updatedAt: t1 + 5_000,
+      }],
+      ['dsp-g2-b', {
+        topicSetId: 'ts-g1', groupId: 'grp-g2', branchSessionId: 'branch-g2b', hubSessionId: 'hub-g1',
+        task: '任务B', startSeq: 0, status: 'delivered', turnEndReason: 'completed', createdAt: t1, updatedAt: t1 + 6_000,
+      }],
+    ]),
+    outbox: table(),
+    episodes: table(),
+  }
+  await settleInterruptedDispatches({
+    ctx: { agents: { get: () => undefined } },
+    store: storeG2,
+    config: { enabled: true, maxTokensPolicy: 'deliver-partial' },
+    logger,
+  }, { timeoutMs: 0, terminalOnly: true, now })
+  assert.ok(storeG2.outbox.get('dlv-grp-grp-g2'), 'missing group relay is still backfilled when all members are terminal')
+  assert.equal(storeG2.dispatches.get('dsp-g2-a').status, 'failed', 'backfill preserves original failed status')
+  assert.equal(storeG2.dispatches.get('dsp-g2-a').updatedAt, t1 + 5_000, 'backfill does not bump member updatedAt')
+
+  ok('已完成分支不再因并行组巡检反转为「失败待处理」回归（observe 幂等守卫 + createdAt 优先排序自愈）')
+}
+
+// ---- Right-sidebar running branches monitor (listRunningBranches) ----
+{
+  const { listRunningBranches } = await import('../src/panel/sessions.ts')
+  const { workspaceKeyOf } = await import('../src/store.ts')
+  const nowR = Date.now()
+  const cwdA = '/ws/right-sidebar-a'
+  const cwdB = '/ws/right-sidebar-b'
+  const wsA = workspaceKeyOf(cwdA)
+  const wsB = workspaceKeyOf(cwdB)
+  const storeR = {
+    topicsets: table([
+      ['ts-a', {
+        workspaceKey: wsA, title: '主工作区话题', summary: '', keywords: [], status: 'active',
+        members: [
+          { sessionId: 'branch-run-hub1', kind: 'fork', title: '中枢一运行中分支', summary: '', status: 'live', lastActiveAt: nowR - 15_000 },
+          { sessionId: 'branch-run-hub2', kind: 'fork', title: '中枢二运行中分支', summary: '', status: 'live', lastActiveAt: nowR - 20_000 },
+          { sessionId: 'branch-recent-done', kind: 'fork', title: '刚完成分支', summary: '', status: 'idle', lastActiveAt: nowR - 60_000 },
+          { sessionId: 'branch-recent-fail', kind: 'fork', title: '刚失败分支', summary: '', status: 'idle', lastActiveAt: nowR - 90_000 },
+          { sessionId: 'branch-old-done', kind: 'fork', title: '很久前完成分支', summary: '', status: 'idle', lastActiveAt: nowR - 3_600_000 },
+        ],
+        createdAt: nowR - 3_600_000, updatedAt: nowR, lastActiveAt: nowR,
+      }],
+      ['ts-b', {
+        workspaceKey: wsB, title: '另一工作区话题', summary: '', keywords: [], status: 'active',
+        members: [{ sessionId: 'branch-other-ws', kind: 'fork', title: '异工作区分支', summary: '', status: 'live', lastActiveAt: nowR - 10_000 }],
+        createdAt: nowR - 60_000, updatedAt: nowR, lastActiveAt: nowR,
+      }],
+    ]),
+    dispatches: table([
+      ['dsp-r-1', { topicSetId: 'ts-a', branchSessionId: 'branch-run-hub1', hubSessionId: 'hub-1', task: '执行构建', startSeq: 0, status: 'dispatched', createdAt: nowR - 45_000, updatedAt: nowR - 15_000 }],
+      ['dsp-r-2', { topicSetId: 'ts-a', branchSessionId: 'branch-run-hub2', hubSessionId: 'hub-2', task: '运行测试', startSeq: 0, status: 'delivered', turnEndReason: 'completed', createdAt: nowR - 50_000, updatedAt: nowR - 20_000 }],
+      ['dsp-r-3', { topicSetId: 'ts-a', branchSessionId: 'branch-recent-done', hubSessionId: 'hub-1', task: '刚做完的任务', startSeq: 0, status: 'delivered', turnEndReason: 'completed', createdAt: nowR - 120_000, updatedAt: nowR - 60_000 }],
+      ['dsp-r-4', { topicSetId: 'ts-a', branchSessionId: 'branch-recent-fail', hubSessionId: 'hub-1', task: '刚失败的任务', startSeq: 0, status: 'failed', turnEndReason: 'aborted', createdAt: nowR - 130_000, updatedAt: nowR - 90_000 }],
+      ['dsp-r-5', { topicSetId: 'ts-a', branchSessionId: 'branch-old-done', hubSessionId: 'hub-1', task: '旧任务', startSeq: 0, status: 'delivered', turnEndReason: 'completed', createdAt: nowR - 3_700_000, updatedAt: nowR - 3_600_000 }],
+      ['dsp-r-b', { topicSetId: 'ts-b', branchSessionId: 'branch-other-ws', hubSessionId: 'hub-b', task: '异区任务', startSeq: 0, status: 'dispatched', createdAt: nowR - 10_000, updatedAt: nowR - 10_000 }],
+    ]),
+    outbox: table(),
+    episodes: table(),
+    questions: table(),
+    hubs: table(),
+    sessionTitles: table(),
+  }
+  // Host reports branch-run-hub2 as actively running even though its last dispatch was delivered (e.g. direct followup).
+  const fakeCtxR = {
+    agents: {
+      get: (id) => (id === 'branch-run-hub1' || id === 'branch-run-hub2' ? { status: 'running' } : undefined),
+    },
+  }
+  const snap = listRunningBranches({ store: storeR, ctx: fakeCtxR }, cwdA, 'hub-1', 10 * 60_000)
+  assert.deepEqual(snap.hubRunning.map((r) => r.branchSessionId), ['branch-run-hub1'], 'hub scope lists only current hub running branches')
+  assert.deepEqual(snap.workspaceRunning.map((r) => r.branchSessionId).sort(), ['branch-run-hub1', 'branch-run-hub2'], 'workspace scope includes live-running branches across hubs and excludes foreign workspaces')
+  assert.equal(snap.hubRunning[0].startedAt, nowR - 45_000, 'startedAt comes from the open dispatch createdAt')
+  assert.deepEqual(snap.hubRecent.map((r) => r.branchSessionId), ['branch-recent-done', 'branch-recent-fail'], 'recent list captures recently completed & failed branches within window and excludes old ones')
+  assert.deepEqual(snap.hubCompleted.map((r) => r.branchSessionId), ['branch-recent-done', 'branch-old-done'], 'hubCompleted returns ALL completed branches ever dispatched by this hub (not limited to 10-min window)')
+  assert.deepEqual(snap.hubFailed.map((r) => r.branchSessionId), ['branch-recent-fail'], 'hubFailed returns unresolved failed branches for this hub')
+  assert.equal(snap.hubFailed[0].canQuickResume, true, 'aborted cut-off failure supports quick resume')
+  assert.equal(snap.hubRecent[1].status, 'failed')
+  assert.ok(snap.hubRecent[1].failureReason, 'recent failed branch carries failure reason')
+  ok('右侧侧栏 RPC：listRunningBranches 中枢/工作区全量运行中+失败+已完成分栏 + 宿主运行态融合 + 跨工作区隔离')
+}
+
+// ---- Large-ledger boundary: per-branch indexes avoid O(N) full-table scans on repeated getBranchDetail polling ----
+{
+  const { getBranchDetail, listRunningBranches } = await import('../src/panel/sessions.ts')
+  const { workspaceKeyOf } = await import('../src/store.ts')
+  const cwdL = '/ws/large-ledger'
+  const wsL = workspaceKeyOf(cwdL)
+  const nowL = Date.now()
+
+  // Seed 1,500 dispatches across 300 branches (40 dispatches on the target branch),
+  // plus 50 topic sets and 80 questions to exercise all three secondary indexes.
+  const initialDispatches = []
+  for (let i = 0; i < 1500; i += 1) {
+    const branchIdx = i < 40 ? 0 : (1 + (i % 299))
+    const branchId = `branch-big-${branchIdx}`
+    const createdAt = nowL - (1500 - i) * 1000
+    initialDispatches.push([`dsp-big-${i}`, {
+      topicSetId: 'ts-big-0',
+      workspaceKey: wsL,
+      branchSessionId: branchId,
+      hubSessionId: 'hub-big',
+      task: `批量任务 #${i}`,
+      startSeq: 0,
+      status: i === 39 ? 'dispatched' : 'delivered',
+      turnEndReason: i === 39 ? undefined : 'completed',
+      createdAt,
+      updatedAt: createdAt + 500,
+    }])
+  }
+  const initialTopicSets = []
+  for (let i = 0; i < 50; i += 1) {
+    initialTopicSets.push([`ts-big-${i}`, {
+      workspaceKey: wsL,
+      title: `大账本话题集 #${i}`,
+      summary: '',
+      keywords: [],
+      status: 'active',
+      members: i === 0
+        ? [{ sessionId: 'branch-big-0', kind: 'fork', title: '目标高频分支', summary: '', status: 'live', lastActiveAt: nowL }]
+        : [{ sessionId: `branch-big-${i}`, kind: 'fork', title: `其他分支 #${i}`, summary: '', status: 'idle', lastActiveAt: nowL - 1000 }],
+      createdAt: nowL - 3_600_000,
+      updatedAt: nowL,
+      lastActiveAt: nowL,
+    }])
+  }
+  const initialQuestions = []
+  for (let i = 0; i < 80; i += 1) {
+    initialQuestions.push([`q-big-${i}`, {
+      topicSetId: 'ts-big-0',
+      workspaceKey: wsL,
+      branchSessionId: i === 0 ? 'branch-big-0' : `branch-big-${1 + (i % 49)}`,
+      hubSessionId: 'hub-big',
+      title: `问题 #${i}`,
+      question: `需要确认的问题 #${i}`,
+      options: ['A', 'B'],
+      severity: 'high',
+      blocking: true,
+      status: 'open',
+      createdAt: nowL - (80 - i) * 1000,
+    }])
+  }
+
+  function makeCountedTable(seed) {
+    const raw = table(seed)
+    const counter = { entriesCalls: 0 }
+    const wrapped = {
+      get: (k) => raw.get(k),
+      put: (k, v) => raw.put(k, v),
+      update: (k, fn) => raw.update(k, fn),
+      delete: (k) => raw.delete(k),
+      deleteMany: (ks) => raw.deleteMany(ks),
+      entries: () => { counter.entriesCalls += 1; return raw.entries() },
+      get size() { return raw.size },
+    }
+    return { wrapped, counter }
+  }
+
+  const { wrapped: countedDispatches, counter: dispatchCounter } = makeCountedTable(initialDispatches)
+  const { wrapped: countedTopicSets, counter: topicSetCounter } = makeCountedTable(initialTopicSets)
+  const { wrapped: countedQuestions, counter: questionCounter } = makeCountedTable(initialQuestions)
+  const storeL = {
+    topicsets: countedTopicSets,
+    dispatches: countedDispatches,
+    outbox: table(),
+    episodes: table(),
+    questions: countedQuestions,
+    hubs: table(),
+    sessionTitles: table(),
+  }
+
+  // First call builds all three per-branch indexes once (entriesCalls === 1 each).
+  const d1 = getBranchDetail({ store: storeL, ctx: undefined }, cwdL, 'branch-big-0')
+  assert.ok(d1, 'getBranchDetail resolves target branch in large ledger')
+  assert.equal(dispatchCounter.entriesCalls, 1, 'initial getBranchDetail builds per-branch dispatch index in a single pass')
+  assert.equal(topicSetCounter.entriesCalls, 1, 'initial getBranchDetail builds per-branch topicset index in a single pass')
+  assert.equal(questionCounter.entriesCalls, 1, 'initial getBranchDetail builds per-branch question index in a single pass')
+  assert.equal(d1.dispatches, 40, 'dispatch count reflects all 40 dispatches of target branch')
+  assert.equal(d1.recentDispatches.length, 30, 'recentDispatches is bounded at 30 even when branch has 40 dispatches')
+  assert.equal(d1.status, 'working', 'open dispatch projects target branch as working')
+  assert.equal(d1.topicSetTitle, '大账本话题集 #0')
+  assert.deepEqual(d1.openQuestions.map((q) => q.id), ['q-big-0'], 'only target branch open question is returned')
+  // Pruned unused detail fields are absent from the returned contract.
+  for (const pruned of ['task', 'summary', 'decisions', 'files', 'nextSteps']) {
+    assert.equal(Object.prototype.hasOwnProperty.call(d1, pruned), false, 'pruned unused field is omitted from BranchDetailView: ' + pruned)
+  }
+
+  // Repeated polling (including after in-place status update, topic-set rename, and question resolve) performs ZERO full-table scans.
+  await countedDispatches.update('dsp-big-39', (r) => ({ ...r, status: 'delivered', turnEndReason: 'completed', updatedAt: nowL + 1000 }))
+  await countedTopicSets.update('ts-big-0', (r) => ({ ...r, title: '已改名的大账本话题集', updatedAt: nowL + 1500 }))
+  await countedQuestions.update('q-big-0', (r) => ({ ...r, status: 'resolved' }))
+  for (let p = 0; p < 5; p += 1) {
+    const polled = getBranchDetail({ store: storeL, ctx: undefined }, cwdL, 'branch-big-0')
+    assert.equal(polled?.status, 'idle', 'in-place dispatch update is picked up immediately via O(k) get()')
+    assert.equal(polled?.topicSetTitle, '已改名的大账本话题集', 'in-place topicset rename is picked up immediately with 0 rescans')
+    assert.equal(polled?.openQuestions.length, 0, 'in-place question resolve is picked up immediately with 0 rescans')
+  }
+  assert.equal(dispatchCounter.entriesCalls, 1, 'repeated getBranchDetail polls trigger zero additional dispatches.entries() scans')
+  assert.equal(topicSetCounter.entriesCalls, 1, 'repeated getBranchDetail polls & title rename trigger zero additional topicsets.entries() scans')
+  assert.equal(questionCounter.entriesCalls, 1, 'repeated getBranchDetail polls & question resolve trigger zero additional questions.entries() scans')
+
+  // Inserting a new dispatch and a new blocking question invalidates their indexes and shows up in both detail & running snapshot.
+  await countedDispatches.put('dsp-big-new', {
+    topicSetId: 'ts-big-0',
+    workspaceKey: wsL,
+    branchSessionId: 'branch-big-0',
+    hubSessionId: 'hub-big',
+    task: '新增派发任务',
+    startSeq: 0,
+    status: 'dispatched',
+    createdAt: nowL + 5000,
+    updatedAt: nowL + 5000,
+  })
+  await countedQuestions.put('q-big-new', {
+    topicSetId: 'ts-big-0',
+    workspaceKey: wsL,
+    branchSessionId: 'branch-big-0',
+    hubSessionId: 'hub-big',
+    title: '新阻塞提问',
+    question: '请选择方案',
+    options: ['方案一', '方案二'],
+    severity: 'high',
+    blocking: true,
+    status: 'open',
+    createdAt: nowL + 6000,
+  })
+  const dAfterPut = getBranchDetail({ store: storeL, ctx: undefined }, cwdL, 'branch-big-0')
+  assert.equal(dAfterPut?.dispatches, 41, 'new put() invalidates per-branch dispatch index so count increments to 41')
+  assert.equal(dAfterPut?.status, 'working', 'new open dispatch transitions status back to working')
+  assert.equal(dAfterPut?.recentDispatches[0]?.dispatchId, 'dsp-big-new', 'new dispatch appears at head of recentDispatches')
+  assert.deepEqual(dAfterPut?.openQuestions.map((q) => q.id), ['q-big-new'], 'new put() invalidates per-branch question index')
+  assert.equal(dispatchCounter.entriesCalls, 2, 'dispatch index rebuilds once after put()')
+  assert.equal(questionCounter.entriesCalls, 2, 'question index rebuilds once after put()')
+
+  // Snapshot carries updated topicSetTitle + openQuestions / latestQuestionAt so right-sidebar signature reacts to both.
+  const snapL = listRunningBranches({ store: storeL, ctx: undefined }, cwdL, 'hub-big')
+  const snapHit = snapL.hubRunning.find((r) => r.branchSessionId === 'branch-big-0')
+  assert.equal(snapHit?.topicSetTitle, '已改名的大账本话题集', 'snapshot carries renamed topicSetTitle')
+  assert.equal(snapHit?.openQuestions, 1, 'snapshot carries openQuestions count')
+  assert.equal(snapHit?.latestQuestionAt, nowL + 6000, 'snapshot carries latestQuestionAt timestamp')
+
+  // Defensive update() hook: reassigning branchSessionId via update() invalidates the dispatch index.
+  await countedDispatches.update('dsp-big-new', (r) => ({ ...r, branchSessionId: 'branch-big-1' }))
+  const dMovedFrom = getBranchDetail({ store: storeL, ctx: undefined }, cwdL, 'branch-big-0')
+  const dMovedTo = getBranchDetail({ store: storeL, ctx: undefined }, cwdL, 'branch-big-1')
+  assert.equal(dMovedFrom?.dispatches, 40, 'reassigning branchSessionId via update() removes row from old branch')
+  assert.ok(dMovedTo?.recentDispatches.some((r) => r.dispatchId === 'dsp-big-new'), 'reassigned dispatch appears immediately on new branch')
+
+  ok('大账本分支详情轮询边界：dispatches/topicsets/questions 三表 O(k) 索引 + update() 归属变更失效 + 改名/新提问快照签名联动')
 }
 
 console.log(String.fromCharCode(10) + passed + ' checks passed')

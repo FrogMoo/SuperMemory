@@ -2,11 +2,11 @@
 
 DeepSeek Harness（DSH）的跨会话记忆与中枢/分支协同插件：把「结论性事实、话题集、派发归档、固化能力」持久化到存储域，让中枢与分支会话跨会话可续、可追溯、可召回。
 
-- **包名**：`@frogmoo/dsh-supermemory`　**版本**：`1.7.1`（最新 Release，tag `v1.7.1`；首个正式版为 `v1.0.0`，npm 首发 `1.4.1`）　**许可**：MIT（见 [LICENSE](LICENSE)）
-- **宿主要求**：DSH `>=0.2.0 <0.3.0`（见 `package.json` 的 `engines.dsh`）
+- **包名**：`@frogmoo/dsh-supermemory`　**版本**：`1.8.0`（本轮发布；上一发布 `v1.7.1`，首个正式版 `v1.0.0`，npm 首发 `1.4.1`）　**许可**：MIT（见 [LICENSE](LICENSE)）
+- **宿主要求**：DSH `>=0.2.0 <0.4.0`（同时支持 0.2.x / 0.3.x；见 `package.json` 的 `engines.dsh`）
 - **产物形态**：ESM。宿主半边 `lib/supermemory.js`，浏览器半边 `lib/client.js`（DSH 侧边栏/主区面板）
 - **存储**：DSH `storageDomain` 域 `supermemory`（**version 2，兼容 v1，共 19 张表**），表定义集中在 `src/schema.ts`；所有业务表按工作区隔离（`workspaceKey`，决策 D4）
-- **架构与流程图**：完整分层架构、19 表存储模型与 5 张核心业务流程图见 [docs/architecture.md](docs/architecture.md)
+- **架构与流程图**：完整分层架构、19 表存储模型与 6 张核心业务流程图见 [docs/architecture.md](docs/architecture.md)
 
 ## 1. 解决什么问题
 
@@ -25,12 +25,12 @@ DSH 会话默认是「一次性」的：上一次对话得出的结论、派发�
 |---|---|
 | 记忆与检索 | 结论性事实记忆（标题 + 标签 + 正文三层结构）；`memory_recall` 两级检索（L0 噪声清洗 + CJK bigram 词法 + BM25/加权评分 + 集合重排不扩张 + 可选 LLM 精排，R63）；工作区隔离；版本控制（`memories.version` + `memory_versions` 全量历史快照 + `memory_history` 溯源） |
 | 记忆集合 + 条目 | 两级模型：集合（标题/标签/梗概）→ 条目；归属按标题/标签/正文相似度分档（高/中复用、低新建，通用词零权重），有模型时由模型判定；工具、面板、管理台、维护循环统一写入策略 |
-| 话题集与注入治理 | 话题集分组（标题/梗概/标签/分支成员/默认模型）；v1.7.0（D1–D7）落地统一候选规划 `topicset-plan` 与每轮唯一缓存 `topicset-turn`，默认 `candidate-gated`：自动路径永不写 `activeTopicSetId`，显式 `@`/命令/面板激活，连续低相关漂移挂起，提供只读体检 `/memory doctor` |
-| 中枢/分支协同 | `memory_dispatch` 异步派发（单发/并行组 + R63 用途指纹与健康门控自动复用，无次数上限）；分支问题上交 + 中枢统一提问；`memory_resume` 续跑中断任务；relay 按派发记录的 `hubSessionId` 回送；重启对账与分支恢复 |
+| 话题集与注入治理 | 话题集分组（标题/梗概/标签/分支成员/默认模型）；v1.7.0（D1–D7）落地统一候选规划 `topicset-plan` 与每轮唯一缓存 `topicset-turn`，默认 `candidate-gated`：自动路径永不写 `activeTopicSetId`，显式 `@` / `/memory switch` / `memory_topicsets activate` 激活（面板不再提供激活入口），连续低相关漂移挂起，提供只读体检 `/memory doctor` |
+| 中枢/分支协同 | `memory_dispatch` 异步派发（单发/并行组 + R63 用途指纹与健康门控自动复用，无次数上限）；分支问题上交 + 中枢统一提问；`memory_resume` 续跑中断任务（面板支持失败诊断、忽略失败与换模型续跑）；relay 按派发记录的 `hubSessionId` 回送；重启对账与分支恢复 |
 | 会话命名与模型解析 | R59 会话命名独立服务（`src/session-title/`）：`session_titles` 状态机 + 唯一宿主写入口 + 延迟防重入 + 80 UTF-8 字节预算 + 面板重命名/恢复/修复；R61/R62 统一模型解析六档优先级与持久化，杜绝无模型裸会话，支持按路由读取思考强度（`reasoningEffort`） |
 | 过程内再召回 | pre-step 注入卡片与过程内补充卡共享预算池（整条裁剪 + 句界省略 + 去重，R47），避免模型长链路"失忆" |
 | 统一能力 | 一条记录、两个面：知识面 `.dsh/capabilities/<name>.md`（自动维护只刷新事实块，人工散文保留）+ 执行面 `sm_cap_<name>`（默认预演，`writeConfirm` 需 `confirm=true`）；中枢/分支注入 ≤8 条 `[supermemory-相关能力]` 索引卡，正文用 `sm_cap_doc` 加载；内置 `git-sync` 能力；中枢只读、分支执行（R55） |
-| 可视化管理 | DSH 内 6 页签主面板（中枢会话 / 话题集 / 分支会话 / 记忆两级下钻 / 固化能力 / 设置：默认模型 + 动态中枢权限目录）+ 独立 Web 管理台（`/memory ui`，带令牌链接） |
+| 可视化管理 | DSH 内 6 页签主面板（中枢会话 / 话题集 / 分支会话（含分支详情：失败诊断、忽略失败、换模型续跑、未决提问） / 记忆两级下钻 / 固化能力 / 设置：默认模型 + 动态中枢权限目录）+ 独立 Web 管理台（`/memory ui`，带令牌链接） |
 | 维护循环 | 回合末自动抽取事实与需求、任务提案与能力事实块刷新、记忆整理（哈希守卫 + 默认 preview）、标题补正 |
 
 ### 2.1 模型可见工具（`src/tools.ts` + `src/tools/*`，共 15 个）
@@ -99,12 +99,12 @@ DSH 会话默认是「一次性」的：上一次对话得出的结论、派发�
 │   ├── hub-sessions.ts / hub-branches.ts / branch-meta.ts / branch-restore.ts
 │   │                           # 中枢/分支枚举、标签投影与重启恢复
 │   ├── maintenance.ts / extract.ts / requirements.ts / filemap.ts / export.ts / llm-json.ts
-│   ├── client/                 # 浏览器半边：panel-page.tsx + panel/*（主面板）、remote.ts、
+│   ├── client/                 # 浏览器半边：panel-page.tsx + panel/*（主面板，含 branch-detail 分支详情）、remote.ts、
 │   │                           #   index.ts、locales.ts、new-session.tsx、open-dispatch.ts、
 │   │                           #   session-badge.tsx、chat-card.tsx、icon.tsx
 │   └── web/                    # 管理台静态资源：app.js、style.css、index.html
 ├── docs/
-│   ├── architecture.md         # 最新项目架构与 5 张核心流程图（v1.7.1）
+│   ├── architecture.md         # 最新项目架构与 6 张核心流程图（v1.8.0）
 │   ├── session-title.md        # R59 会话命名独立化设计与验收矩阵
 │   ├── topicset-injection-governance-decision.md  # 话题集注入治理 D1–D7 决策文档
 │   ├── topicset-release-readiness.md              # 话题集治理发布就绪与复验记录
@@ -122,7 +122,7 @@ DSH 会话默认是「一次性」的：上一次对话得出的结论、派发�
 │   └── __fixtures__/           # 冒烟 fixtures
 ├── lib/                        # 构建产物（已跟踪）：宿主 supermemory.js + 客户端 client.js + chunks
 ├── _dsh_src/                   # 宿主依赖包快照（供 tsconfig paths 离线解析）
-├── DEV-NOTES.md                # 近期开发与发布记录（R59–v1.7.1；R1–R58 见 docs/archive/）
+├── DEV-NOTES.md                # 近期开发与发布记录（R59 起；R1–R58 见 docs/archive/）
 ├── CHANGELOG.md / INSTALL.md / LICENSE
 ├── .supermemory-export.md      # `/memory export` 导出格式样例
 ├── cordis.patch.yml            # bundle patch
@@ -132,7 +132,7 @@ DSH 会话默认是「一次性」的：上一次对话得出的结论、派发�
 
 ## 4. 开发与构建
 
-环境：Node 22+（产物 target `node22`）、pnpm；运行侧需要 DSH `>=0.2.0 <0.3.0`。
+环境：Node 22+（产物 target `node22`）、pnpm；运行 `pnpm smoke` / `smoke:webui` 需保证 `npm` 在 `PATH` 中（用于 `npm pack --dry-run --json` 校验发布包静态资源）；运行侧需要 DSH `>=0.2.0 <0.4.0`（0.2.x / 0.3.x）。
 
 ```bash
 pnpm install        # 安装依赖
@@ -167,7 +167,7 @@ pnpm smoke:badge    # 侧栏徽标状态机与缓存失效冒烟（7 组）
   `https://github.com/FrogMoo/SuperMemory`。DSH 安装器接受 `kind=git`，会 clone 默认分支并安装；
   **不要填**裸 `FrogMoo/SuperMemory`（会被当成 npm 包名）、Release 页面 URL 或 `.zip` 资产。
 - **npm 包（scoped 名自 1.4.0 起；npm 首发 1.4.1）**：面板里填包名 `@frogmoo/dsh-supermemory`（或带版本
-  `@frogmoo/dsh-supermemory@^1.7.1`）。只有以 **registry 来源**安装时，插件页的「版本 → 重新检查 /
+  `@frogmoo/dsh-supermemory@^1.8.0`，npm 当前最新发布）。只有以 **registry 来源**安装时，插件页的「版本 → 重新检查 /
   可更新到 x」才会出现；Git / 本地目录 / tgz 来源在 DSH 0.2.2 里没有版本检查入口（详见 INSTALL.md）。
   注意：**npm 包名 `@frogmoo/dsh-supermemory` 与 GitHub 仓库名 `FrogMoo/SuperMemory` 是两回事**，
   面板按前者查 registry、按后者走 git。
@@ -220,7 +220,7 @@ pnpm git:sync             # 工作区检查 → fetch → rebase（behind>0 时�
 ## 7. 文档索引
 
 - **架构与设计**：
-  - [docs/architecture.md](docs/architecture.md) —— v1.7.1 总体分层架构、19 表存储模型、子域目录说明与 5 张核心流程图；
+  - [docs/architecture.md](docs/architecture.md) —— v1.8.0 总体分层架构、19 表存储模型、子域目录说明与 6 张核心流程图；
   - [docs/topicset-injection-governance-decision.md](docs/topicset-injection-governance-decision.md) / [docs/topicset-release-readiness.md](docs/topicset-release-readiness.md) —— 话题集注入治理 D1–D7 决策与发布复验；
   - [docs/session-title.md](docs/session-title.md) —— R59 会话命名独立化设计与验收矩阵；
   - [docs/memory-quality-retrieval-branch-lifecycle-plan.md](docs/memory-quality-retrieval-branch-lifecycle-plan.md) / [discussion](docs/memory-quality-retrieval-branch-lifecycle-discussion.md) —— R63 记忆检索去偏与分支用途复用方案；
@@ -229,6 +229,6 @@ pnpm git:sync             # 工作区检查 → fetch → rebase（behind>0 时�
   - [docs/release.md](docs/release.md) —— 发布流程（source-only Release、附注 tag、双推、源码归档校验）；
   - [docs/git-sync.md](docs/git-sync.md) —— git 同步/提交/推送全流程与凭据/安全约定；
 - **专题笔记与开发记录**：
-  - [DEV-NOTES.md](DEV-NOTES.md) —— 近期开发与发布记录（R59–v1.7.1）；历史轮次 R1–R58 归档见 [docs/archive/DEV-NOTES-R1-R58.md](docs/archive/DEV-NOTES-R1-R58.md)；
+  - [DEV-NOTES.md](DEV-NOTES.md) —— 近期开发与发布记录（R59 起）；历史轮次 R1–R58 归档见 [docs/archive/DEV-NOTES-R1-R58.md](docs/archive/DEV-NOTES-R1-R58.md)；
   - [docs/notes/](docs/notes/) —— 分支会话持久化、能力维护、工作区隔离与记忆整理 4 篇专题复盘；
   - [CHANGELOG.md](CHANGELOG.md) —— 版本变更日志。

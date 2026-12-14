@@ -126,7 +126,8 @@ const CUT_OFF_REASON = /abort|branch-died|interrupt|silent|重载|卸载|退出/
 export const DEFAULT_INTERRUPT_AFTER_MS = 900000
 
 /** True when a dispatch was cut off by an interruption (not an honest failure). */
-export function isCutOffDispatch(record: Pick<Dispatch, 'status' | 'turnEndReason'>): boolean {
+export function isCutOffDispatch(record: Pick<Dispatch, 'status' | 'turnEndReason' | 'failureIgnoredAt'>): boolean {
+  if (record.failureIgnoredAt) return false
   if (record.status === 'interrupted') return true
   if (record.status === 'failed') return CUT_OFF_REASON.test(record.turnEndReason ?? '')
   return false

@@ -42,7 +42,7 @@
  */
 import type { Dispatch, TopicSet } from './schema.ts'
 import type { Store } from './store.ts'
-import { isOpenDispatch } from './hub-branches.ts'
+import { compareDispatchesNewestFirst, isOpenDispatch } from './hub-branches.ts'
 
 /** Rule version: bump it when tokenisation/derivation changes (old keys fade). */
 export const PURPOSE_RULE_VERSION = 'r63-v1'
@@ -201,11 +201,11 @@ export function extractFileScope(task: string): string[] {
 }
 
 const KIND_RULES: ReadonlyArray<readonly [string, RegExp]> = [
-  ['verify', /(^|\s)verify|验证|验收/iu],
-  ['fix', /修复|修正|修好|修一下|修|缺陷|故障|报错|错误|bug|regression|回归/iu],
-  ['feature', /实现|新增|添加|支持|开发|功能|feat|implement/iu],
+  ['verify', /(^|\s)verify|验证(?!码)|验收/iu],
+  ['fix', /修复|修正|修好|修一下|修|修改|解决|缺陷|故障|报错|错误|异常|卡死|卡住|失效|bug|regression|回归/iu],
+  ['feature', /实现|新增|添加|增加|支持|开发|功能|补齐|补全|完善|优化|改进|美化|调整|feat|implement/iu],
   ['refactor', /重构|整理|清理|拆分|迁移|refactor/iu],
-  ['review', /评审|审阅|复核|盘点|调研|分析|review/iu],
+  ['review', /评审|审阅|复核|盘点|调研|分析|排查|检查|定位|诊断|查明|查看|review/iu],
   ['release', /发布|打包|版本|上线|release|tag/iu],
   ['docs', /文档|说明|readme|注释|docs?/iu],
   ['test', /测试|用例|冒烟|smoke|单测/iu],
@@ -226,7 +226,7 @@ export function classifyDeliverable(task: string, kind: string): string {
   if (/文档|说明|readme|注释|docs?/iu.test(text)) return 'docs'
   if (/测试|用例|冒烟|smoke|单测/iu.test(text)) return 'tests'
   if (/发布|打包|上线|release|tag/iu.test(text)) return 'release'
-  if (/评审|审阅|复核|盘点|调研|分析|方案/iu.test(text)) return 'analysis'
+  if (/评审|审阅|复核|盘点|调研|分析|方案|排查|检查|定位|诊断|查明/iu.test(text)) return 'analysis'
   if (kind === 'fix' || kind === 'feature' || kind === 'refactor') return 'code'
   return 'unknown'
 }
@@ -278,7 +278,13 @@ export function derivePurpose(input: PurposeInput): PurposeProfile {
   const explicit = String(input.explicit ?? '').replace(/\s+/g, ' ').trim()
   const tokens = tokenize((explicit ? explicit + ' ' : '') + basis + ' ' + title)
   const keyTokens = [...new Set(tokens)].sort().slice(0, 3).join(',')
-  const key = 'p1-' + stableHash([PURPOSE_RULE_VERSION, kind, deliverable, scope.join(','), keyTokens].join('|'))
+  // When the caller explicitly declares a purpose (e.g. memory_dispatch.purpose),
+  // hash that explicit declaration directly so two tasks carrying the same
+  // explicit purpose always share one stable purposeKey regardless of wording
+  // differences in their task bodies.
+  const key = explicit
+    ? 'p1-exp-' + stableHash(explicit.toLowerCase())
+    : 'p1-' + stableHash([PURPOSE_RULE_VERSION, kind, deliverable, scope.join(','), keyTokens].join('|'))
   // Label prefers the topic keyword that actually appears in the task (readable
   // and stable), then the file scope, then the first substantive token.
   const matchedTag = (input.topicTags ?? [])
@@ -324,9 +330,16 @@ export function purposeFromStored(input: {
   const storedKey = String(input.purposeKey ?? '').trim()
   if (!label && !storedKey) return undefined
   const basis = [label, input.fallbackTitle, input.fallbackTask].filter((part) => String(part ?? '').trim()).join(' ')
-  const kind = String(input.purposeKind ?? '').trim() || classifyKind(basis, input.kind)
-  const deliverable = String(input.purposeDeliverable ?? '').trim() || classifyDeliverable(basis, kind)
-  const scope = (input.purposeScope ?? []).map((part) => String(part).toLowerCase()).filter(Boolean).sort()
+  // Self-heal legacy stored rows that recorded 'general'/'unknown' under older
+  // narrower rules: re-classify from the stored label/title/task when generic.
+  const storedKind = String(input.purposeKind ?? '').trim()
+  const kind = storedKind && storedKind !== 'general' ? storedKind : classifyKind(basis, input.kind)
+  const storedDeliverable = String(input.purposeDeliverable ?? '').trim()
+  const deliverable = storedDeliverable && storedDeliverable !== 'unknown'
+    ? storedDeliverable
+    : classifyDeliverable(basis, kind)
+  const storedScope = (input.purposeScope ?? []).map((part) => String(part).toLowerCase()).filter(Boolean).sort()
+  const scope = storedScope.length > 0 ? storedScope : extractFileScope(basis)
   const tokens = tokenize(basis)
   const keyTokens = [...new Set(tokens)].sort().slice(0, 3).join(',')
   const key = storedKey || ('p1-' + stableHash([PURPOSE_RULE_VERSION, kind, deliverable, scope.join(','), keyTokens].join('|')))
@@ -345,6 +358,7 @@ export function purposeFromStored(input: {
 /** Ledger facts of one branch, read from the dispatch table. */
 export interface BranchLedgerRow {
   status: Dispatch['status']
+  failureIgnoredAt?: number
   task: string
   capability: string
   purpose: string
@@ -359,6 +373,8 @@ export interface BranchLedgerFacts {
   openDispatches: number
   latest?: BranchLedgerRow
   lastTerminal?: BranchLedgerRow
+  /** Up to 5 most recent dispatch tasks for this branch (retains multi-turn vocabulary). */
+  recentTasks: string[]
   hubs: string[]
   lastActivityAt: number
 }
@@ -373,17 +389,21 @@ export function branchLedgerFacts(store: Store | undefined, branchSessionId: str
     branchSessionId,
     dispatches: 0,
     openDispatches: 0,
+    recentTasks: [],
     hubs: [],
     lastActivityAt: 0,
   }
   if (!store || !branchSessionId) return facts
-  let latestAt = -1
-  let lastTerminalAt = -1
+  let latestRow: Dispatch | undefined
+  let lastTerminalRow: Dispatch | undefined
+  const matchedRows: Dispatch[] = []
   for (const [, row] of store.dispatches.entries()) {
     if (String(row.branchSessionId ?? '') !== branchSessionId) continue
+    matchedRows.push(row)
     const at = rowAt(row)
     const entry: BranchLedgerRow = {
       status: row.status,
+      ...(row.failureIgnoredAt ? { failureIgnoredAt: row.failureIgnoredAt } : {}),
       task: String(row.task ?? ''),
       capability: String(row.capability ?? ''),
       purpose: String(row.purpose ?? ''),
@@ -395,15 +415,20 @@ export function branchLedgerFacts(store: Store | undefined, branchSessionId: str
     if (isOpenDispatch(row)) facts.openDispatches += 1
     if (entry.hubSessionId && !facts.hubs.includes(entry.hubSessionId)) facts.hubs.push(entry.hubSessionId)
     if (at > facts.lastActivityAt) facts.lastActivityAt = at
-    if (at > latestAt) {
-      latestAt = at
+    if (!latestRow || compareDispatchesNewestFirst(row, latestRow) < 0) {
+      latestRow = row
       facts.latest = entry
     }
-    if (!isOpenDispatch(row) && at > lastTerminalAt) {
-      lastTerminalAt = at
+    if (!isOpenDispatch(row) && (!lastTerminalRow || compareDispatchesNewestFirst(row, lastTerminalRow) < 0)) {
+      lastTerminalRow = row
       facts.lastTerminal = entry
     }
   }
+  matchedRows.sort(compareDispatchesNewestFirst)
+  facts.recentTasks = matchedRows
+    .slice(0, 5)
+    .map((row) => String(row.task ?? '').trim())
+    .filter(Boolean)
   return facts
 }
 
@@ -415,6 +440,7 @@ export function branchHealth(facts: BranchLedgerFacts): BranchHealth {
   const terminal = facts.lastTerminal
   if (!terminal) return 'unknown'
   if (terminal.status === 'delivered') return 'healthy'
+  if ((terminal.status === 'failed' || terminal.status === 'interrupted') && terminal.failureIgnoredAt) return 'healthy'
   if (terminal.status === 'failed') return 'failed'
   if (terminal.status === 'interrupted') return 'interrupted'
   return 'unknown'
@@ -536,29 +562,62 @@ export function topicTokensOf(topicSet: Pick<TopicSet, 'title' | 'keywords'>): s
   return tokenize([String(topicSet.title ?? ''), ...(topicSet.keywords ?? [])].join(' '))
 }
 
-/** Topic similarity: token overlap + literal topic-keyword hits (bounded). */
+function branchVocabulary(candidate: CandidateFacts): string[] {
+  const recent = candidate.ledger.recentTasks?.length
+    ? candidate.ledger.recentTasks
+    : (candidate.ledger.latest?.task ? [candidate.ledger.latest.task] : [])
+  return [
+    ...(candidate.purpose?.tokens ?? []),
+    ...tokenize(recent.join(' ')),
+    ...candidate.outcomeTokens,
+  ]
+}
+
+/**
+ * Topic similarity: task↔branch token overlap combined with topic-set signal
+ * (literal tag hits OR tokenized title/keyword overlap). Auto-created topic
+ * sets start with empty keywords and a full-sentence title; using tokenized
+ * topic overlap keeps sparse metadata from capping similarity below 0.50.
+ */
 export function topicSimilarity(
   task: string,
   taskTokens: readonly string[],
   candidate: CandidateFacts,
   topicSet: Pick<TopicSet, 'title' | 'keywords'>,
+  taskScope: readonly string[] = [],
 ): number {
-  const branchTokens = [
-    ...(candidate.purpose?.tokens ?? []),
-    ...tokenize(candidate.ledger.latest?.task ?? ''),
-    ...candidate.outcomeTokens,
-  ]
-  const overlap = overlapCoefficient(taskTokens, branchTokens)
+  const branchTokens = branchVocabulary(candidate)
+  const rawOverlap = overlapCoefficient(taskTokens, branchTokens)
+  const branchScope = candidate.purpose?.scope ?? []
+  const scopeOverlap = taskScope.length > 0 && branchScope.length > 0
+    ? jaccard(taskScope, branchScope)
+    : 0
+  // Sharing the exact same file/directory scope within the topic set is itself
+  // strong subject evidence (prevents long Chinese task descriptions from
+  // diluting a shared file path below TOPIC_HIGH_THRESHOLD).
+  const overlap = scopeOverlap > 0
+    ? Math.max(rawOverlap, scopeOverlap * 0.6 + rawOverlap * 0.4)
+    : rawOverlap
   const tags = [...(topicSet.keywords ?? []), ...(topicSet.title ? [topicSet.title] : [])]
     .map((tag) => String(tag ?? '').trim())
     .filter((tag) => tag.length >= 2)
   let hits = 0
   for (const tag of tags) if (containsText(task, tag)) hits += 1
   const tagHit = tags.length === 0 ? 0 : Math.min(1, hits / Math.min(2, tags.length))
-  return Math.max(0, Math.min(1, overlap * 0.5 + tagHit * 0.5))
+  const topicTokens = topicTokensOf(topicSet)
+  const topicTokenOverlap = overlapCoefficient(taskTokens, topicTokens)
+  const topicSignal = Math.max(tagHit, topicTokenOverlap)
+  if (tags.length === 0 && topicTokens.length === 0) {
+    return Math.max(0, Math.min(1, overlap))
+  }
+  const combined = Math.max(
+    overlap * 0.65 + topicSignal * 0.35,
+    overlap * 0.5 + tagHit * 0.5,
+  )
+  return Math.max(0, Math.min(1, combined))
 }
 
-const FOLLOW_UP_RE = /(继续|接着|下一步|补做|补充|紧随|然后做|上一次|刚才|同一|后续|再修|再改|再补|接着做|进一步)/iu
+const FOLLOW_UP_RE = /(继续|接着|下一步|补做|补充|紧随|然后做|上一次|上次|刚才|同一|后续|再修|再改|再补|再调|顺便|接着做|进一步|一起修|一并)/iu
 
 /** A new task that explicitly points back at the branch's last task. */
 export function isFollowUpTask(task: string): boolean {
@@ -581,37 +640,47 @@ export function taskContinuity(input: {
   followUp: boolean
 } {
   const branch = input.candidate.purpose
-  const branchTokens = [
-    ...(branch?.tokens ?? []),
-    ...tokenize(input.candidate.ledger.latest?.task ?? ''),
-    ...input.candidate.outcomeTokens,
-  ]
+  const branchTokens = branchVocabulary(input.candidate)
   const overlap = overlapCoefficient(input.taskPurpose.tokens, branchTokens)
-  const purposeMatch = Boolean(branch && branch.key === input.taskPurpose.key)
+  const explicitLabelMatch = Boolean(
+    branch
+    && input.taskPurpose.source === 'explicit'
+    && branch.label.trim().toLowerCase() === input.taskPurpose.label.trim().toLowerCase(),
+  )
+  const purposeMatch = Boolean(branch && (branch.key === input.taskPurpose.key || explicitLabelMatch))
   const newScope = input.taskPurpose.scope
   const oldScope = branch?.scope ?? []
-  let scopeAgreement = 0.5
+  // When neither task cites explicit file paths, scope is neutral-compatible
+  // rather than a conflict; explicit conflicting paths still penalize cleanly.
+  let scopeAgreement = 0.75
   if (newScope.length > 0 && oldScope.length > 0) scopeAgreement = jaccard(newScope, oldScope)
-  else if (newScope.length > 0 || oldScope.length > 0) scopeAgreement = 0.3
-  const newDeliverable = input.taskPurpose.deliverable
-  const oldDeliverable = branch?.deliverable ?? 'unknown'
-  const deliverableMatch = newDeliverable === oldDeliverable && newDeliverable !== 'unknown'
-    ? 1
-    : (newDeliverable === 'unknown' || oldDeliverable === 'unknown' ? 0.5 : 0)
+  else if (newScope.length > 0 || oldScope.length > 0) scopeAgreement = 0.45
   const newKind = input.taskPurpose.kind
   const oldKind = branch?.kind ?? 'general'
+  const newDeliverable = input.taskPurpose.deliverable
+  const oldDeliverable = branch?.deliverable ?? 'unknown'
+  // Same-target investigation -> fix/feature hand-in-hand continuation (when
+  // capability gate already passed): the branch already holds the investigation
+  // context for this exact issue.
+  const investigationToAction = oldKind === 'review'
+    && (newKind === 'fix' || newKind === 'feature')
+    && newDeliverable === 'code'
+    && overlap >= 0.6
+  const deliverableMatch = newDeliverable === oldDeliverable && newDeliverable !== 'unknown'
+    ? 1
+    : (investigationToAction ? 0.8 : (newDeliverable === 'unknown' || oldDeliverable === 'unknown' ? 0.5 : 0))
   const kindMatch = newKind === oldKind && newKind !== 'general'
     ? 1
-    : (newKind === 'general' || oldKind === 'general' ? 0.5 : 0)
+    : (investigationToAction ? 0.8 : (newKind === 'general' || oldKind === 'general' ? 0.5 : 0))
   const followUp = isFollowUpTask(input.task)
-  const score = 0.25 * (purposeMatch ? 1 : 0)
-    + 0.2 * overlap
+  const score = 0.3 * overlap
     + 0.2 * scopeAgreement
-    + 0.1 * deliverableMatch
-    + 0.1 * kindMatch
-    + 0.15 * (followUp ? 1 : 0)
+    + 0.25 * deliverableMatch
+    + 0.2 * kindMatch
+    + 0.1 * (followUp ? 1 : 0)
+    + 0.25 * (purposeMatch ? 1 : 0)
   const directContinuation = purposeMatch
-    || (followUp && scopeAgreement >= 0.99 && deliverableMatch === 1 && kindMatch === 1)
+    || (followUp && scopeAgreement >= 0.75 && deliverableMatch === 1 && kindMatch === 1 && overlap >= 0.35)
   return {
     score: Math.max(0, Math.min(1, score)),
     purposeMatch,
@@ -723,7 +792,7 @@ function rankByScore(left: ScoredCandidate, right: ScoredCandidate): number {
 export function evaluateReuse(input: ReuseInput, candidates: readonly CandidateFacts[]): ReuseDecision {
   const warnings: string[] = []
   const scored: ScoredCandidate[] = candidates.map((facts) => {
-    const topic = topicSimilarity(input.task, input.taskPurpose.tokens, facts, input.topicSet)
+    const topic = topicSimilarity(input.task, input.taskPurpose.tokens, facts, input.topicSet, input.taskPurpose.scope)
     const continuity = taskContinuity({ task: input.task, taskPurpose: input.taskPurpose, candidate: facts })
     const ageDays = facts.lastActiveAt > 0 ? Math.max(0, Math.round((input.now - facts.lastActiveAt) / 86400000)) : -1
     const observedContext = Number(facts.member.lastContextChars) || 0

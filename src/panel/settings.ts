@@ -32,14 +32,21 @@ import type {
 } from './types.ts'
 
 function runtimeHubTools(deps: PanelServiceDeps): HubToolDescriptor[] {
-  const tools = deps.ctx?.tools as unknown as {
+  const ctx = deps.ctx as (PanelServiceDeps['ctx'] & { get?: (name: string) => unknown }) | undefined
+  const tools = (ctx?.tools ?? (typeof ctx?.get === 'function' ? ctx.get('tools') : undefined)) as unknown as {
+    getAll?: (scope?: unknown) => unknown
     definitions?: (scope?: unknown) => unknown
   } | undefined
-  if (!tools || typeof tools.definitions !== 'function') {
-    throw new Error('宿主未暴露 ctx.tools.definitions()')
+  const readList = typeof tools?.getAll === 'function'
+    ? { fn: () => tools.getAll!(), label: 'ctx.tools.getAll()' }
+    : typeof tools?.definitions === 'function'
+      ? { fn: () => tools.definitions!(), label: 'ctx.tools.definitions()' }
+      : undefined
+  if (!readList) {
+    throw new Error('宿主未暴露 ctx.tools.getAll() / ctx.tools.definitions()')
   }
-  const definitions = tools.definitions()
-  if (!Array.isArray(definitions)) throw new Error('ctx.tools.definitions() 未返回数组')
+  const definitions = readList.fn()
+  if (!Array.isArray(definitions)) throw new Error(`${readList.label} 未返回数组`)
   const descriptors: HubToolDescriptor[] = []
   for (const definition of definitions) {
     const record = definition as { name?: unknown; description?: unknown } | undefined
@@ -53,7 +60,7 @@ function runtimeHubTools(deps: PanelServiceDeps): HubToolDescriptor[] {
       ...(declared ? { source: declared } : {}),
     })
   }
-  if (descriptors.length === 0) throw new Error('ctx.tools.definitions() 返回空清单')
+  if (descriptors.length === 0) throw new Error(`${readList.label} 返回空清单`)
   return descriptors
 }
 

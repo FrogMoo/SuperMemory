@@ -10,7 +10,7 @@
  *        「候选生成 → L0 噪声过滤 → 相关性门控 → 分档 → 诊断 → 预算」决策，
  *        但**保留各入口策略差异**：提示卡不切换、派发才建集、medium 才确认。
  *   D2=A 任何自动路径都不改写 `routing.activeTopicSetId`；自动匹配只产出
- *        「归属记录」（decision.ownership），激活只来自显式 @ / 面板 / switch。
+ *        「归属记录」（decision.ownership），激活只来自显式 @ / 管理台 / switch。
  *   D3=A 连续 N 轮（默认 3）低相关后**挂起**激活卡注入与 sticky 派发继承，
  *        历史归属全部保留；显式 @ 重新激活并把 drift 归零。
  *   D4=A 注入侧低相关一律 abstain；派发侧保留 high / medium / none 三档。
@@ -1141,7 +1141,7 @@ export function renderTopicCandidateLines(
     )
     lines.push(`- 『${clipCodepoints(item.title, TOPIC_PLAN_LIMITS.maxTitleChars)}』${summary ? `：${summary}` : ''}`)
   }
-  lines.push('需要切换时：在消息里 @话题集名，或在 SuperMemory 面板中点击激活。')
+  lines.push('需要切换时：在消息里 @话题集名，或执行 /memory switch <话题集名>。')
   return lines
 }
 

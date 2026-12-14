@@ -3,8 +3,49 @@
  * @module supermemory/client/panel/sets-tab
  */
 import { createElement as h, type ReactNode } from 'react'
-import { Button, EmptyState, tagChips } from './primitives.ts'
+import { Button, EmptyState, clickableRowProps, tagChips } from './primitives.ts'
 import type { TopicSetView, TranslateFn } from './types.ts'
+
+function memberStatusBadge(t: TranslateFn, status: string): ReactNode {
+  if (status === 'working') {
+    return h('span', { key: 's', className: 'sm-badge', 'data-tone': 'success' }, t('topic.status.working'))
+  }
+  if (status === 'live') {
+    return h('span', { key: 's', className: 'sm-badge', 'data-tone': 'success' }, t('topic.status.live'))
+  }
+  if (status === 'failed') {
+    return h('span', { key: 's', className: 'sm-badge', 'data-tone': 'danger' }, t('topic.status.failed'))
+  }
+  if (status === 'offline') {
+    return h('span', { key: 's', className: 'sm-badge' }, t('topic.status.offline'))
+  }
+  if (status === 'unknown') {
+    return h('span', { key: 's', className: 'sm-badge' }, t('topic.status.unknown'))
+  }
+  return h('span', { key: 's', className: 'sm-badge' }, t('topic.status.idle'))
+}
+
+function topicStatusBadges(t: TranslateFn, topicSet: TopicSetView): ReactNode[] {
+  const idle = topicSet.idle ?? 0
+  const failed = topicSet.failed ?? 0
+  const offline = topicSet.offline ?? 0
+  return [
+    h('span', { key: 'n', className: 'sm-badge' }, t('sets.sessions', { count: topicSet.sessions })),
+    topicSet.live > 0
+      ? h('span', { key: 'l', className: 'sm-badge', 'data-tone': 'success' }, t('sets.live', { count: topicSet.live }))
+      : null,
+    idle > 0
+      ? h('span', { key: 'i', className: 'sm-badge' }, t('sets.idle', { count: idle }))
+      : null,
+    failed > 0
+      ? h('span', { key: 'f', className: 'sm-badge', 'data-tone': 'danger' }, t('sets.failed', { count: failed }))
+      : null,
+    offline > 0
+      ? h('span', { key: 'o', className: 'sm-badge' }, t('sets.offline', { count: offline }))
+      : null,
+    topicSet.model ? h('span', { key: 'm', className: 'sm-badge' }, topicSet.model) : null,
+  ]
+}
 
 export interface SetsTabProps {
   t: TranslateFn
@@ -12,25 +53,27 @@ export interface SetsTabProps {
   setSetsQuery: (value: string) => void
   filteredSets: TopicSetView[]
   totalSets: number
-  activeTopicSetId?: string
+  onRefresh: () => void
   onOpenTopic: (id: string) => void
-  onActivateTopic: (id: string) => void
 }
 
 export function renderSetsTab(p: SetsTabProps): ReactNode {
   const { t } = p
   return [
-    h('div', { key: 'search', className: 'sm-form' },
+    h('div', { key: 'search', className: 'sm-toolbar' },
       h('input', {
         key: 'input', className: 'sm-input', value: p.setsQuery,
         placeholder: t('sets.search'),
         onChange: (event: { target: { value: string } }) => p.setSetsQuery(event.target.value),
       }),
-      h(Button, { key: 'clear', label: t('sets.clear'), onClick: () => p.setSetsQuery('') }),
+      p.setsQuery ? h(Button, { key: 'clear', label: t('sets.clear'), onClick: () => p.setSetsQuery('') }) : null,
+      h(Button, { key: 'refresh', label: t('hub.refresh'), onClick: p.onRefresh }),
     ),
-    h('div', { key: 'stats', className: 'sm-muted' }, t('sets.stats', {
-      shown: p.filteredSets.length, total: p.totalSets,
-    })),
+    h('div', { key: 'stats', className: 'sm-stats-line' },
+      h('span', { key: 'count' }, t('sets.stats', {
+        shown: p.filteredSets.length, total: p.totalSets,
+      })),
+    ),
     h('div', { key: 'list', className: 'sm-list' },
       p.filteredSets.length === 0
         ? h(EmptyState, { key: 'empty', label: t('sets.empty'), hint: t('sets.empty.hint') })
@@ -39,25 +82,15 @@ export function renderSetsTab(p: SetsTabProps): ReactNode {
               key: topicSet.id, className: 'sm-item', 'data-clickable': 'true',
               onClick: () => p.onOpenTopic(topicSet.id),
             },
-              h('div', { className: 'sm-row' },
-                h('span', { className: 'sm-title' }, topicSet.title),
-                p.activeTopicSetId === topicSet.id ? h('span', { key: 'a', className: 'sm-badge' }, t('hub.active')) : null,
-                h('span', { key: 'n', className: 'sm-badge' }, t('sets.sessions', { count: topicSet.sessions })),
-                topicSet.live > 0 ? h('span', { key: 'l', className: 'sm-badge' }, t('sets.live', { count: topicSet.live })) : null,
-                topicSet.model ? h('span', { key: 'm', className: 'sm-badge' }, topicSet.model) : null,
+              h('div', { key: 'row', className: 'sm-row' },
+                h('span', { key: 'title', className: 'sm-title' }, topicSet.title),
+                ...topicStatusBadges(t, topicSet),
               ),
               tagChips(topicSet.tags),
-              h('div', { className: 'sm-body-text' }, topicSet.summary || t('sets.noBody')),
-              h('div', { className: 'sm-actions' },
+              h('div', { key: 'summary', className: 'sm-body-text' }, topicSet.summary || t('sets.noBody')),
+              h('div', { key: 'actions', className: 'sm-actions' },
                 h(Button, {
-                  key: 'act', label: t('hub.activate'),
-                  onClick: (event: { stopPropagation: () => void }) => {
-                    event.stopPropagation()
-                    p.onActivateTopic(topicSet.id)
-                  },
-                }),
-                h(Button, {
-                  key: 'open', label: t('sets.open'),
+                  key: 'open', size: 'sm', label: t('sets.open'),
                   onClick: (event: { stopPropagation: () => void }) => {
                     event.stopPropagation()
                     p.onOpenTopic(topicSet.id)
@@ -80,8 +113,8 @@ export interface TopicDetailProps {
   summaryTagsDraft?: string[]
   setSummaryTagsDraft: (value: string[]) => void
   onBack: () => void
-  onActivate: (id: string) => void
-  onOpenChat: (sessionId: string) => void
+  onOpenBranch: (branchSessionId: string) => void
+  onSelectHub: (hubSessionId: string) => void
   onSendFollowup: (id: string, text: string) => void
   onSaveSummary: (id: string, summary: string, tags: string[]) => void
 }
@@ -94,38 +127,46 @@ export function renderTopicDetail(p: TopicDetailProps): ReactNode {
   return [
     h(Button, { key: 'back', className: 'sm-back', label: t('topic.back'), onClick: p.onBack }),
     h('div', { key: 'card', className: 'sm-card' },
-      h('h3', null, topicSet.title),
+      h('div', { key: 'head', className: 'sm-card-head' },
+        h('h3', { key: 'title' }, topicSet.title),
+      ),
       tagChips(topicSet.tags),
-      h('div', { className: 'sm-row', style: { marginTop: 6 } },
-        h(Button, {
-          key: 'act', variant: 'primary', label: t('hub.activate'),
-          onClick: () => p.onActivate(topicSet.id),
-        }),
-        h('span', { key: 'n', className: 'sm-badge' }, t('sets.sessions', { count: topicSet.sessions })),
-        topicSet.model ? h('span', { key: 'm', className: 'sm-badge' }, topicSet.model) : null,
+      h('div', { key: 'meta', className: 'sm-row', style: { marginTop: 8 } },
+        ...topicStatusBadges(t, topicSet),
       ),
     ),
     h('div', { key: 'members', className: 'sm-card' },
-      h('h3', null, t('topic.members')),
+      h('div', { key: 'head', className: 'sm-card-head' },
+        h('h3', { key: 'title' }, t('topic.members')),
+        h('span', { key: 'count', className: 'sm-badge' }, String(topicSet.branches.length)),
+      ),
       topicSet.branches.length === 0
         ? h(EmptyState, { label: t('topic.noMembers') })
         : h('div', { className: 'sm-list' },
             topicSet.branches.map((branch) =>
-              h('div', { key: branch.sessionId, className: 'sm-item', 'data-clickable': 'true', onClick: () => p.onOpenChat(branch.sessionId) },
+              h('div', {
+                key: branch.sessionId,
+                className: 'sm-item',
+                // Keyboard-reachable like a real control; inner buttons keep their
+                // own activation (clickableRowProps ignores bubbled events).
+                ...clickableRowProps(() => (branch.kind === 'fork'
+                  ? p.onOpenBranch(branch.sessionId)
+                  : p.onSelectHub(branch.sessionId))),
+              },
                 h('div', { className: 'sm-row' },
                   h('span', { className: 'sm-title' }, branch.title || branch.sessionId.slice(0, 12)),
-                  h('span', { key: 'k', className: 'sm-badge' }, branch.kind === 'fork' ? t('topic.branch') : t('topic.root')),
-                  h('span', { key: 's', className: 'sm-badge' }, branch.status),
+                  h('span', { key: 'k', className: 'sm-badge', 'data-tone': branch.kind === 'fork' ? 'accent' : undefined }, branch.kind === 'fork' ? t('topic.branch') : t('topic.root')),
+                  memberStatusBadge(t, branch.status),
                   branch.kind === 'fork' && branch.topicSetTitle
                     ? h('span', { key: 'own', className: 'sm-badge', title: t('branches.ownSet') }, branch.topicSetTitle)
                     : null,
                   branch.kind === 'fork' && (branch.hubs ?? 0) > 1
-                    ? h('span', { key: 'sh', className: 'sm-badge' }, t('branches.shared', { count: (branch.hubs ?? 1) - 1 }))
+                    ? h('span', { key: 'sh', className: 'sm-badge', 'data-tone': 'accent' }, t('branches.shared', { count: (branch.hubs ?? 1) - 1 }))
                     : null,
                   branch.model ? h('span', { key: 'm', className: 'sm-badge' }, branch.model) : null,
                 ),
-                h('div', { className: 'sm-sub' }, branch.sessionId),
-                branch.task ? h('div', { key: 'task', className: 'sm-sub' }, `任务：${branch.task}`) : null,
+                h('div', { className: 'sm-id-mono' }, branch.sessionId),
+                branch.task ? h('div', { key: 'task', className: 'sm-sub' }, t('topic.taskValue', { value: branch.task })) : null,
                 branch.tags && branch.tags.length > 0 ? tagChips(branch.tags) : null,
               ),
             ),

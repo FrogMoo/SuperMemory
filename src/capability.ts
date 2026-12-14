@@ -117,7 +117,9 @@ export {
 export {
   liveCapabilityToolNames,
   liveCapabilityNames,
+  trackLiveCapability,
   disposeCapabilityTool,
+  callerCwdOf,
   capabilityExecEnv,
   runCapability,
   capabilityToolDescription,
@@ -144,20 +146,112 @@ export {
   type EntryDraftDecision,
 } from './capability/proposals.ts'
 
+interface ScopedCapabilityEntry {
+  rowId: string
+  toolName: string
+  definition: unknown
+  gate: (context: unknown) => boolean
+}
+
+interface ScopedCapabilityRegistryHost {
+  entries: Map<string, ScopedCapabilityEntry>
+  source: {
+    get(name: string, scope?: unknown): unknown
+    getAll(scope?: unknown): readonly unknown[]
+  }
+  includeDisposer?: () => void
+  sync(): void
+}
+
+type IncludeCapableTools = {
+  include?: (registry: { get(name: string, scope?: unknown): unknown; getAll(scope?: unknown): readonly unknown[] }) => () => void
+  register?: (def: unknown, options?: { when?: (context: unknown) => boolean }) => () => void
+}
+
+const scopedCapabilityHosts = new WeakMap<object, ScopedCapabilityRegistryHost>()
+
+function getScopedCapabilityHost(toolsService: IncludeCapableTools & object): ScopedCapabilityRegistryHost {
+  const existing = scopedCapabilityHosts.get(toolsService)
+  if (existing) return existing
+  const entries = new Map<string, ScopedCapabilityEntry>()
+  const visibleFor = (scope: unknown): ScopedCapabilityEntry[] => {
+    const out: ScopedCapabilityEntry[] = []
+    const seenNames = new Set<string>()
+    for (const item of entries.values()) {
+      if (scope !== undefined && !item.gate({ agent: scope })) continue
+      if (seenNames.has(item.toolName)) continue
+      seenNames.add(item.toolName)
+      out.push(item)
+    }
+    return out
+  }
+  const source = {
+    get(name: string, scope?: unknown): unknown {
+      for (const item of entries.values()) {
+        if (item.toolName !== name) continue
+        if (scope !== undefined && !item.gate({ agent: scope })) continue
+        return item.definition
+      }
+      return undefined
+    },
+    getAll(scope?: unknown): readonly unknown[] {
+      return visibleFor(scope).map((item) => item.definition)
+    },
+  }
+  const host: ScopedCapabilityRegistryHost = {
+    entries,
+    source,
+    sync() {
+      if (host.includeDisposer) {
+        try { host.includeDisposer() } catch { /* already disposed */ }
+        host.includeDisposer = undefined
+      }
+      if (entries.size > 0 && typeof toolsService.include === 'function') {
+        host.includeDisposer = toolsService.include(source)
+      }
+    },
+  }
+  scopedCapabilityHosts.set(toolsService, host)
+  return host
+}
+
 /** Register one capability tool; returns its disposer. Replaces a previous handle. */
 export async function registerCapabilityTool(ctx: Context, store: Store, entry: CapabilityRow, workspaceKey?: string): Promise<() => void> {
   const toolName = capabilityToolName(entry.record.name)
-  disposeCapabilityTool(toolName)
+  const effectiveWs = workspaceKey ?? entry.row.workspaceKey
+  disposeCapabilityTool(toolName, entry.id)
   const tools = await loadHostModule('@deepseek-ai/dsh-tools') as typeof Tools
-  const workspaceGate = capabilityWhenGate(entry.record, workspaceKey)
+  const workspaceGate = capabilityWhenGate(entry.record, effectiveWs)
   // R55: two independent conditions — the existing workspace/scope rule, and
   // the role rule that hides the execution face from hub steps.
   const gate = (context: unknown): boolean => capabilityVisibleToCaller(store, context) && workspaceGate(context)
+  const definition = tools.defineTool(capabilityToolDef(store, entry.record, entry.id, effectiveWs) as never)
+  const toolsService = (ctx as unknown as { tools?: IncludeCapableTools }).tools
+  // DSH 0.3.x removed `{ when }` on `tools.register()` and introduced composable
+  // scoped registries via `tools.include({ get, getAll })`. Mount capabilities
+  // through a per-host scoped ToolSource so each Agent only sees capabilities
+  // belonging to its own workspace (and hubs never see `sm_cap_*`).
+  if (toolsService && typeof toolsService.include === 'function') {
+    const host = getScopedCapabilityHost(toolsService)
+    host.entries.set(entry.id, { rowId: entry.id, toolName, definition, gate })
+    host.sync()
+    const disposer = () => {
+      if (host.entries.delete(entry.id)) host.sync()
+    }
+    trackLiveCapability(toolName, disposer, entry.id)
+    return disposer
+  }
+  // DSH 0.2.x fallback (and legacy test mocks): `register(def, { when })`.
+  // The host allows exactly one global registration per tool name, so release a
+  // previous handle for this name (or a legacy name-tracked one) before the new
+  // registration, then track the new handle BY ROW so disable/delete/edit can
+  // release exactly this row's registration.
+  disposeCapabilityTool(toolName)
   const disposer = ctx.tools.register(
-    tools.defineTool(capabilityToolDef(store, entry.record, entry.id, workspaceKey) as never),
+    definition,
     { when: gate },
   )
-  trackLiveCapability(toolName, disposer)
+  trackLiveCapability(toolName, disposer, entry.id)
   return disposer
 }
 
@@ -180,10 +274,11 @@ async function ensureSkillFor(store: Store, entry: CapabilityRow, workspaceKey: 
 async function registerIfExecutable(ctx: Context | undefined, store: Store, entry: CapabilityRow, workspaceKey: string | undefined, deps?: CapabilityDeps): Promise<void> {
   if (!ctx) return
   if (!isExecutable(entry.record)) {
-    disposeCapabilityTool(capabilityToolName(entry.record.name))
+    disposeCapabilityTool(capabilityToolName(entry.record.name), entry.id)
     return
   }
-  const hasRegistry = typeof (ctx as unknown as { tools?: { register?: unknown } }).tools?.register === 'function'
+  const toolsService = (ctx as unknown as { tools?: { register?: unknown; include?: unknown } }).tools
+  const hasRegistry = typeof toolsService?.include === 'function' || typeof toolsService?.register === 'function'
   if (!hasRegistry) return
   try {
     const seam = deps ?? defaultCapabilityDeps()
@@ -271,8 +366,9 @@ export async function setCapabilityEnabled(ctx: Context | undefined, store: Stor
       writeFileSync(next.skillPath, text, 'utf8')
     } catch { /* file edit is best-effort; row status is authoritative */ }
   }
-  if (enabled) await registerIfExecutable(ctx, store, entry, entry.row.workspaceKey)
-  else disposeCapabilityTool(capabilityToolName(entry.record.name))
+  const updated = readCapabilityRow(store.toolMemory.get(id), id) ?? entry
+  if (enabled) await registerIfExecutable(ctx, store, updated, entry.row.workspaceKey)
+  else disposeCapabilityTool(capabilityToolName(entry.record.name), entry.id)
   return { status: 'ok', message: (enabled ? '已启用 ' : '已停用 ') + entry.record.name + '（知识面与执行面已同步）。', name: entry.record.name }
 }
 
@@ -351,7 +447,7 @@ export async function editCapability(
   await store.toolMemory.update(id, () => row)
   let updated = readCapabilityRow(store.toolMemory.get(id), id) as CapabilityRow
   updated = await ensureSkillFor(store, updated, entry.row.workspaceKey, { ...(patch.changelog ? { changelog: patch.changelog } : {}), ...(patch.body ? { draftBody: patch.body } : {}) })
-  if (updated.record.enabled === false || !isExecutable(updated.record)) disposeCapabilityTool(capabilityToolName(updated.record.name))
+  if (updated.record.enabled === false || !isExecutable(updated.record)) disposeCapabilityTool(capabilityToolName(updated.record.name), updated.id)
   else await registerIfExecutable(ctx, store, updated, entry.row.workspaceKey)
   return { status: 'ok', message: '已更新能力 ' + updated.record.name + '（v' + updated.record.version + '）。', id }
 }
@@ -389,7 +485,7 @@ export async function updateCapabilitySkillBody(store: Store, id: string, body: 
 export async function deleteCapability(ctx: Context | undefined, store: Store, id: string): Promise<{ status: 'ok' | 'error'; message: string; archivePath?: string }> {
   const entry = readCapabilityRow(store.toolMemory.get(id), id)
   if (!entry) return { status: 'error', message: '能力不存在。' }
-  disposeCapabilityTool(capabilityToolName(entry.record.name))
+  disposeCapabilityTool(capabilityToolName(entry.record.name), entry.id)
   let archivePath: string | undefined
   if (entry.record.skillPath) {
     if (/\.md$/i.test(entry.record.skillPath)) {
@@ -500,7 +596,7 @@ export async function rebuildCapabilities(
   const seam = deps?.register ?? registerCapabilityTool
   let registered = 0
   for (const entry of capabilityRows(store)) {
-    if (!isExecutable(entry.record)) { disposeCapabilityTool(capabilityToolName(entry.record.name)); continue }
+    if (!isExecutable(entry.record)) { disposeCapabilityTool(capabilityToolName(entry.record.name), entry.id); continue }
     try {
       await seam(ctx, store, entry, entry.row.workspaceKey)
       registered += 1

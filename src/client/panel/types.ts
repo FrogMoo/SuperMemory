@@ -14,8 +14,11 @@ export interface TopicSetView {
   summary: string
   /** Session count (R11): how many sessions this topic set holds. */
   sessions: number
-  /** How many of those sessions are live right now. */
+  /** How many of those sessions are actively running/working right now. */
   live: number
+  idle?: number
+  failed?: number
+  offline?: number
   /** R30 需求③: lifecycle (the hub's 全部话题集 view lists archived sets too). */
   status?: 'active' | 'archived'
   branches: Array<{
@@ -304,7 +307,6 @@ export interface SessionOptions {
 export interface HubState {
   sessionId: string
   workspaceKey: string
-  activeTopicSetId?: string
   topicSets: TopicSetView[]
   memories: MemoryView[]
   counts: { memories: number; requirements: number; episodes: number; dispatches: number; tools: number }
@@ -363,6 +365,114 @@ export interface HubBranchView {
   lastActivityAt: number
   hubs: string[]
   shared: boolean
+  /** R63: explicit human seal — never auto-reused, manual resume still allowed. */
+  sealed?: boolean
+}
+
+export interface BranchFailureDetail {
+  dispatchId: string
+  status: string
+  stage?: string
+  stageLabel?: string
+  category?: string
+  categoryLabel?: string
+  code?: string
+  turnEndReason?: string
+  reason: string
+  /**
+   * Host-synthesized reason key (`branch.failure.reason.<key>`). Unset when the
+   * provider's own message is shown; unknown values fall back to `reason`.
+   */
+  reasonKey?: string
+  /** Interpolation values for `reasonKey` (raw machine tokens only). */
+  reasonParams?: Record<string, string>
+  message?: string
+  provider?: string
+  model?: string
+  retryable: boolean
+  deterministic: boolean
+  occurredAt: number
+  partial?: string
+  canResume: boolean
+  needsModelChange: boolean
+  /**
+   * True when the host classified this failure as an interruption cut-off
+   * (aborted / branch-died / silent). The panel must branch on this flag, not
+   * on the localized turnEndReason text.
+   */
+  cutOff?: boolean
+  /**
+   * Machine keys (`branch.failure.suggestion.*`), never prose. The panel derives
+   * its own localized list from `status` / `cutOff` / `retryable` /
+   * `needsModelChange` / `canResume` and only uses this array as a transport
+   * hint, so an English UI never shows the host's Chinese text.
+   */
+  suggestions: string[]
+}
+
+/** The 7 durable dispatch lifecycle states defined in `src/schema.ts`. */
+export type DispatchStatus =
+  | 'queued'
+  | 'dispatched'
+  | 'observed'
+  | 'summarized'
+  | 'delivered'
+  | 'failed'
+  | 'interrupted'
+
+export interface BranchDispatchSummary {
+  dispatchId: string
+  status: DispatchStatus
+  title?: string
+  task: string
+  createdAt: number
+  updatedAt: number
+  turnEndReason?: string
+  errorCategory?: string
+  errorMessage?: string
+  model?: string
+  capability?: string
+  ignored?: boolean
+}
+
+export interface BranchQuestionSummary {
+  id: string
+  title: string
+  question: string
+  options: string[]
+  severity: string
+  blocking: boolean
+  progress?: string
+  defaultPlan?: string
+  createdAt: number
+}
+
+export interface BranchDetailView {
+  branchSessionId: string
+  title: string
+  titleState?: 'provisional' | 'named' | 'user-locked' | 'deferred' | ''
+  autoTitleAvailable?: boolean
+  tags: string[]
+  status: 'working' | 'idle' | 'failed'
+  online: boolean
+  topicSetId?: string
+  topicSetTitle?: string
+  hubSessionId: string
+  hubs: string[]
+  shared: boolean
+  groupId?: string
+  model?: string
+  capability?: string
+  purpose?: string
+  sealed?: boolean
+  reuseCount?: number
+  dispatches: number
+  openDispatches: number
+  lastActivityAt: number
+  createdAt?: number
+  failure?: BranchFailureDetail
+  openQuestions: BranchQuestionSummary[]
+  recentDispatches: BranchDispatchSummary[]
 }
 
 export interface SessionMessageView {
@@ -386,6 +496,45 @@ export interface MemoryShape {
   tags: string[]
 }
 
+export interface RunningBranchItem {
+  branchSessionId: string
+  title: string
+  tags: string[]
+  task: string
+  status: 'working' | 'idle' | 'failed'
+  liveRunning: boolean
+  openDispatches: number
+  dispatches: number
+  startedAt: number
+  lastActivityAt: number
+  hubSessionId: string
+  hubs: string[]
+  shared: boolean
+  topicSetId?: string
+  topicSetTitle?: string
+  groupId?: string
+  model?: string
+  capability?: string
+  failureReason?: string
+  failureReasonKey?: string
+  failureReasonParams?: Record<string, string>
+  canQuickResume?: boolean
+  openQuestions?: number
+  latestQuestionAt?: number
+}
+
+export interface RunningBranchesSnapshot {
+  hubRunning: RunningBranchItem[]
+  hubFailed?: RunningBranchItem[]
+  hubCompleted?: RunningBranchItem[]
+  hubRecent: RunningBranchItem[]
+  workspaceRunning: RunningBranchItem[]
+  workspaceFailed?: RunningBranchItem[]
+  workspaceCompleted?: RunningBranchItem[]
+  workspaceRecent: RunningBranchItem[]
+  now: number
+}
+
 /** Injected face: host-panel calls plus navigation, built in apply(). */
 export interface PanelApi {
   loadHub(cwd: string, sessionId: string): Promise<HubState>
@@ -406,7 +555,6 @@ export interface PanelApi {
   deleteMemory(cwd: string, id: string): Promise<MutationResult>
   setMemoryStatus(cwd: string, id: string, status: string): Promise<MutationResult>
   createTopicSet(cwd: string, title: string, tags?: string[], summary?: string): Promise<MutationResult>
-  activate(sessionId: string, topicSetId: string): Promise<boolean>
   updateTopicSetSummary(id: string, summary: string, tags?: string[]): Promise<MutationResult>
   createTopicSetSession(cwd: string, ids: string[], options?: SessionOptions, firstMessage?: string): Promise<MutationResult>
   createHubSession(cwd: string, options?: SessionOptions, firstMessage?: string): Promise<MutationResult>
@@ -434,11 +582,27 @@ export interface PanelApi {
   listHubBranches(cwd: string, hubSessionId: string, limit?: number): Promise<HubBranchView[]>
   listAllTopicSets(cwd: string): Promise<TopicSetView[]>
   listAllBranches(cwd: string, topicSetId?: string, limit?: number): Promise<HubBranchView[]>
+  listRunningBranches(cwd: string, hubSessionId?: string, recentWindowMs?: number): Promise<RunningBranchesSnapshot>
+  getBranchDetail(cwd: string, branchSessionId: string): Promise<BranchDetailView | undefined>
+  resumeBranch(
+    cwd: string,
+    branchSessionId: string,
+    options?: { retrySameModel?: boolean; provider?: string; model?: string; reasoningEffort?: string },
+  ): Promise<MutationResult>
+  ignoreBranchFailure(cwd: string, branchSessionId: string): Promise<MutationResult>
   readSessionMessages(sessionId: string, limit?: number): Promise<SessionChatView>
   sendSessionMessage(sessionId: string, text: string): Promise<MutationResult>
   suggestMemoryShape(text: string): Promise<MemoryShape>
   invalidateBadges(sessionId?: string): void
   openSession(sessionId: string): void
+  /**
+   * Unified native DSH conversation opener for branch sessions (shared by the
+   * SuperMemory main panel's 「浏览完整内容」 and the right sidebar): opens the
+   * native DSH `subagentchat` right-sidebar tab when the right sidebar is
+   * mounted, and falls back to `openSession` (native DSH main conversation)
+   * when invoked from the full-screen panel or DSH 0.2.
+   */
+  openNativeBranch(branchSessionId: string): void
   startSession(): void
   loadTopicSets(cwd: string): Promise<TopicSetView[]>
   listAgentPresets(): Promise<AgentPresetView[]>

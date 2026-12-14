@@ -1389,13 +1389,14 @@ async function acquireBranch(
     // R62: a fresh branch has NO recorded selection to fall back on — refuse the
     // dispatch with the actionable reason instead of creating a bare agent.
     if (!agentOptions) throw new ModelUnavailableError(noModelMessage('branch', '创建分支会话'))
+
     const sessionId = newId('branch')
-    const handle = await ctx.agents.create({
+    const handle = await createAgentWithSideOrigin(ctx, {
       sessionId: sessionId as never,
-      meta: { cwd, ...(composition.presetId ? { agentPreset: composition.presetId } : {}) },
+      meta: { cwd, origin: 'side', ...(composition.presetId ? { agentPreset: composition.presetId } : {}) } as never,
       setup: compositionSetup(ctx, composition, logger, capabilities),
       agentOptions: { ...agentOptions },
-    })
+    }, logger, 'branch')
     // R62: persist the route so the branch survives a bare resume later.
     ensureBranchAgent(ctx, store, logger, handle.agent, {
       cwd,
@@ -1569,8 +1570,132 @@ async function acquireBranch(
   return createFresh('new', reason, handoff)
 }
 
+/**
+ * Narrow compatibility predicate: true ONLY when the host explicitly rejected
+ * the `meta.origin` schema field/option (DSH 0.2 hosts that predate
+ * `origin: 'side'`). Never matches unrelated errors that merely contain the
+ * word "origin" (e.g. CORS origin, git origin, origin server, original error).
+ */
+export function isUnsupportedOriginError(error: unknown): boolean {
+  if (!error) return false
+  if (typeof error === 'object') {
+    const record = error as {
+      code?: unknown
+      field?: unknown
+      key?: unknown
+      keys?: unknown
+      issues?: unknown
+    }
+    const code = String(record.code ?? '').toUpperCase()
+    if (code === 'UNSUPPORTED_ORIGIN' || code === 'INVALID_META_ORIGIN') return true
+    if (
+      (code === 'UNRECOGNIZED_KEYS' || code === 'INVALID_META' || code === 'ERR_INVALID_META')
+      && (
+        record.field === 'origin'
+        || record.key === 'origin'
+        || (Array.isArray(record.keys) && record.keys.includes('origin'))
+      )
+    ) {
+      return true
+    }
+    if (Array.isArray(record.issues)) {
+      for (const issue of record.issues) {
+        if (!issue || typeof issue !== 'object') continue
+        const item = issue as { code?: unknown; keys?: unknown; path?: unknown }
+        if (item.code === 'unrecognized_keys' && Array.isArray(item.keys) && item.keys.includes('origin')) {
+          return true
+        }
+        if (
+          Array.isArray(item.path)
+          && item.path[item.path.length - 1] === 'origin'
+          && (item.code === 'invalid_type' || item.code === 'invalid_enum_value' || item.code === 'invalid_literal' || item.code === 'unrecognized_keys')
+        ) {
+          return true
+        }
+      }
+    }
+  }
+  const msg = error instanceof Error ? error.message : String(error)
+  return (
+    /unrecognized\s+key(?:s)?\b[^.\n]*['"`]?origin['"`]?/i.test(msg)
+    || /unknown\s+(?:meta\s+)?(?:key|field|property|option|parameter)\s*[:=]?\s*['"`]?origin['"`]?/i.test(msg)
+    || /unexpected\s+(?:meta\s+)?(?:key|field|property|option)\s*[:=]?\s*['"`]?origin['"`]?/i.test(msg)
+    || /unsupported\s+(?:session\s+|meta\s+)?(?:key|field|property|option)?\s*['"`]?(?:meta\.)?origin['"`]?/i.test(msg)
+    || /['"`](?:meta\.)?origin['"`]\s+(?:is\s+)?(?:not\s+(?:supported|allowed|recognized|valid)|unsupported|unknown|unexpected)/i.test(msg)
+    || /invalid\s+(?:meta\.)?origin\b/i.test(msg)
+  )
+}
+
+/**
+ * Best-effort check for whether `sessionId` was already created in memory or
+ * persistence before a failed `ctx.agents.create` threw, so a compatibility
+ * retry never creates a duplicate session.
+ */
+async function sessionAlreadyExists(ctx: Context, sessionId: string): Promise<boolean> {
+  try {
+    if (ctx.agents?.get?.(sessionId as never)) return true
+  } catch { /* ignore */ }
+  try {
+    const sessions = (ctx as unknown as { sessions?: { get?: (id: string) => unknown } }).sessions
+    if (sessions?.get?.(sessionId)) return true
+  } catch { /* ignore */ }
+  const persistence = (ctx as unknown as {
+    sessionPersistence?: {
+      stat?(id: string): Promise<unknown>
+      open?(id: string, access: 'read'): Promise<{ close(): Promise<void> }>
+    }
+  }).sessionPersistence
+  if (!persistence) return false
+  if (typeof persistence.stat === 'function') {
+    try {
+      return Boolean(await persistence.stat(sessionId))
+    } catch {
+      return false
+    }
+  }
+  if (typeof persistence.open === 'function') {
+    try {
+      const h = await persistence.open(sessionId, 'read')
+      try { await h.close() } catch { /* ignore */ }
+      return true
+    } catch {
+      return false
+    }
+  }
+  return false
+}
+
+/**
+ * Call `ctx.agents.create` with `meta.origin = 'side'`, retrying ONCE without
+ * `origin` ONLY when the host specifically rejects the `origin` meta field AND
+ * the session was not already partially created.
+ */
+export async function createAgentWithSideOrigin(
+  ctx: Context,
+  createOptions: Parameters<typeof ctx.agents.create>[0],
+  logger: { warn: (msg: string) => void },
+  kind: 'branch' | 'fork',
+): Promise<Awaited<ReturnType<typeof ctx.agents.create>>> {
+  try {
+    return await ctx.agents.create(createOptions)
+  } catch (error) {
+    const meta = (createOptions as { meta?: Record<string, unknown> }).meta
+    const sessionId = String((createOptions as { sessionId?: unknown }).sessionId ?? '')
+    if (!meta || !('origin' in meta) || !isUnsupportedOriginError(error)) {
+      throw error
+    }
+    if (sessionId && await sessionAlreadyExists(ctx, sessionId)) {
+      logger.warn(`supermemory: ${kind} ${sessionId} already exists after origin error; skipping duplicate create retry`)
+      throw error
+    }
+    logger.warn(`supermemory: host rejected meta.origin for ${kind} ${sessionId || '(new)'}; retrying without origin (${String(error).slice(0, 160)})`)
+    const { origin: _dropped, ...restMeta } = meta
+    return await ctx.agents.create({ ...createOptions, meta: restMeta } as never)
+  }
+}
+
 /** Fork a seeded child from the parent's last completed-turn prefix (§1.3). */
-async function forkFromParent(
+export async function forkFromParent(
   ctx: Context,
   store: Store,
   parentSessionId: string,
@@ -1602,19 +1727,21 @@ async function forkFromParent(
     const { events } = await handle.read(0, cut)
     await handle.close()
     const sessionId = newId('fork')
-    const created = await ctx.agents.create({
+    const forkMeta = {
+      cwd,
+      origin: 'side' as const,
+      isSeeded: true,
+      parentSession: parentSessionId as never,
+      ...(composition.presetId ? { agentPreset: composition.presetId } : {}),
+    }
+    const created = await createAgentWithSideOrigin(ctx, {
       sessionId: sessionId as never,
       seed: events as never,
       inheritedEventCount: cut as never,
-      meta: {
-        cwd,
-        isSeeded: true,
-        parentSession: parentSessionId as never,
-        ...(composition.presetId ? { agentPreset: composition.presetId } : {}),
-      },
+      meta: forkMeta as never,
       setup: compositionSetup(ctx, composition, logger, capabilities),
       ...(route ? { agentOptions: { ...route } } : {}),
-    })
+    }, logger, 'fork')
     // R62: keep a route the seed already recorded; otherwise persist the resolved
     // one. No route at all → the caller falls back to a fresh branch, which then
     // refuses with the actionable message (never a bare agent).
@@ -1635,7 +1762,7 @@ async function forkFromParent(
     branchHandles.set(sessionId, branch)
     return { sessionId, handle: branch }
   } catch (error) {
-    logger.warn(`supermemory: fork from ${parentSessionId} failed: ${String(error).slice(0, 200)}`)
+    logger.warn(`supermemory: fork from ${parentSessionId} failed (non-compatibility error; degrading to fresh branch): ${String(error).slice(0, 200)}`)
     return undefined
   }
 }

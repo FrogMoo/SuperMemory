@@ -8,9 +8,9 @@
 import assert from 'node:assert/strict'
 import http from 'node:http'
 import { spawnSync } from 'node:child_process'
-import { cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync, existsSync } from 'node:fs'
+import { accessSync, constants as fsConstants, cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync, existsSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { dirname, join, resolve } from 'node:path'
+import { delimiter, dirname, join, resolve } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 
 // src/panel.ts 用了 TypeScript 参数属性，Node 的 strip-only 模式会拒绝——整体
@@ -172,14 +172,81 @@ ok('app.js / style.css served from src/web')
 
   // Authoritative npm view: --dry-run lists exactly what the registry tarball
   // would contain (no build, no network, no artifact written; package.json has
-  // no prepack/prepare hook).
-  // A single command string (not an args array) with the shell keeps Windows
-  // .cmd resolution working without Node's DEP0190 args+shell warning.
-  const packedRun = spawnSync('npm pack --dry-run --json', {
-    cwd: repoRoot, encoding: 'utf8', shell: true, timeout: 120000,
-  })
-  assert.equal(packedRun.status, 0, 'npm pack --dry-run must succeed: ' + String(packedRun.stderr || packedRun.error || '').slice(0, 300))
-  const packText = String(packedRun.stdout || '')
+  // no prepack/prepare hook). Requires `npm` on PATH (documented in README.md
+  // and INSTALL.md; fails with a clear diagnostic when npm is unavailable).
+  //
+  // Missing-binary detection NEVER depends on localized shell stderr text
+  // (e.g. cp936 Chinese cmd.exe output decoded as UTF-8): we probe PATH +
+  // shell:false `ENOENT` directly before running `npm pack --dry-run --json`.
+  function findExecutableOnPath(binName) {
+    const raw = String(binName ?? '').trim()
+    if (!raw) return null
+    const exts = process.platform === 'win32'
+      ? (process.env.PATHEXT || '.COM;.EXE;.BAT;.CMD').split(';').filter(Boolean)
+      : ['']
+    if (raw.includes('/') || raw.includes('\\')) {
+      for (const ext of exts) {
+        const candidate = ext && !raw.toLowerCase().endsWith(ext.toLowerCase()) ? raw + ext : raw
+        try { accessSync(candidate, fsConstants.X_OK); return candidate } catch { /* next */ }
+      }
+      return null
+    }
+    const pathEnv = process.env.PATH || process.env.Path || ''
+    for (const dir of pathEnv.split(delimiter).filter(Boolean)) {
+      for (const ext of exts) {
+        const candidate = join(dir, ext && !raw.toLowerCase().endsWith(ext.toLowerCase()) ? raw + ext : raw)
+        try { accessSync(candidate, fsConstants.X_OK); return candidate } catch { /* next */ }
+      }
+    }
+    return null
+  }
+
+  function runNpmPackDryRun(binName, cwd) {
+    const missingMsg = (detail) =>
+      'webui-smoke requires `npm` on PATH to verify `npm pack --dry-run --json` (install Node.js/npm or add npm to PATH)'
+      + (detail ? ': ' + detail : '')
+    const resolved = findExecutableOnPath(binName)
+    if (!resolved) {
+      return { ok: false, missingBin: true, message: missingMsg(`command not found: ${binName}`) }
+    }
+    // On POSIX (and direct non-batch binaries on Windows), verify shell:false
+    // invocation does not fail with ENOENT before shelling out for `.cmd`.
+    const isWinBatch = process.platform === 'win32' && /\.(cmd|bat)$/i.test(resolved)
+    if (!isWinBatch) {
+      const versionProbe = spawnSync(resolved, ['--version'], {
+        cwd, encoding: 'utf8', shell: false, timeout: 30000,
+      })
+      if (versionProbe.error?.code === 'ENOENT') {
+        return { ok: false, missingBin: true, message: missingMsg(String(versionProbe.error)) }
+      }
+    }
+    // A single command string (not an args array) with the shell keeps Windows
+    // .cmd resolution working without Node's DEP0190 args+shell warning.
+    const run = spawnSync(`${binName} pack --dry-run --json`, {
+      cwd, encoding: 'utf8', shell: true, timeout: 120000,
+    })
+    const errText = String(run.stderr || run.error || '')
+    if (run.error?.code === 'ENOENT') {
+      return { ok: false, missingBin: true, message: missingMsg(errText.slice(0, 240)) }
+    }
+    if (run.status !== 0) {
+      return {
+        ok: false,
+        missingBin: false,
+        message: 'npm pack --dry-run must succeed: ' + errText.slice(0, 300),
+      }
+    }
+    return { ok: true, missingBin: false, stdout: String(run.stdout || '') }
+  }
+  const missingNpmProbe = runNpmPackDryRun('__supermemory_nonexistent_npm_bin__', repoRoot)
+  assert.equal(missingNpmProbe.ok, false, 'missing npm probe must fail explicitly rather than silently pass')
+  assert.equal(missingNpmProbe.missingBin, true, 'missing npm probe must classify as missing binary regardless of OS locale')
+  assert.match(missingNpmProbe.message, /requires `npm` on PATH/, 'missing npm error message must instruct the caller clearly')
+  ok('missing-npm branch fails explicitly via locale-independent PATH/ENOENT probe')
+
+  const packedRun = runNpmPackDryRun('npm', repoRoot)
+  assert.equal(packedRun.ok, true, packedRun.message)
+  const packText = packedRun.stdout
   const packed = JSON.parse(packText.slice(packText.indexOf('['), packText.lastIndexOf(']') + 1))
   const packedPaths = new Set((packed[0]?.files ?? []).map((file) => file.path))
   for (const rel of ['src/web/index.html', 'src/web/app.js', 'src/web/style.css']) {

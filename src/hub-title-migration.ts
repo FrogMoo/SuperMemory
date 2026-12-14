@@ -519,6 +519,7 @@ export async function migrateHubSessionTitles(
       branchCandidates.push(sessionId)
       continue
     }
+    if (header.origin === 'side') continue
     if (header.parentSession) continue
     hubCandidates.push({ sessionId, workspaceKey: workspaceKeyOf(header.cwd) })
   }

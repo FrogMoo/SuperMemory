@@ -19,29 +19,54 @@
  * @module supermemory/model-errors
  */
 
-/** Error families this plugin distinguishes. */
-export type BranchErrorCategory =
-  | 'quota'
-  | 'billing'
-  | 'auth'
-  | 'model-route'
-  | 'context'
-  | 'rate-limit'
-  | 'timeout'
-  | 'network'
-  | 'server'
-  | 'aborted'
-  | 'max-tokens'
-  | 'unknown'
+/** Error families this plugin distinguishes (finite: the panel localizes them). */
+export const BRANCH_ERROR_CATEGORIES = [
+  'quota',
+  'billing',
+  'auth',
+  'model-route',
+  'context',
+  'rate-limit',
+  'timeout',
+  'network',
+  'server',
+  'aborted',
+  'max-tokens',
+  'unknown',
+] as const
 
-/** Where the failure happened. */
-export type BranchErrorStage =
-  | 'branch-acquire'
-  | 'branch-wake'
-  | 'branch-turn'
-  | 'group-member'
-  | 'group-blocked'
-  | (string & {})
+export type BranchErrorCategory = (typeof BRANCH_ERROR_CATEGORIES)[number]
+
+/** Where the failure happened (the five known stages are finite; custom strings pass through). */
+export const BRANCH_ERROR_STAGES = [
+  'branch-acquire',
+  'branch-wake',
+  'branch-turn',
+  'group-member',
+  'group-blocked',
+] as const
+
+export type BranchErrorStage = (typeof BRANCH_ERROR_STAGES)[number] | (string & {})
+
+/**
+ * Stable keys for a host-SYNTHESIZED failure reason (when the provider shipped no
+ * message). The panel localizes `branch.failure.reason.<key>`; client code never
+ * regex-guesses the host prose, and an unknown key falls back to `reason`.
+ */
+export const BRANCH_FAILURE_REASON_KEYS = [
+  'resumeWakeFailed',
+  'aborted',
+  'silent',
+  'branchDied',
+  'maxTokens',
+  'branchError',
+  'interrupted',
+  'interruptedNoReason',
+  'failed',
+  'failedNoReason',
+] as const
+
+export type BranchFailureReasonKey = (typeof BRANCH_FAILURE_REASON_KEYS)[number]
 
 /** The model route used by the failed turn. */
 export interface BranchRoute {

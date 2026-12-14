@@ -420,7 +420,7 @@ export async function listHubSessions(
     // A subagent child or an ordinary fork is never a hub: `parentSession` is
     // the direct creator and `origin` the product classification.
     if (header.parentSession) continue
-    if (header.origin === 'subagent') continue
+    if (header.origin === 'subagent' || header.origin === 'side') continue
     // A plugin-minted branch id is never a hub, whether or not it ever joined a
     // topic set (a dispatch without a set has no member row to catch it).
     if (isPluginBranchId(sessionId)) continue

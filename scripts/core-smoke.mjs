@@ -1244,16 +1244,21 @@ passed += await runMemoryOrganizeChecks({ ok, now })
   assert.ok(pageSrc.includes('const branchesView: ReactNode'), 'R44②: the branches view is defined')
   // 关键字搜索 + 话题集筛选都在本地做，listAllBranches 仍是数据来源。
   assert.ok(pageSrc.includes('setBranchQuery'), 'R44②: the keyword search state exists')
-  assert.ok(pageSrc.includes('api.listAllBranches(cwd)'), 'R44②: the data still comes from the host listAllBranches')
-  // 点击沿用现有分支行交互（openChat）。
-  assert.ok(/branchesView[\s\S]*openChat\(row\.branchSessionId\)/.test(pageSrc),
-    'R44②: a branch row click reuses the existing openChat interaction')
+  // R63: the call now passes the explicit window (BRANCH_LIST_WINDOW) so the
+  // stats line can say "loaded N" instead of pretending to be the workspace total.
+  assert.ok(pageSrc.includes('api.listAllBranches(cwd, undefined, BRANCH_LIST_WINDOW)'),
+    'R44②/R63: the data still comes from the host listAllBranches, with the explicit branch window')
+  // 点击进入分支详情页，完整会话内容在详情页通过「浏览完整内容」走统一的原生 DSH 会话打开路径。
+  assert.ok(/branchesView[\s\S]*openBranchDetail\(row\.branchSessionId/.test(pageSrc),
+    'R44②: a branch row click opens the branch detail view')
+  assert.ok(/branchDetailView[\s\S]*onBrowseFull:[\s\S]*api\.openNativeBranch/.test(pageSrc),
+    'branch detail exposes browse-full button into unified api.openNativeBranch')
 
-  // ③ 「增加记忆」的 i18n 文案一并清理（中英对称，不残留死键）。
+  // ③ 「增加记忆」与已删除的「激活」按钮 i18n 文案一并清理（中英对称，不残留死键）。
   //    注意：三个 .placeholder 不在此列——记忆编辑器与能力编辑表单仍在用它们
   //    （R44 曾把它们当死键删掉，导致输入框显示 raw key；见下方 i18n 完整性回归）。
   for (const key of ['memory.new', 'memory.add', 'memory.shape.hint', 'memory.shape.auto',
-    'hub.allSets', 'hub.allSets.hint', 'hub.allSets.new']) {
+    'hub.allSets', 'hub.allSets.hint', 'hub.allSets.new', 'hub.activate', 'hub.active', 'hub.none']) {
     assert.equal(zh[key], undefined, 'zh drops the removed key: ' + key)
     assert.equal(en[key], undefined, 'en drops the removed key: ' + key)
   }
@@ -1270,15 +1275,19 @@ passed += await runMemoryOrganizeChecks({ ok, now })
     'R44④: tab order is 中枢会话 | 话题集 | 分支会话 | 记忆 | (固化能力) | 设置')
 
   // 新键中英齐全（缺键会让标签显示成 raw key）。
-  for (const key of ['tab.branches', 'branches.search', 'branches.stats', 'hub.allBranches',
+  for (const key of ['tab.branches', 'branches.search', 'branches.stats',
     'hub.allBranches.filter', 'hub.allBranches.allSets', 'hub.allBranches.empty', 'hub.allBranches.hint']) {
     assert.equal(typeof zh[key], 'string', 'zh keeps the branches-tab key: ' + key)
     assert.equal(typeof en[key], 'string', 'en keeps the branches-tab key: ' + key)
   }
   assert.equal(zh['tab.branches'], '分支会话')
   assert.equal(en['tab.branches'], 'Branches')
-  assert.equal(zh['branches.stats'], '显示 {shown} / {total} 个分支会话')
-  assert.equal(en['branches.stats'], 'Showing {shown} of {total} branch sessions')
+  // R63: the line reports the LOADED window, never a workspace total it did not
+  // read (the old {total} wording claimed the whole ledger while the API caps rows).
+  assert.equal(zh['branches.stats'], '显示 {shown} / 当前加载 {loaded} 个分支会话')
+  assert.equal(en['branches.stats'], 'Showing {shown} of {loaded} loaded branch sessions')
+  assert.equal(typeof zh['branches.stats.capped'], 'string')
+  assert.equal(typeof en['branches.stats.capped'], 'string')
   ok('R44-1 面板页签结构：中枢页签去掉两张管理卡 + 新增「分支会话」页签（跨话题集/筛选/搜索/沿用行交互）+ 记忆页签去掉增加入口（i18n 同步清理）+ 页签顺序断言')
 }
 
@@ -1311,6 +1320,21 @@ passed += await runMemoryOrganizeChecks({ ok, now })
   }
   assert.deepEqual(Object.keys(zh).sort(), Object.keys(en).sort(),
     'zh/en dictionaries stay key-symmetric (a one-sided key renders as a raw key)')
+  // v1.8.0: finite host enums are localized through DYNAMIC keys (t(`…${key}`)),
+  // which the literal scan above cannot see. Assert every finite enum member has
+  // zh+en copy and that English never carries the host's Chinese label.
+  const { BRANCH_ERROR_CATEGORIES, BRANCH_ERROR_STAGES, BRANCH_FAILURE_REASON_KEYS } = await import('../src/model-errors.ts')
+  const machineKeys = [
+    ...BRANCH_ERROR_CATEGORIES.map((key) => 'branch.failure.category.' + key),
+    ...BRANCH_ERROR_STAGES.map((key) => 'branch.failure.stage.' + key),
+    ...BRANCH_FAILURE_REASON_KEYS.map((key) => 'branch.failure.reason.' + key),
+  ]
+  for (const key of machineKeys) {
+    assert.equal(typeof zh[key], 'string', 'zh defines the machine-keyed failure label: ' + key)
+    assert.equal(typeof en[key], 'string', 'en defines the machine-keyed failure label: ' + key)
+    assert.ok(zh[key].trim() !== '' && en[key].trim() !== '', 'machine-keyed label has copy in both languages: ' + key)
+    assert.ok(!/[\u4e00-\u9fa5]/.test(en[key]), 'the English label carries no Chinese text: ' + key)
+  }
 
   // 记忆编辑器 / 能力编辑表单共用的三个 placeholder：R44 曾误删，必须存在且可读。
   for (const key of ['memory.title.placeholder', 'memory.tags.placeholder', 'memory.new.placeholder']) {
@@ -1319,7 +1343,48 @@ passed += await runMemoryOrganizeChecks({ ok, now })
     assert.notEqual(zh[key], key, 'zh placeholder is copy, not the raw key: ' + key)
     assert.notEqual(en[key], key, 'en placeholder is copy, not the raw key: ' + key)
   }
-  ok('i18n 完整性：面板字面量 t() 键在中英字典齐全、非空、键集对称；记忆/能力编辑器三个 placeholder 已补齐')
+  // 反向可达性校验：zh/en 字典里定义的每个键都必须从真实的 i18n 消费点可达
+  // （t(...) 调用表达式、已确认被 t() 消费的键值映射函数，或动态键族白名单），
+  // 避免仅靠“任意引号字面量”漏过残留死键。
+  const stripComments = (src) => src.replace(/\/\*[\s\S]*?\*\//g, '').replace(/(^|[^:\\])\/\/.*$/gm, '$1')
+  const nonLocaleFiles = files.filter((file) => !file.endsWith('locales.ts'))
+  const allClientCode = nonLocaleFiles.map((file) => stripComments(readFileSync(file, 'utf8'))).join('\n')
+  const consumedKeys = new Set()
+  // 1) Direct/ternary t(...) calls: e.g. t('foo'), t('foo', params), t(cond ? 'a' : 'b').
+  for (const match of allClientCode.matchAll(/\bt\(\s*([^;)\n]{1,200})/g)) {
+    for (const lit of match[1].matchAll(/['"]([a-zA-Z0-9_.-]+)['"]/g)) {
+      consumedKeys.add(lit[1])
+    }
+  }
+  // 2) Verified helper mapping: branchStatusKey(...) must itself be passed to t(...).
+  assert.ok(/\bt\(\s*branchStatusKey\(/.test(allClientCode),
+    'branchStatusKey() must be consumed via t(branchStatusKey(...))')
+  const { branchStatusKey } = await import('../src/client/panel/row-helpers.ts')
+  for (const st of ['working', 'live', 'idle', 'failed', 'offline', 'unknown']) {
+    consumedKeys.add(branchStatusKey(st))
+  }
+  // 3) Verified dynamic key families: each prefix must be referenced inside a t(...) call or helper consumed by t(...).
+  const dynamicKeyFamilies = [
+    { prefix: 'branch.failure.stage.', consumer: /\bt\(\s*`branch\.failure\.stage\.|failureStageText/ },
+    { prefix: 'branch.failure.category.', consumer: /\bt\(\s*`branch\.failure\.category\.|failureCategoryText/ },
+    { prefix: 'branch.failure.reason.', consumer: /\bt\(\s*`branch\.failure\.reason\.|failureReasonText/ },
+    { prefix: 'branch.failure.suggestion.', consumer: /\bt\(\s*`branch\.failure\.suggestion\./ },
+    { prefix: 'memory.layout.', consumer: /\bt\(\s*`memory\.layout\./ },
+    { prefix: 'memory.history.', consumer: /\bt\(\s*`memory\.history\./ },
+    { prefix: 'tool.filter.', consumer: /\bt\(\s*`tool\.filter\./ },
+    { prefix: 'chat.card.kind.', consumer: /\bt\(\s*'chat\.card\.kind\.'\s*\+/ },
+  ]
+  for (const { prefix, consumer } of dynamicKeyFamilies) {
+    assert.ok(allClientCode.includes(prefix) && consumer.test(allClientCode),
+      'dynamic i18n key-family prefix must be actively consumed by t() in src/client: ' + prefix)
+  }
+  const unreachableKeys = Object.keys(zh).filter(
+    (key) => !consumedKeys.has(key) && !dynamicKeyFamilies.some(({ prefix }) => key.startsWith(prefix)),
+  )
+  assert.deepEqual(unreachableKeys, [],
+    'every locale key in src/client/locales.ts must be reachable from a real t() consumption site (remove dead keys): ' + unreachableKeys.join(', '))
+
+  ok('i18n 完整性：面板字面量 t() 键在中英字典齐全、非空、键集对称、消费点反向可达无死键；记忆/能力编辑器三个 placeholder 已补齐')
 }
 
 // ---- R58: Release is source-only (GitHub-generated archives, no custom assets) ----
@@ -1588,5 +1653,75 @@ ok('R58-1 发布策略：默认 source-only（无资产上传）+ --with-assets 
   ok('R47-7 源守卫：prestep / inrequest / tools / questions / resume / panel / commands / 合并预览 / 管理台 / relay 全走共享裁剪')
 }
 
+// ---- R63-2 提示口径：切换只走显式 @ / /memory switch / memory_topicsets activate ----
+// 真实的 SuperMemory 面板没有「激活」入口（激活在 Web 管理台、/memory switch、
+// memory_topicsets 与显式 @），模型指令里不能再出现「面板激活」这种不存在的操作。
+{
+  const { readFileSync, readdirSync } = await import('node:fs')
+  const { join } = await import('node:path')
+  const stale = /面板(?:中)?(?:点击)?激活/
+  const promptFiles = ['src/index.ts', 'src/tools.ts', 'src/hub-role-text.ts', 'src/recall.ts', 'src/topicset-plan.ts', 'src/tools/memory-handlers.ts']
+  for (const file of promptFiles) {
+    const text = readFileSync(file, 'utf8')
+    assert.equal(stale.test(text), false, 'R63-2: ' + file + ' no longer instructs activation from the panel')
+  }
+  const wired = {
+    'src/index.ts': '执行 /memory switch，或调用 memory_topicsets 的 activate',
+    'src/tools.ts': '显式 @话题集名、执行 /memory switch，或调用 memory_topicsets 的 activate',
+    'src/hub-role-text.ts': '用户显式 @话题集名、/memory switch，或 memory_topicsets 的 activate',
+    'src/recall.ts': '切换请显式 @话题集名或执行 /memory switch',
+    'src/topicset-plan.ts': '执行 /memory switch <话题集名>',
+    'src/tools/memory-handlers.ts': '显式 @话题集名、/memory switch 或 memory_topicsets 的 activate',
+  }
+  for (const [file, needle] of Object.entries(wired)) {
+    assert.ok(readFileSync(file, 'utf8').includes(needle), 'R63-2: ' + file + ' names the real activation entry points')
+  }
+  // No other runtime hint (any .ts under src/) may still say panel activation.
+  const runtimeFiles = readdirSync('src', { recursive: true })
+    .map((name) => String(name))
+    .filter((name) => name.endsWith('.ts') && !name.endsWith('.d.ts'))
+    .map((name) => join('src', name))
+  for (const file of runtimeFiles) {
+    assert.equal(stale.test(readFileSync(file, 'utf8')), false, 'R63-2: stale panel-activation hint in ' + file)
+  }
+  const { renderRecallCard } = await import('../src/recall.ts')
+  const { renderTopicCandidateLines } = await import('../src/topicset-plan.ts')
+  const recallCard = renderRecallCard(
+    [{ memoryId: 'm-1', title: '结论', text: '正文', score: 1, createdAt: Date.now(), keywords: [] }],
+    'gentle',
+    [{ id: 'ts-1', title: '话题甲', tags: [], score: 1 }],
+  )
+  assert.ok(recallCard.includes('切换请显式 @话题集名或执行 /memory switch'), 'R63-2: the recall hint names @ and /memory switch')
+  assert.equal(recallCard.includes('面板'), false, 'R63-2: the recall hint no longer mentions the panel')
+  const candidateCard = renderTopicCandidateLines([{
+    topicSetId: 'ts-1', title: '话题甲', summary: '', score: 1, normalized: 0.5, tier: 'medium',
+    distinctTerms: 2, indexHits: 1, titleHits: 1, tagHits: 0, summaryHits: 0, reasons: ['x'],
+  }]).join(String.fromCharCode(10))
+  assert.ok(candidateCard.includes('@话题集名') && candidateCard.includes('/memory switch'), 'R63-2: the candidate card names @ and /memory switch')
+  assert.equal(candidateCard.includes('面板'), false, 'R63-2: the candidate card no longer mentions the panel')
+  ok('R63-2 提示口径：四处旧提示 + 候选卡/召回卡改为显式 @ / /memory switch / memory_topicsets activate；全 src 无「面板激活」残留')
+}
+
+// ---- R63-3 诊断脚本不再硬编码安装路径，且不可用时失败不伪通过 ----
+{
+  const { readFileSync } = await import('node:fs')
+  const { spawnSync } = await import('node:child_process')
+  const probeSrc = readFileSync('scripts/tool-schema-probe.mjs', 'utf8')
+  assert.equal(probeSrc.includes('D:\\01 - software'), false, 'R63-3: the old hard-coded install path is gone')
+  assert.ok(probeSrc.includes('SM_DSH_ANCHOR') && probeSrc.includes('DSH_ANCHOR'), 'R63-3: an env anchor locates the install')
+  assert.ok(probeSrc.includes("join(dir, 'node_modules', '@deepseek-ai', 'dsh-tools')"), 'R63-3: the nearest node_modules is searched')
+  assert.ok(probeSrc.includes('defaultRoots') && probeSrc.includes('app.asar'), 'R63-3: known install roots (incl. a packed app.asar) are probed')
+  assert.ok(probeSrc.includes('ELECTRON_RUN_AS_NODE'), 'R63-3: a packed asar install is re-entered through its own executable')
+  assert.ok(probeSrc.includes('process.exit(1)'), 'R63-3: an unusable install is a hard failure')
+  assert.equal(probeSrc.includes('console.log(`OK'), true, 'R63-3: definitions still report OK lines')
+  const pkg = JSON.parse(readFileSync('package.json', 'utf8'))
+  const dshRange = String(pkg.engines?.dsh ?? '')
+  assert.ok(dshRange.includes('>=0.2') && /<0\.4/.test(dshRange),
+    'R63-3: engines.dsh covers the 0.2 fallback and the supported 0.3 include path: ' + dshRange)
+  assert.equal(/exemption/i.test(dshRange), false, 'R63-3: the declared range needs no compatibility exemption')
+  const syntax = spawnSync(process.execPath, ['--check', 'scripts/tool-schema-probe.mjs'], { encoding: 'utf8' })
+  assert.equal(syntax.status, 0, 'R63-3: the probe passes a syntax check: ' + String(syntax.stderr ?? '').slice(0, 200))
+  ok('R63-3 诊断脚本：无硬编码安装路径（env/就近 node_modules/已知根/asar 再进入）；语法检查通过；不可用即 exit 1')
+}
 console.log(String.fromCharCode(10) + passed + ' checks passed')
 process.exit(0)

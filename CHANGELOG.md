@@ -2,6 +2,50 @@
 
 本仓库采用[语义化版本](https://semver.org/lang/zh-CN/)。首个正式 Release 之前的所有开发轮次（R1–R31，2026-11-16 → 2026-11-23）合并计入 `v1.0.0`。
 
+## [1.8.0] - 2026-12-14
+
+发布轮（minor）：主面板 UX 重做、分支详情与失败恢复链路、DSH 0.3 能力工具注册与工作区隔离守卫，schema 新增一个 optional 字段。**包名、15 个模型可见工具、`sm_cap_*` 命名、存储域 `supermemory` v2 与 domain version 均不变，无 schema 迁移、无数据迁移。** 上一发布 `v1.7.1`（commit `a33abc5`，用户手动 npm 发布）保持不变。
+
+### 面板 UX 重做
+
+- `src/client/panel-page.tsx` + `src/client/panel/*` 交互与视觉重做：侧栏 + 内容区、统一面包屑与返回栈、列表/卡片布局切换与筛选、空态与错误提示；主面板仍为 6 个页签（中枢会话 / 话题集 / 分支会话 / 记忆 / 固化能力 / 设置）。
+- UX 重做不改变模型工具面与存储结构：模型可见工具仍为 15 个；宿主 RPC 的增量见下一节。
+
+### 分支详情与失败诊断 / 忽略 / 换模型续跑
+
+- 新增 `src/client/panel/branch-detail.ts`（主面板与右侧侧栏共用）：从分支列表下钻到单个分支详情，汇总标题/状态/在线、话题集与中枢归属、模型与能力档位、用途指纹、失败诊断与恢复、未决提问、标题+折叠式「派发记录」，并通过「浏览完整内容」直接以 DSH 原生会话形式打开。
+- 新增宿主方法 `getBranchDetail` / `resumeBranch` / `ignoreBranchFailure`（`src/panel/sessions.ts`，`src/panel/descriptors.ts` 同步）：
+  - 失败详情给出 stage / category / code / turnEndReason、可读原因、已完成进度、是否可续跑与处置建议；
+  - 确定性模型/额度/鉴权/路由错误标记 `needsModelChange`，面板要求先选可用模型再「换模型续跑」（`resumeDispatch` 携带 provider/model/reasoningEffort，`acceptFailure: true`）；瞬时/可恢复错误可直接续跑；
+  - 「忽略失败」写入 `dispatches.failureIgnoredAt`，分支回到 `idle` 并恢复可复用/可续派；只结清**与这些失败派发关联的 blocking 提问**（`Question.dispatchId` 属于被忽略的派发），同分支其他派发的问题与非阻塞提问保持未决；运作中/排队中的派发不算失败、不会被结清；派发历史保留，不删除。
+- 分支详情与失败目标的读取按工作区过滤，跨工作区派发记录不计入。
+
+### DSH 0.3：能力工具注册与工作区隔离守卫
+
+- `src/capability.ts`：`sm_cap_*` 优先通过 **`tools.include({ get, getAll })` 作用域 ToolSource** 注册——按调用 Agent 过滤，每个 Agent 只看到自己工作区的能力，中枢仍看不到执行面；增删能力时同步刷新 include 表并正确 dispose。
+- DSH 0.2.x 回退到 `tools.register(def, { when })`；两条路径共用同一组门禁：`capabilityVisibleToCaller`（中枢不可见/不可执行）与 `capabilityWhenGate`（scope 包含 + 工作区归属）。
+- `src/role-guard.ts` 增加纵深防御：即使调用经 PTC 或陈旧工具 schema 到达，跨工作区 / scope 外的 `sm_cap_*` 也先在工具闸门以 `CAPABILITY_WORKSPACE_DENIED` 拒绝；闸门自身异常时降级到执行层的同一组复核。
+- `engines.dsh` 调整为 `>=0.2.0 <0.4.0`：同时声明对 DSH 0.2.x 与 0.3.x 的支持，不改变包对宿主的能力假设。
+
+### 修复：能力注销句柄与工作区判定
+
+- **0.2.x 注销漏句柄**：`src/capability/executor.ts` 的活句柄跟踪同时维护 rowId 层（0.3 作用域注册）与 tool name 层（0.2 全局注册）。停用/删除/改名按 rowId 注销而未命中时回退到该 row 的同名句柄，避免能力已停止但 `sm_cap_*` 仍可见；name 层回退不会误触其他 row 级句柄。
+- **工作区判定收紧**：拿不到调用方 cwd 且能力绑定了工作区或 `scope` 时直接拒绝执行（此前会放行）；`callerCwdOf` 兼容 `session.header.cwd` / `session.cwd` / `agent.cwd`，执行前统一取行 `workspaceKey` 与注册参数中的有效工作区。
+
+### schema：`dispatches.failureIgnoredAt`（optional）
+
+- `src/schema.ts` 新增 `failureIgnoredAt: z.number().int().optional()`。存储域仍为 `supermemory` **v2**（`compatibleVersions: [1]`、19 张表），旧记录读作 `undefined`，**不需要 domain migration，也不需要数据迁移**。
+
+### 兼容性与文档
+
+- 面板不再提供话题集激活入口：激活/取消只走 `@话题集名`、`/memory switch`、`/memory switch off`、`memory_topicsets activate|deactivate`；v1.7.0 文档中「面板激活」的说法在本版作废。
+- README / INSTALL / `docs/architecture.md` 同步版本号、引擎范围、分支详情/失败恢复与能力注册说明；包名、`exports`、`cordis.patch.yml`、存储域与工具名均未变。
+
+### 闸门
+
+- 集成轮实测（2026-12-13）：`pnpm typecheck` exit 0；`pnpm build` exit 0，`lib/` 重建后哈希与工作树一致；`pnpm smoke` exit 0（17 个冒烟脚本全部通过）；`pnpm smoke:badge`、`node scripts/memory-organize-smoke.mjs` 全部通过；`node scripts/tool-schema-probe.mjs` 在真实宿主（DSH 0.3.0-rc.1）4/4 通过、坏锚点 exit 1 且报错可读；`npm pack --dry-run --json` 24 个文件（15 个 lib chunk + `src/web` 3 个资源），14 个 Host chunk 逐个 import 成功。
+- 发布前复跑（2026-12-14）：`pnpm typecheck` exit 0；`pnpm build` exit 0（`lib/` 15 个 `.js`，client wrap 343,438 bytes，14 个 Host chunk）；`pnpm smoke` exit 0（17 套串行、458 条 `ok`）；`pnpm smoke:badge` 7 组与 `node scripts/memory-organize-smoke.mjs` 8 组全部通过；`npm pack --dry-run --json` 24 条目 / 532,037 B，含 `src/web/index.html`、`src/web/app.js`、`src/web/style.css`，14 个 Host chunk import 失败数 0。
+
 ## [1.7.1] - 2026-12-13
 
 发布轮（补丁）：修复**发布包静默丢掉 Web 管理台静态资源**与**编辑器 placeholder 回退成 raw key**，并完成源码按子域拆分与仓库一次性材料清理。**包名、工具名、存储域与 domain version（`supermemory` v2）均不变，无 schema 迁移、无数据迁移，公开导出与 HEAD 对拍 0 缺失。**

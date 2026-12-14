@@ -401,7 +401,7 @@ export async function executeRecall(
     score: Math.round(item.normalized * 1000) / 1000,
   }))
   const topicNote = topicSets.length > 0
-    ? '；topicSets 是显式查询的候选（不代表激活/归属；切换只走显式 @、面板或 /memory switch）'
+    ? '；topicSets 是显式查询的候选（不代表激活/归属；切换只走显式 @话题集名、/memory switch 或 memory_topicsets 的 activate）'
     : (topicRanking.query.quality !== 'ok'
         ? '；查询为空/过短/过泛，未返回话题候选（显式查询的宽查只放宽分数，不放宽查询质量）'
         : '')

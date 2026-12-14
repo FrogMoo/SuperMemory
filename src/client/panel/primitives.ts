@@ -12,6 +12,11 @@ export function kindLabel(kind: ToolView['kind'] | undefined, t: TranslateFn): s
   return t('tool.kind.sequence')
 }
 
+export function fmtPct(rate: number | undefined, hasDenominator: boolean): string {
+  if (!hasDenominator || rate === undefined || !Number.isFinite(rate)) return '—'
+  return `${Math.round(rate * 100)}%`
+}
+
 export function capabilityDetail(tool: ToolView, t: TranslateFn): ReactNode[] {
   const rows: ReactNode[] = []
   const row = (key: string, label: string, value: ReactNode): void => {
@@ -62,11 +67,13 @@ export function capabilityDetail(tool: ToolView, t: TranslateFn): ReactNode[] {
     row('run', t('tool.detail.run'), how)
   }
   const usage = tool.usage
+  const runCount = tool.runCount ?? tool.useCount ?? 0
+  const loadCount = tool.loadCount ?? 0
   const stats = [
-    `${t('tool.runCount')} ${tool.runCount ?? tool.useCount}`,
-    `${t('tool.loadCount')} ${tool.loadCount ?? 0}`,
-    `${t('tool.conversion')} ${tool.loadsToRuns ?? 0}`,
-    `${t('tool.successRate')} ${tool.successRate ?? 0}`,
+    `${t('tool.runCount')} ${runCount}`,
+    `${t('tool.loadCount')} ${loadCount}`,
+    `${t('tool.conversion')} ${fmtPct(tool.loadsToRuns, loadCount > 0)}`,
+    `${t('tool.successRate')} ${fmtPct(tool.successRate, runCount > 0)}`,
     usage ? `${t('tool.detail.success')} ${usage.successCount} / ${t('tool.detail.fail')} ${usage.failCount}` : null,
     usage && usage.consecutiveFailures >= 2 ? `${t('tool.detail.streak')} ${usage.consecutiveFailures}` : null,
     usage?.lastStatus
@@ -144,54 +151,97 @@ export function fmtTime(at?: number): string {
   return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}`
 }
 
+export { branchStatusKey, clickableRowProps, isInteractiveClickTarget } from './row-helpers.ts'
+import { branchStatusKey, clickableRowProps } from './row-helpers.ts'
+
 /** Hub's linked branches card, reused by the Hub tab and in-panel chat view. */
 export function BranchList(props: {
   rows: HubBranchView[]
   t: TranslateFn
   onOpen: (sessionId: string) => void
   compact?: boolean
+  /** A panel-wide mutation is running: disable the inline actions (ignore/rename). */
+  busy?: boolean
+  /** sessionId whose two-step ignore confirmation is open. */
+  ignoreConfirmId?: string
   onRename?: (row: HubBranchView) => void
   onReset?: (row: HubBranchView) => void
+  onIgnoreRequest?: (row: HubBranchView) => void
+  onIgnoreCancel?: () => void
+  onIgnoreFailure?: (row: HubBranchView) => void
 }): ReactElement {
   const rows = Array.isArray(props.rows) ? props.rows : []
   const { t, onOpen } = props
+  const stop = (event: { stopPropagation: () => void }): void => event.stopPropagation()
   return h('div', { key: 'branches', className: 'sm-card' },
-    h('div', { key: 'head', className: 'sm-row' },
-      h('h3', { key: 'title' }, t('branches.title')),
-      h('span', { key: 'count', className: 'sm-badge' }, String(rows.length)),
+    h('div', { key: 'head', className: 'sm-card-head' },
+      h('div', { key: 'left', className: 'sm-row' },
+        h('h3', { key: 'title' }, t('branches.title')),
+        h('span', { key: 'count', className: 'sm-badge', 'data-tone': rows.length > 0 ? 'accent' : undefined }, String(rows.length)),
+      ),
     ),
     rows.length === 0
       ? h(EmptyState, { key: 'empty', label: t('branches.empty'), hint: props.compact ? undefined : t('branches.empty.hint') })
       : h('div', { key: 'list', className: 'sm-list' },
           rows.map((row) =>
             h('div', {
-              key: row.branchSessionId, className: 'sm-item', 'data-clickable': 'true',
+              key: row.branchSessionId, className: 'sm-item',
               title: `${row.title} · ${row.branchSessionId}`,
-              onClick: () => onOpen(row.branchSessionId),
+              ...clickableRowProps(() => onOpen(row.branchSessionId)),
             },
               h('div', { key: 'row', className: 'sm-row' },
                 h('span', { key: 'title', className: 'sm-title' }, row.title),
-                h('span', { key: 'state', className: 'sm-badge', 'data-state': row.status }, t(`branches.${row.status}`)),
-                row.shared
-                  ? h('span', { key: 'shared', className: 'sm-badge', title: row.hubs.join('、') }, t('branches.shared', { count: row.hubs.length - 1 }))
+                h('span', { key: 'state', className: 'sm-badge', 'data-state': row.status }, t(branchStatusKey(row.status))),
+                row.sealed
+                  ? h('span', { key: 'sealed', className: 'sm-badge', 'data-tone': 'warn', title: t('branch.sealed.tip') }, t('branch.sealed'))
                   : null,
-                row.groupId ? h('span', { key: 'grp', className: 'sm-badge' }, t('branches.group')) : null,
+                row.shared
+                  ? h('span', { key: 'shared', className: 'sm-badge', 'data-tone': 'accent', title: row.hubs.join(', ') }, t('branches.shared', { count: row.hubs.length - 1 }))
+                  : null,
+                row.groupId ? h('span', { key: 'grp', className: 'sm-badge', 'data-tone': 'accent' }, t('branches.group')) : null,
               ),
-              h('div', { key: 'meta', className: 'sm-sub' },
-                `${row.topicSetTitle ? t('branches.set', { title: row.topicSetTitle }) : t('branches.noSet')} · `
-                + `${branchAgo(row.lastActivityAt, t)} · ${t('branches.dispatches', { count: row.dispatches })}`,
+              h('div', { key: 'meta', className: 'sm-row-between' },
+                h('span', { key: 'info', className: 'sm-sub' },
+                  `${row.topicSetTitle ? t('branches.set', { title: row.topicSetTitle }) : t('branches.noSet')} · `
+                  + `${branchAgo(row.lastActivityAt, t)} · ${t('branches.dispatches', { count: row.dispatches })}`),
+                h('span', { key: 'id', className: 'sm-id-mono' }, row.branchSessionId.slice(-12)),
               ),
               row.tags && row.tags.length > 0 ? tagChips(row.tags) : null,
-              h('div', { key: 'id', className: 'sm-sub' }, row.branchSessionId),
-              props.onRename || props.onReset
+              // Ignore is only offered as a two-step confirm: every BranchList
+              // caller supplies onIgnoreRequest (hub card, in-panel chat); a caller
+              // that only supplies onIgnoreFailure gets no button, never a one-click
+              // destructive action.
+              props.onRename || props.onReset || (row.status === 'failed' && props.onIgnoreRequest)
                 ? h('div', { key: 'title-actions', className: 'sm-actions' },
+                    row.status === 'failed' && props.onIgnoreRequest
+                      ? (props.ignoreConfirmId === row.branchSessionId && props.onIgnoreFailure
+                          // Two-step ignore: the first click opens this inline explanation;
+                          // only the explicit confirm button runs the mutation.
+                          ? h('span', { key: 'ignore-confirm', className: 'sm-ignore-confirm', onClick: stop },
+                              h('span', { key: 'text', className: 'sm-desc' }, t('branch.failure.ignore.confirm')),
+                              h('span', { key: 'acts', className: 'sm-actions' },
+                                h(Button, {
+                                  key: 'yes', size: 'sm', variant: 'danger',
+                                  label: t('branch.failure.ignore.confirmAction'), disabled: props.busy,
+                                  onClick: () => props.onIgnoreFailure?.(row),
+                                }),
+                                h(Button, { key: 'no', size: 'sm', label: t('memory.cancel'), onClick: () => props.onIgnoreCancel?.() }),
+                              ),
+                            )
+                          : h('span', { key: 'ignore', onClick: stop },
+                              h(Button, {
+                                key: 'b', size: 'sm', label: t('branch.failure.ignore'),
+                                title: t('branch.failure.ignoreTip'), disabled: props.busy,
+                                onClick: () => props.onIgnoreRequest?.(row),
+                              })))
+                      : null,
                     props.onRename
-                      ? h('span', { key: 'rename', onClick: (event: { stopPropagation: () => void }) => event.stopPropagation() },
-                          h(Button, { key: 'b', label: t('title.rename'), onClick: () => props.onRename?.(row) }))
+                      ? h('span', { key: 'rename', onClick: stop },
+                          h(Button, { key: 'b', size: 'sm', label: t('title.rename'), onClick: () => props.onRename?.(row) }))
                       : null,
                     row.titleState === 'user-locked' && props.onReset
-                      ? h('span', { key: 'reset', onClick: (event: { stopPropagation: () => void }) => event.stopPropagation() },
-                          h(Button, { key: 'b', label: t('title.reset'), onClick: () => props.onReset?.(row) }))
+                      ? h('span', { key: 'reset', onClick: stop },
+                          h(Button, { key: 'b', size: 'sm', label: t('title.reset'), onClick: () => props.onReset?.(row) }))
                       : null,
                   )
                 : null,

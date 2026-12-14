@@ -880,12 +880,40 @@ export async function settleInterruptedDispatches(
   const announced = new Map<string, string>()
   for (const [dispatchId, record] of [...store.dispatches.entries()]) {
     if (record.status === 'delivered') continue
+    const terminal = record.status === 'failed' || record.status === 'interrupted'
+    if (record.groupId) {
+      // Group members never write individual `dlv-<dispatchId>` outbox rows;
+      // their single relay is `dlv-grp-<groupId>`. An already-terminal member
+      // must never be rewritten or have its updatedAt bumped on later sweeps,
+      // otherwise an old failed/interrupted group row overtakes newer completed
+      // dispatches on the same branch and flips it back to "failed".
+      if (terminal) {
+        if (!groupRelayExists(store, record.groupId)) touchedGroups.add(record.groupId)
+        continue
+      }
+      const idleSince = record.lastActivityAt ?? record.updatedAt
+      if (options.terminalOnly || now - idleSince < options.timeoutMs) continue
+      touchedGroups.add(record.groupId)
+      const reason = `分支中断（${options.reason ?? '超时未结算'}）`
+      try {
+        await store.dispatches.update(dispatchId, (r) => ({
+          ...r,
+          status: 'interrupted',
+          turnEndReason: r.turnEndReason ?? (options.reason ?? 'silent'),
+          updatedAt: Date.now(),
+        }))
+        settled.push(dispatchId)
+        logger.info(`supermemory: dispatch ${dispatchId} interrupted (${reason})`)
+      } catch (error) {
+        logger.warn(`supermemory: interrupt settle ${dispatchId} failed: ${String(error).slice(0, 160)}`)
+      }
+      continue
+    }
     const deliveryId = 'dlv-' + dispatchId
     // Already relayed / queued: flushObserve owns retries, never duplicate here.
     if (store.outbox.get(deliveryId)) continue
     const idleSince = record.lastActivityAt ?? record.updatedAt
     const stale = now - idleSince >= options.timeoutMs
-    const terminal = record.status === 'failed' || record.status === 'interrupted'
     // A terminal dispatch that never reached the hub is always backfilled; an
     // open one is interrupted only when it is stale (or when the caller wants it).
     if (!terminal) {
@@ -895,36 +923,35 @@ export async function settleInterruptedDispatches(
     const reason = terminal
       ? `分支中断（${record.turnEndReason ? '终态 ' + record.turnEndReason : (options.reason ?? '未结算')}）`
       : `分支中断（${options.reason ?? '超时未结算'}）`
-    if (record.groupId) touchedGroups.add(record.groupId)
     // 同分支 + 同任务的逻辑键（任务文本逐字相同才算同一次尝试的重投）。
     const logicalKey = `${record.branchSessionId}\u0000${record.task}`
     const twinOf = announced.get(logicalKey)
     try {
       const partial = await partialSummary(deps, record)
-      if (!record.groupId) {
-        // 投递失败（例如 dispose 期间宿主服务已不可用）绝不能把派发留在 open：
-        // outbox 行已先行落账，标记 interrupted 之后由 flushObserve 自愈重投，
-        // 回执永远不会丢（D 兜底与 E 续跑共同的前提）。
-        try {
-          await deliver(deps, {
-            dispatchId, record,
-            text: relayText(record, partial, reason, openQuestionsOfDispatch(store, dispatchId)),
-            // R42: 本批已由同分支同任务的另一条派发投过 → 只落 ledger 不重投。
-            ...(twinOf ? { ledgerOnly: twinOf } : {}),
-          })
-          if (!twinOf) announced.set(logicalKey, dispatchId)
-        } catch (error) {
-          logger.warn(`supermemory: interrupt relay ${dispatchId} deferred: ${String(error).slice(0, 160)}`)
-        }
+      // 投递失败（例如 dispose 期间宿主服务已不可用）绝不能把派发留在 open：
+      // outbox 行已先行落账，标记 interrupted 之后由 flushObserve 自愈重投，
+      // 回执永远不会丢（D 兜底与 E 续跑共同的前提）。
+      try {
+        await deliver(deps, {
+          dispatchId, record,
+          text: relayText(record, partial, reason, openQuestionsOfDispatch(store, dispatchId)),
+          // R42: 本批已由同分支同任务的另一条派发投过 → 只落 ledger 不重投。
+          ...(twinOf ? { ledgerOnly: twinOf } : {}),
+        })
+        if (!twinOf) announced.set(logicalKey, dispatchId)
+      } catch (error) {
+        logger.warn(`supermemory: interrupt relay ${dispatchId} deferred: ${String(error).slice(0, 160)}`)
       }
-      await store.dispatches.update(dispatchId, (r) => ({
-        ...r,
-        status: 'interrupted',
-        turnEndReason: r.turnEndReason ?? (options.reason ?? 'silent'),
-        updatedAt: Date.now(),
-      }))
+      if (!terminal) {
+        await store.dispatches.update(dispatchId, (r) => ({
+          ...r,
+          status: 'interrupted',
+          turnEndReason: r.turnEndReason ?? (options.reason ?? 'silent'),
+          updatedAt: Date.now(),
+        }))
+      }
       settled.push(dispatchId)
-      logger.info(`supermemory: dispatch ${dispatchId} interrupted (${reason})`)
+      logger.info(`supermemory: dispatch ${dispatchId} ${terminal ? 'backfilled' : 'interrupted'} (${reason})`)
     } catch (error) {
       logger.warn(`supermemory: interrupt settle ${dispatchId} failed: ${String(error).slice(0, 160)}`)
     }

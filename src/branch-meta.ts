@@ -26,6 +26,7 @@ import type { Dispatch } from './schema.ts'
 import type { Store } from './store.ts'
 import { clipEllipsis } from './title.ts'
 import { composeBranchTitle } from './session-title/policy.ts'
+import { compareDispatchesNewestFirst } from './hub-branches.ts'
 
 /**
  * R59 Phase 1b: the branch budget is {@link TITLE_MAX_BYTES} (80 UTF-8 bytes),
@@ -118,15 +119,14 @@ export interface BranchMeta {
  * mapping forward (resume.ts copies it). One pass over the dispatch table.
  */
 export function latestBranchMeta(store: Store | undefined): Map<string, BranchMeta> {
-  const latest = new Map<string, { title: string; tags: string[]; at: number }>()
+  const latest = new Map<string, { title: string; tags: string[]; row: Dispatch }>()
   if (store) {
     for (const [, row] of store.dispatches.entries()) {
       const branchId = String((row as Dispatch).branchSessionId ?? '')
       if (!branchId) continue
-      const at = Math.max(Number(row.updatedAt) || 0, Number(row.createdAt) || 0)
       const current = latest.get(branchId)
-      if (current && at < current.at) continue
-      latest.set(branchId, { title: String(row.title ?? ''), tags: [...(row.tags ?? [])], at })
+      if (current && compareDispatchesNewestFirst(row, current.row) > 0) continue
+      latest.set(branchId, { title: String(row.title ?? ''), tags: [...(row.tags ?? [])], row })
     }
   }
   const out = new Map<string, BranchMeta>()

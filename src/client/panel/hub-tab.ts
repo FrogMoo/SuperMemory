@@ -17,6 +17,7 @@ import type {
 export interface HubTabProps {
   t: TranslateFn
   sessionId: string
+  isSelectedFromRail?: boolean
   workspaces: Array<{ id: string; path: string; title?: string }>
   launchCwd: string
   changeWorkspace: (path: string) => void
@@ -46,19 +47,27 @@ export interface HubTabProps {
   onOpenSession: (id: string) => void
   onDismissReceipt: () => void
   hubBranches: HubBranchView[]
-  onOpenChat: (id: string) => void
+  onOpenBranch: (id: string) => void
+  onBrowseHubChat: (id: string) => void
   currentHubRow?: HubSessionView
   onRefreshHub: () => void
   onOpenTitleEditor: (sessionId: string, current: string, kind: 'hub' | 'branch') => void
   onResetTitle: (sessionId: string) => void
   onRepairTitle: (sessionId: string) => void
+  /** A panel-wide mutation is running: branch rows disable their inline actions. */
+  busy?: boolean
+  /** Two-step ignore: which branch row has its confirmation open. */
+  ignoreConfirmId?: string
+  onIgnoreRequest: (sessionId: string) => void
+  onIgnoreCancel: () => void
+  onIgnoreBranchFailure: (sessionId: string) => void
 }
 
 export function renderHubTab(p: HubTabProps): ReactNode {
   const { t } = p
 
   const composerView: ReactNode = h('div', { key: 'composer', className: 'sm-card sm-dispatch' },
-    h('div', { key: 'head', className: 'sm-row' },
+    h('div', { key: 'head', className: 'sm-card-head' },
       h('h3', { key: 'title' }, t('composer.title')),
       h('span', { key: 'desc', className: 'sm-muted' }, t('composer.desc')),
     ),
@@ -193,52 +202,81 @@ export function renderHubTab(p: HubTabProps): ReactNode {
   const receiptView: ReactNode = p.receipt
     ? h('div', { key: 'receipt', className: 'sm-receipt' },
         h('div', { key: 'row', className: 'sm-row' },
-          h('span', { key: 'mark', className: 'sm-badge' }, p.receipt.kind === 'sets' ? t('composer.receipt.sets') : t('composer.receipt.hub')),
-          h('span', { key: 'text' }, p.receipt.message),
+          h('span', { key: 'mark', className: 'sm-badge', 'data-tone': 'accent' }, p.receipt.kind === 'sets' ? t('composer.receipt.sets') : t('composer.receipt.hub')),
+          h('span', { key: 'text', className: 'sm-title' }, p.receipt.message),
         ),
-        h('div', { key: 'meta', className: 'sm-sub' }, p.receipt.id),
+        h('div', { key: 'meta', className: 'sm-id-mono' }, p.receipt.id),
         h('div', { key: 'actions', className: 'sm-actions' },
           p.receipt.id
-            ? h(Button, { key: 'open', label: t('composer.open'), onClick: () => p.onOpenSession(p.receipt!.id) })
+            ? h(Button, { key: 'open', size: 'sm', variant: 'primary', label: t('composer.open'), onClick: () => p.onOpenSession(p.receipt!.id) })
             : null,
-          h(Button, { key: 'dismiss', label: t('composer.dismiss'), onClick: p.onDismissReceipt }),
+          h(Button, { key: 'dismiss', size: 'sm', label: t('composer.dismiss'), onClick: p.onDismissReceipt }),
         ),
       )
     : null
 
+  const activeHubId = p.currentHubRow?.sessionId || p.sessionId
+
+  const currentHubCard: ReactNode = h('div', { key: 'current', className: 'sm-card sm-form-col' },
+    h('div', { key: 'head', className: 'sm-card-head', style: { marginBottom: 0 } },
+      h('div', { key: 'left', className: 'sm-row' },
+        h('h3', { key: 'title' }, p.isSelectedFromRail ? t('hub.selected') : t('hub.current')),
+        activeHubId
+          ? (p.currentHubRow?.live
+              ? h('span', { key: 'live', className: 'sm-badge', 'data-tone': 'success' }, t('side.running'))
+              : h('span', { key: 'off', className: 'sm-badge' }, t('hub.offline')))
+          : null,
+        p.currentHubRow?.topicSetTitle
+          ? h('span', { key: 'set', className: 'sm-badge', 'data-tone': 'accent' }, t('branches.set', { title: p.currentHubRow.topicSetTitle }))
+          : null,
+      ),
+      h(Button, { key: 'refresh', size: 'sm', label: t('hub.refresh'), onClick: p.onRefreshHub }),
+    ),
+    p.currentHubRow
+      ? h('div', { key: 'title-row', className: 'sm-title' }, p.currentHubRow.title)
+      : (!activeHubId ? h('div', { key: 'none', className: 'sm-muted' }, t('hub.current.none')) : null),
+    activeHubId ? h('div', { key: 'sid', className: 'sm-id-mono' }, activeHubId) : null,
+    activeHubId
+      ? h('div', { key: 'title-actions', className: 'sm-actions' },
+          h(Button, {
+            key: 'browse', size: 'sm', variant: 'primary', label: t('hub.browseFull'),
+            onClick: () => p.onBrowseHubChat(activeHubId),
+          }),
+          h(Button, {
+            key: 'open', size: 'sm', label: t('chat.open'),
+            onClick: () => p.onOpenSession(activeHubId),
+          }),
+          p.currentHubRow
+            ? h(Button, {
+                key: 'rename', size: 'sm', label: t('title.rename'),
+                onClick: () => p.onOpenTitleEditor(p.currentHubRow!.sessionId, p.currentHubRow!.title, 'hub'),
+              })
+            : null,
+          p.currentHubRow?.titleState === 'user-locked'
+            ? h(Button, { key: 'reset', size: 'sm', label: t('title.reset'), onClick: () => p.onResetTitle(p.currentHubRow!.sessionId) })
+            : null,
+          p.currentHubRow?.titleRepairable
+            ? h(Button, { key: 'repair', size: 'sm', label: t('title.repair'), onClick: () => p.onRepairTitle(p.currentHubRow!.sessionId) })
+            : null,
+        )
+      : null,
+  )
+
   return [
-    composerView,
     receiptView,
+    currentHubCard,
     BranchList({
       rows: p.hubBranches,
       t,
-      onOpen: p.onOpenChat,
+      onOpen: p.onOpenBranch,
+      busy: p.busy,
+      ignoreConfirmId: p.ignoreConfirmId,
       onRename: (row) => p.onOpenTitleEditor(row.branchSessionId, row.title, 'branch'),
       onReset: (row) => p.onResetTitle(row.branchSessionId),
+      onIgnoreRequest: (row) => p.onIgnoreRequest(row.branchSessionId),
+      onIgnoreCancel: p.onIgnoreCancel,
+      onIgnoreFailure: (row) => p.onIgnoreBranchFailure(row.branchSessionId),
     }),
-    h('div', { key: 'current', className: 'sm-card' },
-      h('h3', null, t('hub.current')),
-      h('div', { className: 'sm-row' },
-        h('span', { className: 'sm-muted' }, p.sessionId || '—'),
-        h(Button, { key: 'refresh', label: t('hub.refresh'), onClick: p.onRefreshHub }),
-      ),
-      p.currentHubRow
-        ? h('div', { key: 'title-row', className: 'sm-sub' }, t('title.rename.current', { title: p.currentHubRow.title }))
-        : null,
-      p.currentHubRow
-        ? h('div', { key: 'title-actions', className: 'sm-actions' },
-            h(Button, {
-              key: 'rename', label: t('title.rename'),
-              onClick: () => p.onOpenTitleEditor(p.currentHubRow!.sessionId, p.currentHubRow!.title, 'hub'),
-            }),
-            p.currentHubRow.titleState === 'user-locked'
-              ? h(Button, { key: 'reset', label: t('title.reset'), onClick: () => p.onResetTitle(p.currentHubRow!.sessionId) })
-              : null,
-            p.currentHubRow.titleRepairable
-              ? h(Button, { key: 'repair', label: t('title.repair'), onClick: () => p.onRepairTitle(p.currentHubRow!.sessionId) })
-              : null,
-          )
-        : null,
-    ),
+    composerView,
   ]
 }

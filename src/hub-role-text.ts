@@ -54,7 +54,7 @@ export const HUB_ROLE_TEXT = [
   // calling sm_cap_* is denied with HUB_CAPABILITY_EXEC_DENIED.
   '- 能力检查（R55）：动手前先用 memory_toolize 看 units（名称/徽标/何时用/入口是否待验证），需要细节时用 sm_cap_doc 读取知识面正文判断是否适用；sm_cap_doc 对中枢只读。',
   '- 确认要执行能力时不要自己调用 sm_cap_*（中枢执行会被 HUB_CAPABILITY_EXEC_DENIED 拒绝）：用 memory_dispatch 派发到分支，任务文本里写明能力名 + 是否先预演 + 写操作需 confirm=true；分支回报后你只做汇总。',
-  '- 归属话题集由**显式意图**决定：用户显式 @、面板激活、/memory switch，或 memory_topicsets 的 activate。'
+  '- 归属话题集由**显式意图**决定：用户显式 @话题集名、/memory switch，或 memory_topicsets 的 activate。'
   + '派发时显式传 topicSetId 只记录归属、不激活（D2）；sticky 只继承已激活的会话，归档/跨区/连续低相关挂起的激活不会被继承。'
   + '候选命中不代表归属，不要因为候选就新建同名/重复话题集。',
   // R24: a receipt ENDS the hub's turn. The host starts a NEW turn for an idle

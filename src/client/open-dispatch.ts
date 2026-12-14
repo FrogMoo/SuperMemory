@@ -67,3 +67,38 @@ export function takePendingHubReceipt(): HubSessionReceipt | undefined {
   pending = undefined
   return receipt
 }
+
+/** Targeted main-panel tab navigation signal (e.g. right-sidebar 「管理全部分支」 → branches tab). */
+export type PanelNavTarget = 'hub' | 'sets' | 'branches' | 'memories' | 'tools' | 'settings'
+
+type PanelNavListener = (target: PanelNavTarget) => void
+
+const navListeners = new Set<PanelNavListener>()
+let pendingNav: PanelNavTarget | undefined
+
+export function publishPanelNav(target: PanelNavTarget): void {
+  if (navListeners.size === 0) pendingNav = target
+  for (const listener of [...navListeners]) {
+    try {
+      listener(target)
+    } catch {
+      // Isolated consumer
+    }
+  }
+}
+
+export function subscribePanelNav(listener: PanelNavListener): () => void {
+  navListeners.add(listener)
+  return () => { navListeners.delete(listener) }
+}
+
+export function takePendingPanelNav(): PanelNavTarget | undefined {
+  const target = pendingNav
+  pendingNav = undefined
+  return target
+}
+
+/** Discard any queued panel-tab intent when panel navigation could not proceed. */
+export function clearPendingPanelNav(): void {
+  pendingNav = undefined
+}

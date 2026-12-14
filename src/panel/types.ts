@@ -5,7 +5,9 @@
 import type { Context } from '@deepseek-ai/cordis'
 import type { HubCatalogGroup, HubCatalogItem, HubCatalogMeta } from '../hub-policy.ts'
 import type { HubSessionView } from '../hub-sessions.ts'
+import type { BranchFailureReasonKey } from '../model-errors.ts'
 import type { CollectionProfile, CollectionWritePolicy } from '../memory-collections.ts'
+import type { DispatchStatus } from '../schema.ts'
 import type { Store } from '../store.ts'
 
 export interface TopicSetView {
@@ -15,6 +17,9 @@ export interface TopicSetView {
   summary: string
   sessions: number
   live: number
+  idle?: number
+  failed?: number
+  offline?: number
   status?: 'active' | 'archived'
   branches: Array<{
     sessionId: string
@@ -29,6 +34,138 @@ export interface TopicSetView {
     tags?: string[]
   }>
   model?: string
+}
+
+export interface BranchFailureDetail {
+  dispatchId: string
+  status: string
+  stage?: string
+  stageLabel?: string
+  category?: string
+  categoryLabel?: string
+  code?: string
+  turnEndReason?: string
+  reason: string
+  /**
+   * Set only when the host SYNTHESIZED `reason` (no provider message). The panel
+   * localizes `branch.failure.reason.<key>`; a real provider message keeps
+   * `reason` untouched and leaves this unset.
+   */
+  reasonKey?: BranchFailureReasonKey
+  /** Interpolation values for `reasonKey` (raw machine tokens only, never provider prose). */
+  reasonParams?: Record<string, string>
+  message?: string
+  provider?: string
+  model?: string
+  retryable: boolean
+  deterministic: boolean
+  occurredAt: number
+  partial?: string
+  canResume: boolean
+  needsModelChange: boolean
+  /** True when the dispatch was cut off by an interruption (host classification). */
+  cutOff?: boolean
+  /** Machine keys (`branch.failure.suggestion.*`); the panel localizes them client-side. */
+  suggestions: string[]
+}
+
+export interface BranchDispatchSummary {
+  dispatchId: string
+  status: DispatchStatus
+  title?: string
+  task: string
+  createdAt: number
+  updatedAt: number
+  turnEndReason?: string
+  errorCategory?: string
+  errorMessage?: string
+  model?: string
+  capability?: string
+  ignored?: boolean
+}
+
+export interface BranchQuestionSummary {
+  id: string
+  title: string
+  question: string
+  options: string[]
+  severity: string
+  blocking: boolean
+  progress?: string
+  defaultPlan?: string
+  createdAt: number
+}
+
+export interface BranchDetailView {
+  branchSessionId: string
+  title: string
+  titleState?: 'provisional' | 'named' | 'user-locked' | 'deferred' | ''
+  autoTitleAvailable?: boolean
+  tags: string[]
+  status: 'working' | 'idle' | 'failed'
+  online: boolean
+  topicSetId?: string
+  topicSetTitle?: string
+  hubSessionId: string
+  hubs: string[]
+  shared: boolean
+  groupId?: string
+  model?: string
+  capability?: string
+  purpose?: string
+  sealed?: boolean
+  reuseCount?: number
+  dispatches: number
+  openDispatches: number
+  lastActivityAt: number
+  createdAt?: number
+  failure?: BranchFailureDetail
+  openQuestions: BranchQuestionSummary[]
+  recentDispatches: BranchDispatchSummary[]
+}
+
+/** One branch row rendered in the DSH right-sidebar live branch monitor. */
+export interface RunningBranchItem {
+  branchSessionId: string
+  title: string
+  tags: string[]
+  task: string
+  status: 'working' | 'idle' | 'failed'
+  liveRunning: boolean
+  openDispatches: number
+  dispatches: number
+  startedAt: number
+  lastActivityAt: number
+  hubSessionId: string
+  hubs: string[]
+  shared: boolean
+  topicSetId?: string
+  topicSetTitle?: string
+  groupId?: string
+  model?: string
+  capability?: string
+  failureReason?: string
+  failureReasonKey?: BranchFailureReasonKey
+  failureReasonParams?: Record<string, string>
+  /** True when a failed branch can be retried with the same model right away. */
+  canQuickResume?: boolean
+  /** Count of currently open questions on this branch (for live detail refresh). */
+  openQuestions?: number
+  /** Latest timestamp among open questions on this branch (for live detail refresh). */
+  latestQuestionAt?: number
+}
+
+/** Snapshot returned to the right sidebar (both hub-scoped and workspace-scoped in one call). */
+export interface RunningBranchesSnapshot {
+  hubRunning: RunningBranchItem[]
+  hubFailed: RunningBranchItem[]
+  hubCompleted: RunningBranchItem[]
+  hubRecent: RunningBranchItem[]
+  workspaceRunning: RunningBranchItem[]
+  workspaceFailed: RunningBranchItem[]
+  workspaceCompleted: RunningBranchItem[]
+  workspaceRecent: RunningBranchItem[]
+  now: number
 }
 
 export interface MemoryView {
@@ -206,7 +343,6 @@ export interface PanelCounts {
 export interface HubState {
   sessionId: string
   workspaceKey: string
-  activeTopicSetId?: string
   topicSets: TopicSetView[]
   memories: MemoryView[]
   counts: PanelCounts

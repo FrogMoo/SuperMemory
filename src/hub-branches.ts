@@ -91,6 +91,28 @@ export function isOpenDispatch(record: Pick<Dispatch, 'status'>): boolean {
   return OPEN_STATUSES.has(record.status)
 }
 
+/** True when a dispatch ended in failure/interruption and has not been ignored by the user. */
+export function isUnresolvedFailure(record: Pick<Dispatch, 'status' | 'failureIgnoredAt'>): boolean {
+  return FAILED_STATUSES.has(record.status) && !record.failureIgnoredAt
+}
+
+/**
+ * Chronological order for dispatches on one branch (newest dispatch first).
+ *
+ * `createdAt` is primary because a later dispatch attempt on a branch always
+ * supersedes an earlier one, even when a background sweep or metadata patch
+ * later touches the older row's `updatedAt`. `updatedAt` breaks ties.
+ */
+export function compareDispatchesNewestFirst(
+  a: Partial<Pick<Dispatch, 'createdAt' | 'updatedAt'>>,
+  b: Partial<Pick<Dispatch, 'createdAt' | 'updatedAt'>>,
+): number {
+  const aCreated = Number(a.createdAt) || Number(a.updatedAt) || 0
+  const bCreated = Number(b.createdAt) || Number(b.updatedAt) || 0
+  if (bCreated !== aCreated) return bCreated - aCreated
+  return (Number(b.updatedAt) || 0) - (Number(a.updatedAt) || 0)
+}
+
 /** The first topic-set member row for a branch (archived sets included). */
 function memberOf(store: Store, branchSessionId: string): {
   topicSetId: string
@@ -145,15 +167,16 @@ export function relativeAgo(at: number, now = Date.now()): string {
  * resulting row still reports every hub that dispatched into the branch, so a
  * shared branch is visibly shared rather than silently re-labelled per hub.
  */
-function projectBranch(
+export function projectBranch(
   store: Store,
   branchSessionId: string,
   rows: Dispatch[],
+  memberHint?: { topicSetId: string; topicSet: TopicSet; member: TopicSet['members'][number] } | null,
 ): HubBranchView | undefined {
   if (rows.length === 0) return undefined
-  const sorted = [...rows].sort((a, b) => b.updatedAt - a.updatedAt || b.createdAt - a.createdAt)
+  const sorted = [...rows].sort(compareDispatchesNewestFirst)
   const latest = sorted[0]
-  const memberInfo = memberOf(store, branchSessionId)
+  const memberInfo = memberHint === undefined ? memberOf(store, branchSessionId) : (memberHint ?? undefined)
   const member = memberInfo?.member
   // A dispatch always records its topic set; the member row can be missing (a
   // member write failed, or a fixture predates membership). Fall back to the
@@ -169,7 +192,7 @@ function projectBranch(
   const lastTerminal = sorted.find((row) => !isOpenDispatch(row))
   const status: HubBranchView['status'] = openDispatches > 0
     ? 'working'
-    : lastTerminal && FAILED_STATUSES.has(lastTerminal.status)
+    : lastTerminal && isUnresolvedFailure(lastTerminal)
       ? 'failed'
       : 'idle'
   const lastActivityAt = Math.max(
@@ -325,14 +348,15 @@ export function listWorkspaceBranches(
  * from the durable ledger alone (no live handle required).
  */
 export function latestTaskByBranch(store: Store | undefined): Map<string, string> {
-  const latest = new Map<string, { task: string; at: number }>()
+  const latest = new Map<string, { task: string; row: Dispatch }>()
   if (store) {
     for (const [, row] of store.dispatches.entries()) {
       const branchId = String(row.branchSessionId ?? '')
       if (!branchId) continue
-      const at = Math.max(Number(row.updatedAt) || 0, Number(row.createdAt) || 0)
       const current = latest.get(branchId)
-      if (!current || at >= current.at) latest.set(branchId, { task: String(row.task ?? ''), at })
+      if (!current || compareDispatchesNewestFirst(row, current.row) <= 0) {
+        latest.set(branchId, { task: String(row.task ?? ''), row })
+      }
     }
   }
   const out = new Map<string, string>()

@@ -32,9 +32,9 @@
 
 ## 2. 两个脚本的关系（先读懂再动手）
 
-- `scripts/git-sync-push.sh`（bash，185 行）= **唯一实现**。流程、参数、退出码、安全约束全部定义在这里。
-- `scripts/git-sync-push.mjs`（node，76 行）= **启动器 / 包装器**，不是第二套实现：它在 Windows 上定位 `bash.exe`，找到后以 `stdio: 'inherit'` 转交 `.sh`，参数（`process.argv.slice(2)`）与退出码（`res.status`）原样透传。
-- `package.json` 第 43 行：`"git:sync": "node scripts/git-sync-push.mjs"`，所以 `pnpm git:sync` 走 node 版，**没有 bash PATH 问题**——这是 `pnpm git:sync` 优于 `bash scripts/...` 直跑的原因。
+- `scripts/git-sync-push.sh`（bash，约 190 行）= **唯一实现**。流程、参数、退出码、安全约束全部定义在这里。
+- `scripts/git-sync-push.mjs`（node，约 150 行）= **启动器 / 包装器**，不是第二套实现：它在 Windows 上定位 `bash.exe`，找到后以 `stdio: 'inherit'` 转交 `.sh`，参数（`process.argv.slice(2)`）与退出码（`res.status`）原样透传。
+- `package.json` 的 `scripts`：`"git:sync": "node scripts/git-sync-push.mjs"`（行号随版本变化，以文件里 `git:sync` 为准），所以 `pnpm git:sync` 走 node 版，**没有 bash PATH 问题**——这是 `pnpm git:sync` 优于 `bash scripts/...` 直跑的原因。
 
 ### 2.1 行为差异（如实记录）
 

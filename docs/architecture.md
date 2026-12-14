@@ -1,6 +1,6 @@
 # SuperMemory 项目架构与核心流程图
 
-> 适用版本：`@frogmoo/dsh-supermemory` **v1.7.1**（DSH `>=0.2.0 <0.3.0`，Node 22+ ESM 宿主 + Web CJS 客户端）。
+> 适用版本：`@frogmoo/dsh-supermemory` **v1.8.0**（本轮发布；DSH `>=0.2.0 <0.4.0`，Node 22+ ESM 宿主 + Web CJS 客户端）。
 
 ---
 
@@ -17,7 +17,7 @@ flowchart TB
   end
 
   subgraph Client["浏览器半边 (src/client/ → lib/client.js)"]
-    PanelUI["DSH 主面板<br/>panel-page.tsx + panel/*<br/>(中枢/话题集/分支/记忆/能力/设置)"]
+    PanelUI["DSH 主面板<br/>panel-page.tsx + panel/*<br/>(中枢/话题集/分支/分支详情/记忆/能力/设置)"]
     Sidebar["侧边栏组件<br/>session-badge / new-session / chat-card"]
     WebUI["独立 Web 管理台<br/>src/web/{index.html, app.js, style.css}"]
   end
@@ -62,10 +62,10 @@ flowchart TB
 |---|---|
 | `src/session-title/` | R59 会话命名独立服务：`types` / `policy` / `state` / `host`（唯一宿主写入口）/ `defer`（异步延迟写）/ `gate` / `observe` / `migrate` / `reconcile` / `resolve` / `member` / `durable` / `index` |
 | `src/skill-forge.ts` + `src/skill-forge/` | 知识面文件（Markdown + frontmatter + 事实块）读写与任务检测：`types` / `naming` / `markdown` / `storage` / `detect` |
-| `src/capability.ts` + `src/capability/` | 统一能力双面（知识面 `.dsh/capabilities/*.md` + 执行面 `sm_cap_*`）：`records`（健康度/规范化）/ `migration`（R50–R54 迁移与内置播种）/ `index-doc`（索引卡与 `sm_cap_doc`）/ `executor`（执行与安全门禁）/ `proposals`（任务提案） |
-| `src/panel.ts` + `src/panel/` | DSH 面板远程服务（typert）：`types` / `descriptors`（协议契约）/ `memories`（记忆集合与版本）/ `settings`（默认模型与中枢权限）/ `capabilities`（能力管理与执行）/ `sessions`（中枢/分支/话题集会话操作） |
+| `src/capability.ts` + `src/capability/` | 统一能力双面（知识面 `.dsh/capabilities/*.md` + 执行面 `sm_cap_*`）：`records`（健康度/规范化）/ `migration`（R50–R54 迁移与内置播种）/ `index-doc`（索引卡与 `sm_cap_doc`）/ `executor`（执行与安全门禁）/ `proposals`（任务提案）。执行面注册在 DSH 0.3.x 走 `tools.include` 作用域 ToolSource（按 Agent 工作区过滤，中枢不可见），0.2.x 回退 `tools.register(def, { when })` |
+| `src/panel.ts` + `src/panel/` | DSH 面板远程服务（typert）：`types` / `descriptors`（协议契约）/ `memories`（记忆集合与版本）/ `settings`（默认模型与中枢权限）/ `capabilities`（能力管理与执行）/ `sessions`（中枢/分支/话题集会话操作、分支详情 `getBranchDetail` 与失败恢复 `resumeBranch` / `ignoreBranchFailure`） |
 | `src/tools.ts` + `src/tools/` | 15 个模型可见工具声明与子域处理：`memory-handlers` / `topicset-handlers` / `collab-handlers` / `capability-handlers` |
-| `src/client/panel-page.tsx` + `src/client/panel/` | DSH 主面板前端：`types` / `styles` / `primitives` / `hub-tab` / `sets-tab` / `memories-tab` / `chat-and-settings` |
+| `src/client/panel-page.tsx` + `src/client/panel/` | DSH 主面板前端：`types` / `styles` / `primitives` / `hub-tab` / `sets-tab` / `memories-tab` / `chat-and-settings` / `branch-detail`（分支详情：失败诊断、忽略失败、换模型续跑、未决提问、最近派发） |
 
 ---
 
@@ -80,6 +80,8 @@ flowchart TB
 | 中枢/分支协同 | `hub_sessions` / `dispatches` / `questions` / `outbox` | 中枢登记、派发台账与用途指纹、分支问题队列、待补投消息 |
 | 会话命名与配置 | `session_titles` / `hub_policies` / `model_defaults` | R59 命名状态机（v2 新增）、中枢工具白名单、工作区默认模型 |
 | 统一能力与维护 | `tool_memory` / `signals` / `filemap` / `hotcache` / `meta` | 能力与提案记录、任务信号、工作区文件地图、维护游标、迁移标记 |
+
+> v1.8.0 新增的唯一字段是 `dispatches.failureIgnoredAt`（optional，面板「忽略失败」的时间戳）；旧记录读作 `undefined`，域仍为 v2（`compatibleVersions: [1]`），**不需要 domain migration，也不需要数据迁移**。
 
 ---
 
@@ -149,7 +151,7 @@ flowchart LR
 flowchart TD
   Signal["维护循环检测重复任务信号<br/>(≥3 次、≥2 会话、30 天)"] --> Proposal["生成 pending 知识提案<br/>(不自动注册工具；高置信入口仅落 entryDraft)"]
   Proposal -->|人工接受| Knowledge["知识面落盘<br/>.dsh/capabilities/&lt;name&gt;.md<br/>(人工散文保留 + 事实块自动刷新)"]
-  Knowledge -->|人工点击「启用执行」验证入口| ExecFace["执行面注册为 sm_cap_&lt;name&gt;<br/>(默认预演；writeConfirm 需 confirm=true)"]
+  Knowledge -->|人工点击「启用执行」验证入口| ExecFace["执行面注册为 sm_cap_&lt;name&gt;<br/>(0.3 tools.include 作用域 / 0.2 register when)<br/>(默认预演；writeConfirm 需 confirm=true)"]
 
   subgraph Boundary["运行时权限闸门 (role-guard.ts + hub-policy.ts)"]
     HubRole["中枢会话 (hub)"] -->|默认允许且锁定| CapDoc["sm_cap_doc 只读检查知识面"]
@@ -159,6 +161,13 @@ flowchart TD
     PlainRole["普通会话"] -->|拒绝| PlainDenied["sm_cap_doc 拒绝"]
   end
 ```
+
+执行面注册有两条真实路径（`src/capability.ts`，共用同一份工具定义与门禁）：
+
+- **DSH 0.3.x**：`tools.include({ get, getAll })` 为每个宿主 tools 服务维护一个作用域 `ToolSource`；`getAll(scope)` / `get(name, scope)` 按调用 Agent 过滤——每个 Agent 只看见自己工作区的能力，中枢永远看不见 `sm_cap_*`。能力增删/启停时重建 include 表并 dispose 旧句柄。
+- **DSH 0.2.x（及旧测试桩）**：回退 `tools.register(def, { when })`，`when` 即同一门禁。
+- 门禁是两个独立条件：`capabilityVisibleToCaller`（解析角色，hub 一律不可见/不可执行）与 `capabilityWhenGate`（`scope` 包含调用方 cwd，且行的 `workspaceKey` 与调用方工作区一致）；执行时 `executor.ts` 再复核一次（取不到调用方 cwd 且能力绑定了工作区/`scope` 时拒绝，scope 外 / 跨工作区直接失败，且不计运行统计）。
+- `role-guard.ts` 的 `CAPABILITY_WORKSPACE_DENIED` 是第三道纵深防御：PTC / 陈旧 schema 绕过可见性后，跨工作区或 scope 外的执行调用仍在工具闸门被拒绝。
 
 ### 4.5 插件启动装配与模型解析优先级（R59 / R62）
 
@@ -179,3 +188,20 @@ flowchart LR
 5. `hub`（中枢 agent 当前 selection）
 6. `host`（宿主默认 `ctx.agentDefaultModel.currentSelection()`）
 7. 全空 → 拒绝裸创建/裸唤醒，返回可操作配置提示（`MODEL_UNAVAILABLE`）
+
+### 4.6 分支详情与失败恢复（v1.8.0）
+
+```mermaid
+flowchart TD
+  List["面板 / 右侧栏分支列表<br/>listAllBranches / listRunningBranches 按工作区过滤"] --> Detail["getBranchDetail<br/>标题/状态/在线 · 话题集/中枢 · 模型/档位/用途<br/>失败诊断与恢复 · 未决提问 · 折叠式派发记录 · 原生 DSH 会话"]
+  Detail --> Fail{"最近派发存在未解决失败?"}
+  Fail -->|否| Idle["正常分支详情"]
+  Fail -->|是| Diag["BranchFailureDetail<br/>stage / category / code / turnEndReason<br/>reason · partial 进度 · retryable · needsModelChange · suggestions"]
+  Diag -->|确定性模型/额度/鉴权/路由错误| Pick["选择其他可用模型"] --> ResumeModel["resumeBranch<br/>acceptFailure + provider/model/reasoningEffort"]
+  Diag -->|瞬时/可恢复| Retry["resumeBranch<br/>retrySameModel"]
+  Diag -->|不再需要该任务| Ignore["ignoreBranchFailure<br/>写 dispatches.failureIgnoredAt<br/>只结清失败派发关联的 blocking 提问"]
+  ResumeModel & Retry --> Wake["memory_resume 续跑原分支<br/>结果 relay 回送原 hubSessionId"]
+  Ignore --> Free["分支回到 idle，可被后续派发复用（历史保留）"]
+```
+
+**要点**：失败详情由 `src/panel/sessions.ts` 的 `getBranchDetail` 组装（读取按工作区过滤）；`failureIgnoredAt` 只影响「是否仍未解决失败」的判断（`isUnresolvedFailure` / `isCutOffDispatch`），不删除派发历史；忽略失败只 resolve 与这些失败派发关联的 blocking 提问（`Question.dispatchId` 属于被忽略的派发），避免 R61 阻塞问题继续挡住后续派发，同时不动同分支其他派发的问题与非阻塞提问；运作中/排队中的派发不会被当成失败结清。确定性错误用原模型重试不会生效，必须先换模型（`needsModelChange`）；`resumeDispatch` 携带原任务、已完成部分与真实错误上下文，避免重复副作用。

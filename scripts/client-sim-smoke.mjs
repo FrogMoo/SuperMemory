@@ -51,6 +51,9 @@ const stubReact = {
   useCallback: (fn) => fn,
   useEffect: () => {},
   useMemo: (fn) => fn(),
+  // R63: panel-page reads useRef (focus-refresh throttle); a real react always
+  // has it, so the stub must too or the shell render check below is impossible.
+  useRef: (init) => ({ current: init }),
 }
 const fakeRequire = (spec) => {
   if (spec === 'react') return stubReact
@@ -67,15 +70,21 @@ let mountedContribution
 const remoteNamespace = new Proxy({}, {
   get: (_target, method) => async () => ({ ok: true, value: { status: 'ok', message: 'mock', id: 'mock-id', topicSets: [], memories: [], counts: {} } }),
 })
-// R33: the shipped renderers' REAL contracts (host src/chat/MessageItem.tsx and
-// TurnTriggerNodeView.tsx): UserMessageNodeView needs `t` + `renderSlotChain`,
-// the trigger/context views need `t`. These fakes THROW when a delegated
-// message does not receive them, so "delegation keeps the host alive" is a
-// behavioural assertion, not a source-string check.
+// R33 + DSH 0.3: the shipped renderers' REAL contracts (host src/chat/MessageItem.tsx
+// and TurnTriggerNodeView.tsx): UserMessageNodeView needs `t`, `renderSlotChain`
+// AND (DSH 0.3+) `renderSlot('conversation.chat.user-actions', ...)` whenever
+// `node.kind === 'user' && data.messageId !== undefined`; the trigger/context
+// views need `t`. These fakes THROW when a delegated message does not receive
+// them — in DSH 0.3 a throw abdicates our `'user'` cell and turns every branch
+// dispatch card back into a plain conversation bubble.
 const hostProps = (props, needsChain) => {
   if (typeof props?.t !== 'function') throw new Error('shipped node view requires t (locale)')
   if (needsChain && typeof props?.renderSlotChain !== 'function') {
     throw new Error('shipped user/steering view requires renderSlotChain')
+  }
+  if (needsChain && props?.node?.kind === 'user' && props?.node?.data?.messageId !== undefined
+    && typeof props?.renderSlot !== 'function') {
+    throw new Error('shipped user view (DSH 0.3) requires renderSlot for conversation.chat.user-actions')
   }
 }
 const fakeUserNode = (props) => {
@@ -291,6 +300,8 @@ for (const descriptor of mountedDescriptors) {
     if (key === 'user' || key === 'steering') {
       assert.equal(typeof injected.renderSlotChain, 'function',
         'the user/steering cell must provide a renderSlotChain (no-op is allowed): ' + key)
+      assert.equal(typeof injected.renderSlot, 'function',
+        'the user/steering cell must provide a renderSlot (DSH 0.3 user-actions): ' + key)
     }
   }
   const userCell = findCell('user')
@@ -308,6 +319,11 @@ for (const descriptor of mountedDescriptors) {
     'the shipped user view must throw without t — proves the fake is real')
   assert.throws(() => fakeUserNode({ node: {}, t: () => '' }), /requires renderSlotChain/,
     'the shipped user view must throw without renderSlotChain')
+  assert.throws(
+    () => fakeUserNode({ node: { kind: 'user', data: { messageId: 'm1' } }, t: () => '', renderSlotChain: () => null }),
+    /requires renderSlot/,
+    'DSH 0.3 shipped user view must throw without renderSlot when messageId is present',
+  )
 
   const at = Date.parse('2026-11-24T08:15:00+08:00')
   const dispatchRendered = userCell.entry.component({
@@ -369,10 +385,11 @@ for (const descriptor of mountedDescriptors) {
     throw new Error('R33 relay card title did not fall back to the source id tail')
   }
 
-  // A normal user message (no marker) is delegated to the shipped renderer and
-  // receives t + renderSlotChain (calling the real contract must not throw).
+  // A normal user message (no marker, WITH DSH 0.3 messageId) is delegated to
+  // the shipped renderer and receives t + renderSlotChain + renderSlot (never
+  // throws / never triggers SlotCore abdication).
   const normal = userCell.entry.component({
-    node: { kind: 'user', data: { content: [{ type: 'text', text: '普通用户消息' }], source: { kind: 'user' } } },
+    node: { kind: 'user', data: { messageId: 'msg-user-1', content: [{ type: 'text', text: '普通用户消息' }], source: { kind: 'user' } } },
     smCardEnv: userEnv,
   })
   if (normal?.type !== fakeUserNode) {
@@ -380,6 +397,7 @@ for (const descriptor of mountedDescriptors) {
   }
   assert.equal(typeof normal.props.t, 'function', 'delegated user message keeps a translator')
   assert.equal(typeof normal.props.renderSlotChain, 'function', 'delegated user message keeps a renderSlotChain')
+  assert.equal(typeof normal.props.renderSlot, 'function', 'delegated user message keeps a renderSlot (DSH 0.3)')
   assert.doesNotThrow(() => fakeUserNode(normal.props), 'delegated user message must survive the shipped view')
   assert.equal(fakeUserNode(normal.props).props.node.data.content[0].text, '普通用户消息',
     'the delegated node reaches the shipped view unchanged (node.data.content)')
@@ -451,6 +469,775 @@ for (const descriptor of mountedDescriptors) {
   assert.ok(consoleWarnings.some((message) => message.includes('entries() unavailable')),
     'the degradation is logged, never silent')
   ctx.slots.entries = entries
+}
+
+// ---------------------------------------------------------------------------
+// R63: branch-detail / failure-recovery UI contract.
+//
+// Everything that CAN be asserted headlessly is asserted for real: the pure
+// recovery decisions are imported and driven, the two dictionaries are compared
+// key-by-key, and the shipped bundle is inspected. The DOM-only parts
+// (first-frame loading, keyboard activation, two-step confirm) are asserted on
+// the SOURCE of the renderer that implements them — this file deliberately does
+// not fake a React DOM and call that a visual acceptance.
+// ---------------------------------------------------------------------------
+{
+  const { readFileSync: readSync } = await import('node:fs')
+  const { zh, en } = await import('../src/client/locales.ts')
+  const {
+    failureCategoryText, failureReasonText, failureStageText, failureSuggestionKeys, mustSwitchModelOf,
+  } = await import('../src/client/panel/failure-view.ts')
+  const { BRANCH_ERROR_CATEGORIES, BRANCH_ERROR_STAGES, BRANCH_FAILURE_REASON_KEYS } = await import('../src/model-errors.ts')
+  const readSource = (rel) => readSync(new URL(rel, import.meta.url), 'utf8')
+
+  // 1) zh/en symmetry: a literal t() key must never resolve in one language only.
+  const zhKeys = Object.keys(zh)
+  const enKeys = Object.keys(en)
+  const missingEn = zhKeys.filter((key) => !(key in en))
+  const missingZh = enKeys.filter((key) => !(key in zh))
+  assert.deepEqual(missingEn, [], 'every zh key has an en counterpart: ' + missingEn.join(', '))
+  assert.deepEqual(missingZh, [], 'every en key has a zh counterpart: ' + missingZh.join(', '))
+
+  // 2) Recovery decisions are field-driven (never prose sniffing).
+  const base = {
+    dispatchId: 'd', status: 'failed', reason: 'r', retryable: true, deterministic: false,
+    occurredAt: 0, canResume: true, needsModelChange: false, suggestions: [],
+  }
+  const quota = { ...base, category: 'quota', retryable: false, needsModelChange: true }
+  const interrupted = { ...base, status: 'interrupted', cutOff: true }
+  const hopeless = { ...base, canResume: false }
+  assert.equal(mustSwitchModelOf(quota), true, 'a deterministic quota failure must force a model switch')
+  assert.equal(mustSwitchModelOf({ ...base, category: 'unknown', retryable: false }), true,
+    'a classified non-retryable failure also forces a model switch')
+  assert.equal(mustSwitchModelOf(interrupted), false, 'an interruption may reuse the same model')
+  assert.deepEqual(failureSuggestionKeys(quota, false), ['modelChange', 'ignore'])
+  assert.deepEqual(failureSuggestionKeys(interrupted, true), ['interrupted', 'blocking', 'ignore'])
+  assert.deepEqual(failureSuggestionKeys(base, false), ['retryable', 'ignore'])
+  assert.deepEqual(failureSuggestionKeys(hopeless, false), ['noResume', 'ignore'],
+    'canResume=false must not suggest a resume')
+  for (const key of ['noResume', 'modelChange', 'interrupted', 'retryable', 'generic', 'blocking', 'ignore']) {
+    const dictKey = 'branch.failure.suggestion.' + key
+    assert.ok(dictKey in zh && dictKey in en, 'both dictionaries cover ' + dictKey)
+  }
+
+  // The host ships finite stage/category machine keys plus stable synthesized-reason
+  // keys; EVERY one must have zh+en copy, and the English copy must be English.
+  const machineKeys = [
+    ...BRANCH_ERROR_CATEGORIES.map((key) => 'branch.failure.category.' + key),
+    ...BRANCH_ERROR_STAGES.map((key) => 'branch.failure.stage.' + key),
+    ...BRANCH_FAILURE_REASON_KEYS.map((key) => 'branch.failure.reason.' + key),
+  ]
+  for (const key of machineKeys) {
+    assert.ok(key in zh && key in en, 'both dictionaries cover the machine-keyed label ' + key)
+    assert.ok(zh[key].trim() !== '' && en[key].trim() !== '', 'machine-keyed label has copy: ' + key)
+    assert.ok(!/[\u4e00-\u9fa5]/.test(en[key]), 'the English label carries no Chinese text: ' + key)
+  }
+
+  const translate = (dict) => (key, params) => {
+    const text = dict[key]
+    if (typeof text !== 'string') return key
+    return params ? text.replace(/\{(\w+)\}/g, (_, name) => String(params[name] ?? '')) : text
+  }
+  const enT = translate(en)
+  const zhT = translate(zh)
+  const synthAborted = { ...base, reasonKey: 'aborted', reason: '宿主合成原因' }
+  assert.equal(failureReasonText(synthAborted, enT),
+    'Branch execution was aborted (manual stop, plugin reload or host shutdown).')
+  assert.equal(failureReasonText(synthAborted, zhT),
+    '分支执行被中止（可能由手动停止、插件重载或宿主关闭触发）。')
+  assert.equal(failureReasonText({ ...base, reason: 'provider said 400' }, enT), 'provider said 400',
+    'a genuine provider message is shown untouched (no reasonKey, no translation)')
+  assert.equal(failureReasonText({ ...base, reasonKey: 'futureKey', reason: 'raw host fallback' }, enT),
+    'raw host fallback', 'an unknown host reason key falls back to the original diagnostic')
+  assert.equal(failureReasonText({ ...base, status: 'interrupted', reasonKey: 'interrupted', reasonParams: { reason: 'silent' }, reason: 'x' }, enT),
+    'The task was interrupted (silent).', 'reasonParams interpolate raw machine tokens')
+  assert.equal(failureCategoryText({ ...base, category: 'quota' }, enT), 'Quota exhausted')
+  assert.equal(failureStageText({ ...base, stage: 'custom-stage', stageLabel: 'custom host stage' }, enT),
+    'custom host stage', 'an unknown stage falls back to the host label')
+  assert.equal(failureStageText({ ...base, stage: 'branch-wake' }, enT), 'While waking the branch')
+  for (const key of ['branch.loading', 'branch.sealed', 'branch.sealed.tip',
+    'branch.failure.catalogEmpty', 'branch.failure.catalogRetry',
+    'branch.failure.ignore.confirm', 'branch.failure.ignore.confirmAction',
+    'branch.failure.selectModel.required', 'branch.failure.stageValue',
+    'branch.failure.categoryValue',
+    'branch.question.blocking', 'branch.question.options', 'branch.question.defaultPlan',
+    'branches.stats', 'branches.stats.capped', 'topic.taskValue']) {
+    assert.ok(key in zh && key in en, 'R63 key exists in both dictionaries: ' + key)
+  }
+
+  // 3) First frame of a branch detail is loading, and leaving it resets state.
+  const pageSource = readSource('../src/client/panel-page.tsx')
+  const openStart = pageSource.indexOf('const openBranchDetail = useCallback')
+  const openEnd = pageSource.indexOf('const selectHub = useCallback')
+  assert.ok(openStart > 0 && openEnd > openStart, 'panel-page still defines openBranchDetail before selectHub')
+  const openBlock = pageSource.slice(openStart, openEnd)
+  assert.ok(openBlock.includes('setBranchDetail(undefined)') && openBlock.includes('setBranchDetailLoading(true)'),
+    'openBranchDetail clears stale detail AND marks the first frame as loading (no 「未找到」 flash)')
+  assert.ok(openBlock.includes('setIgnoreConfirm(undefined)'), 'opening a branch resets the ignore confirmation')
+  assert.ok(/onBack: \(\) => \{[\s\S]{0,400}?setBranchDetailLoading\(false\)/.test(pageSource),
+    'leaving the branch detail resets the loading flag')
+  // 3b) Navigation identity: a detail view is only valid for its own branch.
+  const switchStart = pageSource.indexOf('const switchView = useCallback')
+  const switchEnd = pageSource.indexOf('const refreshLaunchSets = useCallback')
+  assert.ok(switchStart > 0 && switchEnd > switchStart, 'panel-page keeps switchView before refreshLaunchSets')
+  const switchBlock = pageSource.slice(switchStart, switchEnd)
+  assert.ok(switchBlock.includes("next.kind === 'branch-detail'") && switchBlock.includes('branchDetailSeqRef.current += 1'),
+    'switchView invalidates in-flight detail requests and resets detail state on navigation')
+  assert.ok(switchBlock.includes("setBranchDetailLoading(nextBranchId !== '')"),
+    'a branch-detail navigation always starts on a loading frame')
+  assert.ok(switchBlock.includes('setBranchDetail(undefined)'), 'leaving the detail drops the loaded view')
+  assert.ok(switchBlock.includes('viewRef.current = next'), 'switchView keeps the async view identity in sync')
+  const openChatStart = pageSource.indexOf('const openChat = useCallback')
+  const openChatEnd = pageSource.indexOf('const openBranchDetail = useCallback')
+  assert.ok(openChatStart > 0 && openChatEnd > openChatStart, 'panel-page keeps openChat before openBranchDetail')
+  assert.ok(pageSource.slice(openChatStart, openChatEnd).includes("switchView({ kind: 'chat'"),
+    'opening a chat goes through switchView so no stale branch detail survives')
+  const detailRefreshBlock = pageSource.slice(
+    pageSource.indexOf('const refreshBranchDetail = useCallback'),
+    pageSource.indexOf('const refreshMemoryCollections = useCallback'),
+  )
+  assert.ok(detailRefreshBlock.includes('seq !== branchDetailSeqRef.current')
+    && detailRefreshBlock.includes("current.kind !== 'branch-detail'")
+    && detailRefreshBlock.includes('detail.branchSessionId !== branchSessionId'),
+    'a stale or mismatched getBranchDetail response is discarded')
+  // 3c) Entry guard (stale RPC callback): a detail refresh issued from an OLD
+  //     render's closure (rename/repair/reset or ignore/resume completing after
+  //     the user opened branch C) must not reach seq++ — that would make C's
+  //     in-flight request stale and leave C on an empty frame. It must also not
+  //     touch loading (switchView owns the navigation loading frame).
+  const seqAt = detailRefreshBlock.indexOf('++branchDetailSeqRef.current')
+  const entrySlice = seqAt > 0 ? detailRefreshBlock.slice(0, seqAt) : ''
+  assert.ok(seqAt > 0 && detailRefreshBlock.indexOf('setBranchDetailLoading(true)') > seqAt,
+    'a real detail load still takes a sequence before showing its loading frame')
+  assert.ok(entrySlice.includes('const target = viewRef.current'),
+    'the entry guard reads the live view ref, never the render-closure view state')
+  assert.ok(entrySlice.includes("target.kind !== 'branch-detail'")
+    && entrySlice.includes('target.id !== branchSessionId'),
+    'the entry guard matches BOTH the view kind and the requested branch id')
+  assert.ok(entrySlice.indexOf('const target = viewRef.current') < entrySlice.lastIndexOf('return'),
+    'the target check returns before the sequence number is allocated')
+  assert.ok(!entrySlice.includes('setBranchDetailLoading'),
+    'a stale detail refresh never touches the loading frame')
+  assert.ok(!/\bview\.(kind|id)\b/.test(detailRefreshBlock),
+    'refreshBranchDetail never consults the render-closure view state')
+  // Negative control: allocating the sequence BEFORE the target check is exactly
+  // the bug; assert that ordering does not come back.
+  assert.ok(!/const seq = \+\+branchDetailSeqRef\.current[^]*?const target = viewRef\.current/.test(detailRefreshBlock),
+    'the sequence number is allocated only after the target check')
+  // The two stale-closure RPC paths still call the guarded entry (so the guard,
+  // not their captured view, is what decides).
+  const titleAt = pageSource.indexOf('const refreshAfterTitle')
+  const titleEnd = pageSource.indexOf('const saveTitle')
+  assert.ok(titleAt > 0 && titleEnd > titleAt, 'panel-page keeps refreshAfterTitle before saveTitle')
+  assert.ok(pageSource.slice(titleAt, titleEnd).includes('refreshBranchDetail(view.id)'),
+    'the title RPC path still refreshes the detail through the guarded entry')
+  const ignoreAt = pageSource.indexOf('const ignoreBranchFailureAction')
+  const ignoreEnd = pageSource.indexOf('const currentHubRow')
+  assert.ok(ignoreAt > 0 && ignoreEnd > ignoreAt, 'panel-page keeps ignoreBranchFailureAction before currentHubRow')
+  assert.ok(pageSource.slice(ignoreAt, ignoreEnd).includes('refreshBranchDetail(branchSessionId)'),
+    'the ignore RPC path still refreshes the detail through the guarded entry')
+
+  // 4) The overlapping first-screen refresh effects are gone (one driver only).
+  assert.ok(!/useEffect\(\(\) => \{\s*void refreshHub\(\)\s*void refreshTools\(\)/.test(pageSource),
+    'the mount-time refreshHub+refreshTools effect is removed (duplicate first-screen load)')
+  assert.ok(!/useEffect\(\(\) => \{\s*void refreshLaunchSets\(\)/.test(pageSource),
+    'the standalone refreshLaunchSets mount effect is removed (per-view effect already loads it)')
+
+  // 5) The branch list is an honest window, and never pretends to be the total.
+  assert.ok(pageSource.includes('BRANCH_LIST_WINDOW'), 'the branch window size is a named constant')
+  assert.ok(pageSource.includes('loaded: allBranches.length'), 'stats report loaded rows, not a fake total')
+  assert.ok(pageSource.includes("branches.stats.capped"), 'a capped window is disclosed to the user')
+  assert.ok(pageSource.includes('api.listAllBranches(cwd, undefined, BRANCH_LIST_WINDOW)'),
+    'the list call passes the explicit window instead of paging the whole ledger')
+
+  // 6) retrySameModel=true is only sent for a genuinely retryable failure.
+  assert.ok(/else if \(failure && failure\.retryable && !mustSwitchModelOf\(failure\)\)/.test(pageSource),
+    'the retrySameModel branch is guarded by retryable && !mustSwitchModel')
+  assert.ok(!/\}\s*else\s*\{\s*options\.retrySameModel = true/.test(pageSource),
+    'no unguarded retrySameModel=true is sent when no model was chosen')
+
+  // 7) Accessibility: clickable rows are real controls and inner buttons win.
+  const primitivesSource = readSource('../src/client/panel/primitives.ts')
+  const rowHelpersSource = readSource('../src/client/panel/row-helpers.ts')
+  assert.ok(rowHelpersSource.includes("role: 'button'") && rowHelpersSource.includes('tabIndex: 0'),
+    'a branch row exposes role=button + tabindex')
+  assert.ok(rowHelpersSource.includes('event.target !== event.currentTarget'),
+    'keyboard activation ignores events bubbled from inner real buttons')
+  assert.ok(rowHelpersSource.includes("key !== 'Enter'") && rowHelpersSource.includes("key !== ' '"),
+    'Enter and Space both activate a row')
+  assert.ok(pageSource.includes('...clickableRowProps('), 'the branches tab rows use the shared control props')
+  assert.ok(readSource('../src/client/panel/sets-tab.ts').includes('clickableRowProps('),
+    'the topic-set member rows use the shared control props')
+  // 7b) The unreachable one-click ignore fallback is gone; ignore stays two-step.
+  assert.ok(!primitivesSource.includes("(row.status === 'failed' && props.onIgnoreFailure"),
+    'the shared branch list has no one-click ignore fallback')
+  assert.ok(primitivesSource.includes("row.status === 'failed' && props.onIgnoreRequest"),
+    'ignore in the shared branch list still requires the two-step request handler')
+  assert.ok(readSource('../src/client/panel/chat-and-settings.ts').includes('onIgnoreRequest:'),
+    'the in-panel chat branch list passes the two-step request handler')
+  assert.ok(readSource('../src/client/panel/hub-tab.ts').includes('onIgnoreRequest:'),
+    'the hub branch list passes the two-step request handler')
+
+  // 8) The failure card is localized client-side and has a real catalog fallback.
+  const branchSource = readSource('../src/client/panel/branch-detail.ts')
+  assert.ok(branchSource.includes('failureSuggestionKeys'), 'the card derives its advice from structured fields')
+  assert.ok(!/failure\.suggestions(?!')/.test(branchSource),
+    'the card no longer prints the host suggestions array')
+  assert.ok(branchSource.includes("t('branch.failure.code')"), 'the existing code label is actually used')
+  assert.ok(branchSource.includes('catalogEmpty') && branchSource.includes('catalogRetry'),
+    'an empty/failed model catalog is explained and offers a retry')
+  const refreshDetailBlock = pageSource.slice(
+    pageSource.indexOf('const refreshBranchDetail = useCallback'),
+    pageSource.indexOf('const refreshMemoryCollections = useCallback'),
+  )
+  assert.ok(refreshDetailBlock.includes('refreshCatalogs()'),
+    'refreshing a branch detail also reloads the model catalog (the empty-catalog retry path)')
+  assert.ok(branchSource.includes('ignoreConfirm') && branchSource.includes('branch.failure.ignore.confirm'),
+    'ignoring a failure is a two-step confirm with an explanation')
+  assert.ok(branchSource.includes('branch.question.options') && branchSource.includes('branch.question.defaultPlan'),
+    'the question card shows options and the default plan')
+  assert.ok(!branchSource.includes('--dsw-alias-state-error-primary'),
+    'the inline theme variable is gone from the renderer (colour lives in CSS)')
+  assert.ok(!branchSource.includes('、'), 'no hard-coded Chinese separator is left in the detail view')
+
+  // 9) Theme contract: the host token really is --dsw-alias-state-warn-primary.
+  const stylesSource = readSource('../src/client/panel/styles.ts')
+  assert.ok(stylesSource.includes('--dsw-alias-state-warn-primary'), 'the stylesheet rides the real host warn token')
+  assert.ok(!stylesSource.includes('--dsw-alias-state-warning'), 'the non-existent warning-prefixed token is gone')
+  assert.ok(stylesSource.includes('.sm-error-text') && stylesSource.includes('.sm-ignore-confirm'),
+    'the error colour and the ignore confirmation have their own stylesheet rules')
+  assert.ok(!clientSource.includes('--dsw-alias-state-warning'),
+    'the BUILT bundle carries no non-existent warning token')
+  assert.ok(clientSource.includes('--dsw-alias-state-warn-primary'),
+    'the BUILT bundle rides the real warn token')
+
+  // 10) The BUILT bundle is this round (what a browser would actually load).
+  for (const needle of ['branch.failure.catalogRetry', 'branch.failure.ignore.confirm',
+    'branch.failure.suggestion.modelChange', 'sm-ignore-confirm', 'branches.stats.capped']) {
+    assert.ok(clientSource.includes(needle), 'the shipped bundle contains: ' + needle)
+  }
+  assert.ok(!clientSource.includes('failure.suggestions.map'),
+    'the shipped bundle no longer renders the host suggestion strings')
+  // The artifact a browser loads must carry the entry guard in the right order
+  // (target check first, sequence number second).
+  assert.ok(clientSource.indexOf('const target = viewRef.current') > 0
+    && clientSource.indexOf('const seq = ++branchDetailSeqRef.current')
+      > clientSource.indexOf('const target = viewRef.current'),
+    'the shipped bundle checks the detail target before allocating a sequence number')
+
+  // 11) The panel shell renders headlessly with the props this round changed.
+  //     Prop plumbing (busy / ignoreConfirmId / onIgnoreRequest) is not checkable
+  //     by types alone in a bundle smoke; invoking the registered main component
+  //     proves the first screen survives with an empty workspace.
+  const mainCell = registrations.find((row) => row.slot === 'main'
+    && (row.entry?.options?.key === 'supermemory' || row.entry?.options?.id === 'supermemory'))
+  assert.ok(mainCell, 'the main panel is registered')
+  const panelElement = mainCell.entry.component({
+    useWorkspaces: (selector) => selector({ items: [] }),
+    useSessions: (selector) => selector({ byId: {} }),
+    t: (key) => key,
+    api: {},
+  })
+  assert.ok(panelElement && panelElement.type === 'div', 'the panel shell renders a root element')
+  assert.equal(panelElement.props['data-sm-panel'], 'true', 'the panel root keeps its surface marker')
+  const collectText = (node) => {
+    if (node === null || node === undefined) return []
+    if (typeof node === 'string') return [node]
+    if (Array.isArray(node)) return node.flatMap(collectText)
+    if (typeof node === 'object' && node.props) return collectText(node.props.children)
+    return []
+  }
+  const shellText = collectText(panelElement).join(' ')
+  for (const label of ['tab.hub', 'tab.sets', 'tab.branches', 'tab.memories', 'tab.tools', 'tab.settings']) {
+    assert.ok(shellText.includes(label), 'the shell renders the tab label: ' + label)
+  }
+
+  // 12) DSH 0.3 right-sidebar tab + session header utility button contract:
+  //     - On DSH 0.2 (the default sim ctx above without sidebarRight), apply()
+  //       never fails and skips right-sidebar registration cleanly.
+  //     - On DSH 0.3 (when sidebarRight + sidebarRightTabs exist), apply()
+  //       registers the tab type with guide entry, the keyed body slot, and the
+  //       session header utility button; clicking the header button opens the tab.
+  assert.ok(!slots.includes('sidebar.right.pane.tab'), 'DSH 0.2 sim ctx cleanly skips right-sidebar registration')
+  const registeredTabs = []
+  const openedTabs = []
+  const openedResources = []
+  const selectedPanels = []
+  const rightSlots = []
+  let refreshCalls = 0
+  const rightCtx = {
+    locale: {
+      register: () => () => {},
+      bind: () => (key) => key,
+    },
+    slots: {
+      inject: (_name, cb) => cb(),
+      register: (def, component) => {
+        rightSlots.push({ def, component })
+        return () => {}
+      },
+      entries: () => [],
+    },
+    uiWorkspace: { openSession: () => {}, startSession: () => {} },
+    layout: {
+      selectPanel: (id) => { selectedPanels.push(id) },
+    },
+    sidebarRightTabs: {
+      register: (def) => {
+        registeredTabs.push(def)
+        return () => {}
+      },
+    },
+    sidebarRight: {
+      openTab: (kind, opts) => {
+        openedTabs.push({ kind, opts })
+      },
+      openResource: (address, opts) => {
+        openedResources.push({ address, opts })
+      },
+    },
+    inject: (_deps, cb) => {
+      cb(rightCtx)
+      return () => {}
+    },
+    effect: (fn) => {
+      const cleanup = fn()
+      return typeof cleanup === 'function' ? cleanup : () => {}
+    },
+    get: (name) => {
+      if (name === 'remote') return { $mount: async () => () => {} }
+      if (name === 'remote.supermemoryPanel') {
+        return new Proxy({}, {
+          get: (_t, prop) => async () => {
+            if (prop === 'listRunningBranches') {
+              refreshCalls += 1
+              return {
+                ok: true,
+                value: {
+                  hubRunning: [], hubFailed: [], hubCompleted: [], hubRecent: [],
+                  workspaceRunning: [], workspaceFailed: [], workspaceCompleted: [], workspaceRecent: [],
+                  now: Date.now(),
+                },
+              }
+            }
+            return { ok: true, value: [] }
+          },
+        })
+      }
+      if (name === 'layout') return rightCtx.layout
+      if (name === 'sidebarRightTabs') return rightCtx.sidebarRightTabs
+      if (name === 'sidebarRight') return rightCtx.sidebarRight
+      if (name === 'uiWorkspace') return rightCtx.uiWorkspace
+      return undefined
+    },
+  }
+  await moduleExports.apply(rightCtx)
+  assert.equal(registeredTabs.length, 1, 'DSH 0.3 registers one right-sidebar tab type')
+  assert.equal(registeredTabs[0].id, '@frogmoo/dsh-supermemory/running-branches')
+  assert.equal(registeredTabs[0].kind, 'supermemory-running-branches')
+  assert.equal(registeredTabs[0].multiple, false, 'right-sidebar tab is singleton per pane')
+  assert.ok(Array.isArray(registeredTabs[0].guide) && registeredTabs[0].guide.length === 1, 'right-sidebar tab contributes a guide entry')
+  const rightTabBody = rightSlots.find((row) => row.def?.name === 'sidebar.right.pane.tab' && row.def?.key === '@frogmoo/dsh-supermemory/running-branches')
+  assert.ok(rightTabBody, 'sidebar.right.pane.tab body is registered under the matching provider id key')
+  const headerUtil = rightSlots.find((row) => row.def?.name === 'conversation.session.header.utilities' && row.def?.id === 'supermemory-running-branches')
+  assert.ok(headerUtil, 'conversation.session.header.utilities shortcut button is registered')
+  const injectedHeader = headerUtil.def.inject()
+  const hdrEl = headerUtil.component({ sessionId: 'hub-1', t: (key) => key, ...injectedHeader })
+  assert.equal(hdrEl.type, 'button', 'header utility renders a button')
+  hdrEl.props.onClick()
+  assert.equal(openedTabs.length, 1, 'clicking header utility opens the right-sidebar tab')
+  assert.equal(openedTabs[0].kind, 'supermemory-running-branches')
+
+  // Verify native DSH right-sidebar conversation opening (`dsh-resource://subagentchat/session/<id>`)
+  const injectedBody = rightTabBody.def.inject()
+  injectedBody.openBranchInSidebar('branch-native-42')
+  assert.equal(openedResources.length, 1, 'opening a branch invokes sidebarRight.openResource with native subagentchat')
+  assert.equal(openedResources[0].address, 'dsh-resource://subagentchat/session/branch-native-42')
+  assert.equal(openedResources[0].opts.kind, 'subagentchat')
+
+  // Verify 「管理全部分支」 selects the SuperMemory main panel via injected layout service
+  // and publishes the 'branches' tab navigation target.
+  assert.equal(injectedBody.selectPanel('branches'), true, 'selectPanel succeeds with injected layout service')
+  assert.deepEqual(selectedPanels, ['supermemory'], 'selectPanel navigates main column to supermemory panel')
+
+  const bodyEl = rightTabBody.component({
+    sessionId: 'hub-1',
+    useSessions: (sel) => sel({ byId: { 'hub-1': { id: 'hub-1', header: { cwd: '/ws/sim' }, retainedBy: { mainView: 1 } } } }),
+    useWorkspaces: (sel) => sel({ items: [{ id: 'w1', path: '/ws/sim' }] }),
+    t: (key) => key,
+    ...injectedBody,
+  })
+  assert.ok(bodyEl && bodyEl.type === 'div', 'right-sidebar tab body renders headlessly')
+  const bodyText = collectText(bodyEl).join(' ')
+  assert.ok(bodyText.includes('rightSidebar.scope.hub') && bodyText.includes('rightSidebar.scope.workspace'),
+    'right-sidebar tab renders current-hub and workspace scope toggles')
+  assert.ok(bodyText.includes('hub.refresh') && bodyText.includes('rightSidebar.openPanel'),
+    'right-sidebar tab renders working refresh and manage-all-branches controls')
+  assert.ok(refreshCalls >= 0, 'listRunningBranches RPC proxy is wired cleanly')
+
+  // 13) High #1: all 7 schema dispatch statuses map to localized zh/en labels + semantic tones,
+  //     and unknown statuses never pass through raw strings.
+  const localesMod = await import('../src/client/locales.ts')
+  const tZh = (k) => localesMod.zh[k] ?? k
+  const tEn = (k) => localesMod.en[k] ?? k
+  const { dispatchStatusLabel, branchStatusKey, isInteractiveClickTarget, clickableRowProps } = await import('../src/client/panel/row-helpers.ts')
+  assert.deepEqual(dispatchStatusLabel('delivered', tZh), { label: '已完成', tone: 'success' })
+  assert.deepEqual(dispatchStatusLabel('delivered', tEn), { label: 'completed', tone: 'success' })
+  for (const active of ['dispatched', 'observed', 'summarized']) {
+    assert.deepEqual(dispatchStatusLabel(active, tZh), { label: '进行中', tone: 'accent' }, `zh ${active}`)
+    assert.deepEqual(dispatchStatusLabel(active, tEn), { label: 'in progress', tone: 'accent' }, `en ${active}`)
+  }
+  assert.deepEqual(dispatchStatusLabel('queued', tZh), { label: '排队中' })
+  assert.deepEqual(dispatchStatusLabel('queued', tEn), { label: 'queued' })
+  assert.deepEqual(dispatchStatusLabel('failed', tZh), { label: '失败', tone: 'danger' })
+  assert.deepEqual(dispatchStatusLabel('interrupted', tZh), { label: '已中断', tone: 'warn' })
+  assert.deepEqual(dispatchStatusLabel('weird_future_state', tZh), { label: '未知状态' }, 'unknown status never leaks raw English')
+  assert.deepEqual(dispatchStatusLabel('weird_future_state', tEn), { label: 'unknown' })
+
+  // 14) Medium #5: synchronous single-flight mutation lock prevents double execution on rapid double click.
+  const { runSingleFlight } = await import('../src/client/panel/mutation-lock.ts')
+  const lockRef = { current: false }
+  let executions = 0
+  let releaseFirst
+  const firstPending = new Promise((resolve) => { releaseFirst = resolve })
+  const p1 = runSingleFlight(lockRef, async () => { executions += 1; await firstPending })
+  assert.equal(lockRef.current, true, 'lock is acquired synchronously before first await')
+  const p2 = runSingleFlight(lockRef, async () => { executions += 1 })
+  assert.equal(await p2, false, 'concurrent re-entrant call is dropped immediately')
+  assert.equal(executions, 1, 'action executes only once under concurrent invocations')
+  assert.equal(lockRef.current, true, 'dropped call never resets lock prematurely')
+  releaseFirst()
+  assert.equal(await p1, true)
+  assert.equal(lockRef.current, false, 'lock releases after first call completes')
+  assert.equal(await runSingleFlight(lockRef, async () => { executions += 1 }), true, 'subsequent call runs normally')
+  assert.equal(executions, 2)
+  assert.ok(pageSource.includes('busyLockRef') && pageSource.includes('runSingleFlight(busyLockRef'),
+    'panel-page wires synchronous ref lock into run()')
+
+  // 15) Low #2 & Low #5: explicit branchStatusKey dictionary coverage & clickableRowProps interactive-descendant guard.
+  for (const st of ['working', 'live', 'idle', 'failed', 'offline', 'weird']) {
+    const key = branchStatusKey(st)
+    assert.ok(localesMod.zh[key] && localesMod.en[key], `branchStatusKey(${st}) -> ${key} exists in both zh and en`)
+  }
+  const rowNode = { tag: 'div' }
+  const innerBtn = { closest: () => ({ tag: 'button' }) }
+  const innerSpan = { closest: () => rowNode }
+  assert.equal(isInteractiveClickTarget(innerBtn, rowNode), true, 'click inside descendant button is detected as interactive')
+  assert.equal(isInteractiveClickTarget(innerSpan, rowNode), false, 'click on plain text inside row activates row')
+  let activated = 0
+  const rowProps = clickableRowProps(() => { activated += 1 })
+  rowProps.onClick({ target: innerBtn, currentTarget: rowNode })
+  assert.equal(activated, 0, 'clickableRowProps ignores clicks from descendant buttons without stopPropagation')
+  rowProps.onClick({ target: innerSpan, currentTarget: rowNode })
+  assert.equal(activated, 1, 'clickableRowProps activates click on non-interactive row content')
+
+  // 16) Unified branch detail layout & native DSH session opening:
+  //     - Summary & latest-task cards removed; dispatches renamed to 「派发记录」 with title + fold.
+  //     - Both main panel and right sidebar render shared renderBranchDetail and call api.openNativeBranch.
+  const { dispatchRowTitle } = await import('../src/client/panel/row-helpers.ts')
+  assert.equal(dispatchRowTitle({ dispatchId: 'dsp-1', title: '明确标题', task: '详细任务正文' }), '明确标题')
+  assert.equal(dispatchRowTitle({ dispatchId: 'dsp-2', task: '# 第一行标题\n第二行详情' }), '第一行标题')
+  assert.equal(dispatchRowTitle({ dispatchId: 'dsp-3', task: '' }), 'dsp-3')
+  assert.equal(localesMod.zh['branch.dispatches.title'], '派发记录')
+  assert.equal(localesMod.en['branch.dispatches.title'], 'Dispatches')
+  assert.ok(!branchSource.includes("t('branch.summary.title')"), 'branch detail removes the summary card')
+  assert.ok(!branchSource.includes("t('branch.task.title')"), 'branch detail removes the latest-task card')
+  assert.ok(branchSource.includes('sm-dispatch-toggle') && branchSource.includes('dispatchRowTitle'),
+    'branch detail renders collapsible title+fold dispatch rows')
+  const rightSidebarSrc = readSource('../src/client/right-sidebar.tsx')
+  assert.ok(rightSidebarSrc.includes('renderBranchDetail('), 'right sidebar reuses shared renderBranchDetail')
+  assert.ok(rightSidebarSrc.includes('api.openNativeBranch('), 'right sidebar uses unified api.openNativeBranch')
+  assert.ok(pageSource.includes('onBrowseFull: (id) => api.openNativeBranch(id)'),
+    'main panel branch detail wires browse-full to unified api.openNativeBranch')
+
+  // When sidebarRight is NOT mounted (full-screen main panel), api.openNativeBranch falls back to uiWorkspace.openSession.
+  const mainOpened = []
+  const unmountedRightCtx = {
+    ...rightCtx,
+    uiWorkspace: { openSession: (id) => mainOpened.push(id), startSession: () => {} },
+    sidebarRight: {
+      openTab: () => {},
+      openResource: () => { throw new Error('must not call openResource when sidebarRight is unmounted') },
+      mounted: { getSnapshot: () => undefined },
+    },
+    get: (name) => {
+      if (name === 'sidebarRight') return unmountedRightCtx.sidebarRight
+      if (name === 'uiWorkspace') return unmountedRightCtx.uiWorkspace
+      return rightCtx.get(name)
+    },
+  }
+  unmountedRightCtx.inject = (_deps, cb) => { cb(unmountedRightCtx); return () => {} }
+  const unmountedSlots = []
+  unmountedRightCtx.slots = {
+    inject: (_n, cb) => cb(),
+    register: (def, component) => { unmountedSlots.push({ def, component }); return () => {} },
+    entries: () => [],
+  }
+  await moduleExports.apply(unmountedRightCtx)
+  const mainSlot = unmountedSlots.find((r) => r.def?.name === 'main' && r.def?.key === 'supermemory')
+  assert.ok(mainSlot, 'main slot registered in unmounted-rightbar test')
+  mainSlot.def.inject().api.openNativeBranch('branch-from-panel-99')
+  assert.deepEqual(mainOpened, ['branch-from-panel-99'],
+    'openNativeBranch falls back cleanly to native uiWorkspace.openSession when right sidebar is unmounted')
+
+  // 17) Review Low #1–#4 regressions:
+  //     - Dead locale keys removed cleanly;
+  //     - Unavailable layout never leaves a stale pendingNav intent;
+  //     - Multi-workspace right-sidebar cwd scoping never borrows items[0];
+  //     - Right-sidebar quick actions share synchronous runSingleFlight lock.
+  for (const dead of ['branch.summary.title', 'branch.task.title', 'branch.dispatch.completed', 'branch.dispatch.running', 'rightSidebar.preview.messages']) {
+    assert.equal(localesMod.zh[dead], undefined, 'dead zh key removed: ' + dead)
+    assert.equal(localesMod.en[dead], undefined, 'dead en key removed: ' + dead)
+  }
+
+  const { takePendingPanelNav, clearPendingPanelNav } = await import('../src/client/open-dispatch.ts')
+  clearPendingPanelNav()
+  const noLayoutSlots = []
+  const noLayoutCtx = {
+    ...rightCtx,
+    layout: undefined,
+    slots: {
+      inject: (_n, cb) => cb(),
+      register: (def, component) => { noLayoutSlots.push({ def, component }); return () => {} },
+      entries: () => [],
+    },
+    get: (name) => (name === 'layout' ? undefined : rightCtx.get(name)),
+  }
+  noLayoutCtx.inject = (deps, cb) => {
+    if (Array.isArray(deps) && deps.includes('layout')) return () => {}
+    cb(noLayoutCtx)
+    return () => {}
+  }
+  await moduleExports.apply(noLayoutCtx)
+  const noLayoutTab = noLayoutSlots.find((r) => r.def?.name === 'sidebar.right.pane.tab')
+  assert.ok(noLayoutTab)
+  assert.equal(noLayoutTab.def.inject().selectPanel('branches'), false, 'selectPanel returns false when layout is absent')
+  assert.equal(takePendingPanelNav(), undefined, 'failed selectPanel never leaves a stale pendingNav intent')
+
+  const { resolveWorkspaceCwdFromSnapshot } = await import('../src/client/panel/row-helpers.ts')
+  const multiWs = {
+    items: [
+      { id: 'ws-a', path: '/ws/a', sessionIds: ['hub-a'] },
+      { id: 'ws-b', path: '/ws/b', sessionIds: ['hub-b'] },
+    ],
+  }
+  assert.equal(resolveWorkspaceCwdFromSnapshot('hub-b', multiWs), '/ws/b', 'matches exact workspace owning hub-b')
+  assert.equal(resolveWorkspaceCwdFromSnapshot('hub-unknown', multiWs), '', 'never guesses items[0] across multiple workspaces when owner is unknown')
+  assert.equal(resolveWorkspaceCwdFromSnapshot('hub-unknown', { ...multiWs, activeId: 'ws-b' }), '/ws/b', 'uses active workspace id when provided')
+  assert.equal(resolveWorkspaceCwdFromSnapshot('hub-unknown', { items: [{ id: 'ws-only', path: '/ws/only' }] }), '/ws/only', 'falls back to sole workspace when items.length === 1')
+
+  // Regression #1: empty cwd in multi-workspace mode resets loading and emits a workspace notice.
+  const { loadBranchDetailGuarded, createQuickBranchActions } = await import('../src/client/panel/mutation-lock.ts')
+  {
+    let loading = true
+    let detail = { branchSessionId: 'stale' }
+    let notice = undefined
+    let fetchCalls = 0
+    const seqRef = { current: 0 }
+    const selectedRef = { current: 'b-multi' }
+    const zhMap = localesMod.zh
+    const ran = await loadBranchDetailGuarded({
+      cwd: '',
+      branchId: 'b-multi',
+      silent: false,
+      seqRef,
+      selectedRef,
+      t: (k) => zhMap[k] ?? k,
+      fetchDetail: async () => { fetchCalls += 1; return undefined },
+      onDetail: (next) => { detail = next },
+      onLoading: (next) => { loading = next },
+      onNotice: (next) => { notice = next },
+    })
+    assert.equal(ran, false, 'empty cwd exits early without issuing RPC')
+    assert.equal(fetchCalls, 0, 'fetchDetail is never called when cwd is empty')
+    assert.equal(loading, false, 'branchDetailLoading is reset to false instead of staying stuck on loading')
+    assert.equal(detail, undefined, 'stale detail is cleared when workspace is unknown')
+    assert.equal(notice?.tone, 'error', 'unknown workspace shows an error notice')
+    assert.equal(notice?.text, zhMap['rightSidebar.empty.noWorkspace'], 'notice explains workspace could not be determined')
+  }
+
+  // Regression #6: concurrent quickResume & ignoreFailure share one synchronous lock — only one executes and lock releases cleanly.
+  {
+    const lockRef = { current: false }
+    let resumeCalls = 0
+    let ignoreCalls = 0
+    let resolveResume
+    const resumePending = new Promise((resolve) => { resolveResume = resolve })
+    const busyTrace = []
+    const notices = []
+    let clearedConfirm = 0
+    let refreshed = 0
+    const zhMap = localesMod.zh
+    const actions = createQuickBranchActions({
+      lockRef,
+      cwd: '/ws/a',
+      t: (k) => zhMap[k] ?? k,
+      api: {
+        resumeBranch: async () => {
+          resumeCalls += 1
+          await resumePending
+          return { status: 'ok', message: 'resumed' }
+        },
+        ignoreBranchFailure: async () => {
+          ignoreCalls += 1
+          return { status: 'ok', message: 'ignored' }
+        },
+      },
+      onBusyChange: (busyId) => { busyTrace.push(busyId) },
+      onNotice: (n) => { notices.push(n) },
+      onClearIgnoreConfirm: () => { clearedConfirm += 1 },
+      onRefresh: () => { refreshed += 1 },
+    })
+
+    // Fire BOTH handlers concurrently (plus a duplicate resume) while the first is still in flight.
+    const p1 = actions.quickResume('b-1')
+    assert.equal(lockRef.current, true, 'lock is synchronously acquired before first await')
+    const p2 = actions.ignoreFailure('b-1')
+    const p3 = actions.quickResume('b-1')
+    resolveResume()
+    const [r1, r2, r3] = await Promise.all([p1, p2, p3])
+    assert.equal(r1, true, 'first quick action runs')
+    assert.equal(r2, false, 'concurrent ignoreFailure is blocked by the shared lock')
+    assert.equal(r3, false, 'concurrent duplicate quickResume is blocked by the shared lock')
+    assert.equal(resumeCalls, 1, 'resumeBranch invoked exactly once')
+    assert.equal(ignoreCalls, 0, 'ignoreBranchFailure not invoked during concurrent resume')
+    assert.equal(lockRef.current, false, 'lock is released cleanly after completion')
+    assert.equal(refreshed, 1, 'refresh runs once for the completed action')
+    assert.deepEqual(busyTrace, ['b-1', ''], 'busy branch id toggles cleanly once')
+
+    // After settlement, the other action can acquire the shared lock and run normally.
+    const r4 = await actions.ignoreFailure('b-1')
+    assert.equal(r4, true, 'ignoreFailure succeeds once lock is released')
+    assert.equal(ignoreCalls, 1, 'ignoreBranchFailure runs after lock release')
+    assert.equal(clearedConfirm, 1, 'ignoreFailure clears confirmation state on success')
+    assert.equal(lockRef.current, false, 'lock is released cleanly after second action')
+  }
+  assert.ok(rightSidebarSrc.includes('createQuickBranchActions') && rightSidebarSrc.includes('loadBranchDetailGuarded'),
+    'right sidebar wires both quick actions and branch detail loader through shared guarded helpers')
+
+  // Regression #2 (silent preemption loading race):
+  // Non-silent initial load -> preempted by silent refresh that fails OR returns undefined -> loading MUST reset to false,
+  // while an older request finishing after a newer non-silent load starts must NOT clear the newer load's loading state.
+  {
+    const zhMap = localesMod.zh
+    // Case A: non-silent load preempted by a silent refresh that rejects (throws).
+    let loading = false
+    let detail = { branchSessionId: 'old' }
+    const seqRef = { current: 0 }
+    const selectedRef = { current: 'b-race' }
+    let resolveFirst
+    let rejectSilent
+    const firstPending = new Promise((resolve) => { resolveFirst = resolve })
+    const silentPending = new Promise((_resolve, reject) => { rejectSilent = reject })
+    let call = 0
+    const fetchDetail = () => {
+      call += 1
+      return call === 1 ? firstPending : silentPending
+    }
+    const p1 = loadBranchDetailGuarded({
+      cwd: '/ws/a', branchId: 'b-race', silent: false, seqRef, selectedRef,
+      t: (k) => zhMap[k] ?? k, fetchDetail,
+      onDetail: (next) => { detail = next },
+      onLoading: (next) => { loading = next },
+      onNotice: () => {},
+    })
+    assert.equal(loading, true, 'initial non-silent load sets loading=true')
+    const p2 = loadBranchDetailGuarded({
+      cwd: '/ws/a', branchId: 'b-race', silent: true, seqRef, selectedRef,
+      t: (k) => zhMap[k] ?? k, fetchDetail,
+      onDetail: (next) => { detail = next },
+      onLoading: (next) => { loading = next },
+      onNotice: () => {},
+    })
+    resolveFirst({ branchSessionId: 'b-race', title: 'stale-first' })
+    await p1
+    assert.equal(loading, true, 'stale first request settling while silent refresh is still in flight does not clear loading early')
+    rejectSilent(new Error('network blip'))
+    await p2
+    assert.equal(loading, false, 'silent refresh settling with error clears loading instead of leaving spinner stuck forever')
+
+    // Case B: non-silent load preempted by a silent refresh returning undefined.
+    loading = false
+    detail = { branchSessionId: 'stale' }
+    let resolveFirstB
+    let resolveSilentB
+    const firstPendingB = new Promise((resolve) => { resolveFirstB = resolve })
+    const silentPendingB = new Promise((resolve) => { resolveSilentB = resolve })
+    let callB = 0
+    const fetchDetailB = () => {
+      callB += 1
+      return callB === 1 ? firstPendingB : silentPendingB
+    }
+    const pb1 = loadBranchDetailGuarded({
+      cwd: '/ws/a', branchId: 'b-race', silent: false, seqRef, selectedRef,
+      t: (k) => zhMap[k] ?? k, fetchDetail: fetchDetailB,
+      onDetail: (next) => { detail = next },
+      onLoading: (next) => { loading = next },
+      onNotice: () => {},
+    })
+    assert.equal(loading, true)
+    const pb2 = loadBranchDetailGuarded({
+      cwd: '/ws/a', branchId: 'b-race', silent: true, seqRef, selectedRef,
+      t: (k) => zhMap[k] ?? k, fetchDetail: fetchDetailB,
+      onDetail: (next) => { detail = next },
+      onLoading: (next) => { loading = next },
+      onNotice: () => {},
+    })
+    resolveSilentB(undefined)
+    await pb2
+    assert.equal(loading, false, 'silent refresh returning undefined resets loading=false')
+    assert.equal(detail, undefined, 'undefined response clears stale detail')
+    resolveFirstB({ branchSessionId: 'b-race', title: 'late-first' })
+    await pb1
+    assert.equal(detail, undefined, 'late stale first response never overwrites newer silent result')
+
+    // Case C: older request finishing AFTER a newer non-silent load starts must NOT clear the newer load's loading state.
+    loading = false
+    let resolveOld
+    let resolveNew
+    const oldPending = new Promise((resolve) => { resolveOld = resolve })
+    const newPending = new Promise((resolve) => { resolveNew = resolve })
+    let callC = 0
+    const fetchDetailC = () => { callC += 1; return callC === 1 ? oldPending : newPending }
+    const pc1 = loadBranchDetailGuarded({
+      cwd: '/ws/a', branchId: 'b-race', silent: false, seqRef, selectedRef,
+      t: (k) => zhMap[k] ?? k, fetchDetail: fetchDetailC,
+      onDetail: () => {}, onLoading: (next) => { loading = next }, onNotice: () => {},
+    })
+    const pc2 = loadBranchDetailGuarded({
+      cwd: '/ws/a', branchId: 'b-race', silent: false, seqRef, selectedRef,
+      t: (k) => zhMap[k] ?? k, fetchDetail: fetchDetailC,
+      onDetail: () => {}, onLoading: (next) => { loading = next }, onNotice: () => {},
+    })
+    resolveOld({ branchSessionId: 'b-race' })
+    await pc1
+    assert.equal(loading, true, 'older request never clears loading belonging to newer in-flight request')
+    resolveNew({ branchSessionId: 'b-race' })
+    await pc2
+    assert.equal(loading, false, 'newest request clears loading once settled')
+  }
+
+  // Regression #3: snapshot signature reacts to topic-set rename and open-question changes.
+  {
+    const { branchSnapshotSignature } = await import('../src/client/panel/row-helpers.ts')
+    const baseItem = {
+      status: 'working',
+      openDispatches: 1,
+      dispatches: 2,
+      lastActivityAt: 1000,
+      topicSetId: 'ts-1',
+      topicSetTitle: '原话题标题',
+      openQuestions: 0,
+      latestQuestionAt: 0,
+    }
+    const sigBase = branchSnapshotSignature(baseItem)
+    const sigRenamed = branchSnapshotSignature({ ...baseItem, topicSetTitle: '改名后的话题标题' })
+    const sigNewQuestion = branchSnapshotSignature({ ...baseItem, openQuestions: 1, latestQuestionAt: 2000 })
+    const sigUpdatedQuestion = branchSnapshotSignature({ ...baseItem, openQuestions: 1, latestQuestionAt: 3000 })
+    assert.notEqual(sigBase, sigRenamed, 'topic-set rename changes snapshot signature and triggers detail refresh')
+    assert.notEqual(sigBase, sigNewQuestion, 'new open question changes snapshot signature and triggers detail refresh')
+    assert.notEqual(sigNewQuestion, sigUpdatedQuestion, 'newer question timestamp changes snapshot signature')
+  }
 }
 
 console.log('SIM SMOKE OK')

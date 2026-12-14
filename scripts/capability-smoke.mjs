@@ -847,6 +847,86 @@ const legacyCapSpec = {
   ok('R55-3 路由与提示：HUB_ROLE_TEXT 能力检查+派发指令；索引卡「中枢只读，执行需派发分支」；面板锁定/不可执行徽标已接线')
 }
 
+
+// ---- R63-1 宿主兼容：0.2 回退停用真正注销；0.3 rowId 作用域只删本行 ----
+// DSH 0.2.x: ctx.tools.register(def, { when }) only, ONE global registration per
+// tool name. DSH 0.3.x: tools.include({ get, getAll }) scoped sources keyed by row.
+{
+  // --- 0.2.x fallback ---
+  const store = fakeStore()
+  let disposed = 0
+  const registered = []
+  const ctx02 = {
+    tools: {
+      register: (def, opts) => { registered.push({ def, opts }); return () => { disposed += 1 } },
+      get: () => undefined,
+    },
+  }
+  const reg = await capability.registerCapability(ctx02, store, {
+    name: 'r63-legacy-off', title: '0.2 回退', description: '0.2 注销测试', entry: 'echo legacy-off', scope: ws, dryRunArg: '--dry-run',
+  }, workspaceKey)
+  assert.equal(reg.status, 'ok', reg.message)
+  assert.equal(registered.length, 1, "the 0.2 host registers one tool")
+  assert.ok(capability.liveCapabilityToolNames.has('sm_cap_r63_legacy_off'), 'the 0.2 registration is live')
+  const off = await capability.setCapabilityEnabled(ctx02, store, reg.id, false)
+  assert.equal(off.status, 'ok', off.message)
+  assert.equal(disposed, 1, 'DSH 0.2 disable releases the registered handle exactly once')
+  assert.equal(capability.liveCapabilityToolNames.has('sm_cap_r63_legacy_off'), false, 'the tool name is no longer live after disable')
+  await capability.setCapabilityEnabled(ctx02, store, reg.id, false)
+  assert.equal(disposed, 1, 'a second disable does not dispose twice')
+  const on = await capability.setCapabilityEnabled(ctx02, store, reg.id, true)
+  assert.equal(on.status, 'ok', on.message)
+  assert.equal(registered.length, 2, 're-enable registers the tool again')
+  assert.ok(capability.liveCapabilityToolNames.has('sm_cap_r63_legacy_off'), 'the re-registered tool is live')
+  await capability.setCapabilityEnabled(ctx02, store, reg.id, false)
+  assert.equal(disposed, 2, 'each registration has exactly one disposer call')
+  assert.equal(capability.liveCapabilityToolNames.has('sm_cap_r63_legacy_off'), false, 'the tool name is gone again')
+
+  // The name-tracked layer is the legacy 0.2 handle shape: a rowId-scoped dispose
+  // must still release it (this is the original regression, kept explicit even
+  // though new 0.2 registrations are tracked by row id).
+  let nameDisposed = 0
+  capability.trackLiveCapability('sm_cap_r63_name_only', () => { nameDisposed += 1 })
+  capability.disposeCapabilityTool('sm_cap_r63_name_only', 'row-missing')
+  assert.equal(nameDisposed, 1, 'a rowId miss still releases a legacy name-tracked handle')
+  assert.equal(capability.liveCapabilityToolNames.has('sm_cap_r63_name_only'), false, 'the legacy name is no longer live')
+
+  // --- 0.3.x scoped include(): a rowId dispose must not touch another row ---
+  const scopedStore = { ...fakeStore(), hubs: table() }
+  const sources = []
+  const ctx03 = {
+    tools: {
+      include: (source) => { sources.push(source); return () => { const index = sources.indexOf(source); if (index >= 0) sources.splice(index, 1) } },
+      register: () => { throw new Error('a 0.3 host must use tools.include()') },
+    },
+  }
+  const dirB = join(root, 'r63-other-ws')
+  mkdirSync(join(dirB, '.git'), { recursive: true })
+  const wsB = workspaceKeyOf(dirB)
+  const a = await capability.registerCapability(ctx03, scopedStore, { name: 'r63-scope-a', description: 'A', entry: 'echo a', scope: ws }, workspaceKey)
+  const b = await capability.registerCapability(ctx03, scopedStore, { name: 'r63-scope-b', description: 'B', entry: 'echo b', scope: dirB }, wsB)
+  assert.equal(a.status, 'ok', a.message)
+  assert.equal(b.status, 'ok', b.message)
+  assert.equal(sources.length, 1, "all capabilities mount through one scoped source")
+  const source = sources[0]
+  const agentA = { id: 'branch-r63-a', session: { header: { cwd: ws } } }
+  const agentB = { id: 'branch-r63-b', session: { header: { cwd: dirB } } }
+  const names = (agent) => source.getAll(agent).map((def) => def.name)
+  assert.ok(names(agentA).includes('sm_cap_r63_scope_a'))
+  assert.ok(names(agentB).includes('sm_cap_r63_scope_b'))
+  await capability.setCapabilityEnabled(ctx03, scopedStore, a.id, false)
+  assert.equal(names(agentA).includes('sm_cap_r63_scope_a'), false, 'the rowId dispose removes only that row')
+  assert.ok(names(agentB).includes('sm_cap_r63_scope_b'), 'the other workspace capability stays visible')
+  assert.equal(capability.liveCapabilityToolNames.has('sm_cap_r63_scope_a'), false)
+  assert.ok(capability.liveCapabilityToolNames.has('sm_cap_r63_scope_b'), 'the live name set still carries the other row')
+  capability.disposeCapabilityTool('sm_cap_r63_scope_b', 'row-does-not-exist')
+  assert.ok(names(agentB).includes('sm_cap_r63_scope_b'), 'a rowId miss never disposes another row\'s tool')
+  const deleted = await capability.deleteCapability(ctx03, scopedStore, b.id)
+  assert.equal(deleted.status, 'ok', deleted.message)
+  assert.equal(names(agentB).includes('sm_cap_r63_scope_b'), false, 'delete removes this row only')
+  ok('R63-1 宿主兼容：0.2 回退停用后工具名不可见且 disposer 恰好一次；0.3 rowId 只删本行、未命中不误删')
+}
+
 rmSync(root, { recursive: true, force: true })
 console.log('\ncapability-smoke: ' + passed + ' groups passed')
 process.exit(0)

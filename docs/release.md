@@ -52,6 +52,11 @@ GitHub 对每个已发布 Release 自动提供两个源码归档（由 tag 指�
    pnpm smoke       # 17 套主冒烟全绿（另有链外 pnpm smoke:badge，7 组）
    ```
 
+   宿主兼容口径：`pnpm typecheck` 用仓库 `_dsh_src/` 里的 DSH 0.2.2-rc.3 类型编译，
+   覆盖 0.2.x 回退路径的类型面；0.3.x 的 `tools.include({ get, getAll })` 作用域注册由
+   `workspace-scope-smoke`（W7）与 `capability-smoke` 的宿主兼容组覆盖。`engines.dsh` 声明
+   `>=0.2.0 <0.4.0`，发布时不为任何运行版本申请兼容豁免。
+
 5. 确认 v1.3.5 及以前的 tag / Release / 资产没有被改动。
 
 ## 3. 单条提交 + 附注 tag + 双推

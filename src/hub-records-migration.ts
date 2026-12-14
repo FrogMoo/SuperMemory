@@ -249,7 +249,7 @@ export async function migrateHubSessionRecords(
     const sessionId = String(header.id ?? '')
     if (!sessionId.startsWith(HUB_ID_PREFIX)) continue
     if (header.parentSession) continue
-    if (header.origin === 'subagent') continue
+    if (header.origin === 'subagent' || header.origin === 'side') continue
     if (!header.cwd) continue
     const workspaceKey = workspaceKeyOf(header.cwd)
     if (scope && !scope.has(workspaceKey)) continue

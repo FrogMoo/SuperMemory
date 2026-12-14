@@ -59,19 +59,22 @@ const CHAT_LOCALE_NS = 'chat'
 /**
  * Delegation props for the host's shipped renderer.
  *
- * The shipped UserMessageNodeView needs `t` (from `locale`) and
- * `renderSlotChain` (from a declared child, or an injected no-op); the
- * turn-trigger/context views need `t`. The host injects both through our
- * registration, but a shell that binds our cell without the locale/child face
- * must not turn every ordinary message into a crashed slot entry, so fill the
- * missing two defensively. A no-op `renderSlotChain` drops the
- * `conversation.chat.user.before` decoration of a delegated user message —
- * documented in DEV-NOTES §43.
+ * The shipped UserMessageNodeView needs `t` (from `locale`), `renderSlotChain`
+ * (`conversation.chat.user.before`) and — starting in DSH 0.3 — `renderSlot`
+ * (`conversation.chat.user-actions` when `node.kind === 'user'` and
+ * `data.messageId !== undefined`); `UserStyleBubble` also calls
+ * `renderFactorySlot`. The host injects them through our registration, but a
+ * shell that binds our cell without the locale/child face must not throw on an
+ * ordinary user message — throwing causes DSH's SlotCore to abdicate our
+ * shadowing `'user'` cell, turning every branch dispatch card back into a
+ * plain conversation bubble. Fill the missing helpers defensively.
  */
 function delegationProps(props: Record<string, unknown>, env: ChatCardEnv | undefined): Record<string, unknown> {
   const next: Record<string, unknown> = { ...props }
   if (typeof next.t !== 'function' && env) next.t = env.t
   if (typeof next.renderSlotChain !== 'function') next.renderSlotChain = () => null
+  if (typeof next.renderSlot !== 'function') next.renderSlot = () => null
+  if (typeof next.renderFactorySlot !== 'function') next.renderFactorySlot = () => null
   return next
 }
 
@@ -237,13 +240,18 @@ function registerCell(ctx: Context, key: CardCell): () => void {
         t: translator(ctx),
         findOriginal: (target: string, ours: string) => findOriginal(ctx, target as CardCell, ours),
       },
-      // R33: `user` and `steering` share UserMessageNodeView, which calls
-      // renderSlotChain unconditionally. Declaring the `conversation.chat.user.before`
-      // child here would fail activation (the shipped `user` entry already owns
-      // that declaration), so inject the same no-op the shipped `steering` entry
-      // uses. Cost: the user-before decoration chain is not rendered for
-      // delegated messages (DEV-NOTES §43).
-      ...(key === 'user' || key === 'steering' ? { renderSlotChain: () => null } : {}),
+      // R33 + DSH 0.3: `user` and `steering` share UserMessageNodeView, which
+      // calls `renderSlotChain('conversation.chat.user.before', ...)` and
+      // (in DSH 0.3+) `renderSlot('conversation.chat.user-actions', ...)` when
+      // `node.kind === 'user' && data.messageId !== undefined`. Declaring those
+      // children here would fail activation (the shipped `user` entry already
+      // owns both declarations), so inject the exact same no-ops the shipped
+      // `steering` entry uses. Without `renderSlot`, the very first ordinary
+      // user message crashes our shadowing cell and SlotCore abdicates it,
+      // reverting every branch dispatch card back to a plain user bubble.
+      ...(key === 'user' || key === 'steering'
+        ? { renderSlotChain: () => null, renderSlot: () => null }
+        : {}),
     }),
   }, createCardComponent(key, id))
 }

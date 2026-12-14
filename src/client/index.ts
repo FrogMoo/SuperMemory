@@ -16,10 +16,12 @@ import { PANEL_REMOTE } from './remote.ts'
 import { en, NS, zh } from './locales.ts'
 import { SupermemoryIcon } from './icon.tsx'
 import { SupermemoryPanelPage } from './panel-page.tsx'
-import type { HubBranchView, HubPolicyView, HubSessionView, MemoryCollectionView, MemoryDetailView, MemoryShape, MemoryView, ModelDefaultsView, ModelReasoningView, MutationResult, PanelApi, SessionBadge, SessionChatView, SkillView, TopicSetView } from './panel-page.tsx'
+import type { BranchDetailView, HubBranchView, HubPolicyView, HubSessionView, MemoryCollectionView, MemoryDetailView, MemoryShape, MemoryView, ModelDefaultsView, ModelReasoningView, MutationResult, PanelApi, RunningBranchesSnapshot, SessionBadge, SessionChatView, SkillView, TopicSetView } from './panel-page.tsx'
 import { NewSessionChoice } from './new-session.tsx'
 import { SupermemorySessionBadge, invalidateBadge } from './session-badge.tsx'
 import { attachChatCards } from './chat-card.tsx'
+import { attachRightSidebar, nativeSidebarChatAddress } from './right-sidebar.tsx'
+import { clearPendingPanelNav, publishPanelNav, type PanelNavTarget } from './open-dispatch.ts'
 
 export const name = 'dsh-supermemory-client'
 
@@ -42,7 +44,10 @@ function unwrap<T>(result: RemoteResult<T>): T {
  * Build the panel API the components use: every host-panel call goes through
  * the mounted remote namespace; navigation goes through uiWorkspace.
  */
-function buildApi(ctx: Context): PanelApi | undefined {
+function buildApi(
+  ctx: Context,
+  openNativeBranch: (branchSessionId: string) => void,
+): PanelApi | undefined {
   let namespace: Record<string, ((...args: unknown[]) => Promise<RemoteResult<unknown>>)> | undefined
   try {
     namespace = ctx.get('remote.supermemoryPanel') as typeof namespace
@@ -90,6 +95,10 @@ function buildApi(ctx: Context): PanelApi | undefined {
     // every branch session across sets (optionally filtered to one set).
     listAllTopicSets: (cwd) => call<TopicSetView[]>('listAllTopicSets', cwd),
     listAllBranches: (cwd, topicSetId, limit) => call<HubBranchView[]>('listAllBranches', cwd, topicSetId, limit),
+    listRunningBranches: (cwd, hubSessionId, recentWindowMs) => call<RunningBranchesSnapshot>('listRunningBranches', cwd, hubSessionId, recentWindowMs),
+    getBranchDetail: (cwd, branchSessionId) => call<BranchDetailView | undefined>('getBranchDetail', cwd, branchSessionId),
+    resumeBranch: (cwd, branchSessionId, options) => call<MutationResult>('resumeBranch', cwd, branchSessionId, options),
+    ignoreBranchFailure: (cwd, branchSessionId) => call<MutationResult>('ignoreBranchFailure', cwd, branchSessionId),
     // R19 需求⑤: in-panel conversation (host reads sessionQuery.readSurface).
     readSessionMessages: (sessionId, limit) => call<SessionChatView>('readSessionMessages', sessionId, limit),
     sendSessionMessage: (sessionId, text) => call<MutationResult>('sendSessionMessage', sessionId, text),
@@ -98,7 +107,6 @@ function buildApi(ctx: Context): PanelApi | undefined {
     // is exactly when topic-set membership may have changed, so the panel asks
     // for a re-read instead of leaving a stale hub badge in the sidebar.
     invalidateBadges: (sessionId) => { invalidateBadge(sessionId) },
-    activate: async (sessionId, topicSetId) => call('activate', sessionId, topicSetId),
     updateTopicSetSummary: (id, summary, tags) => call('updateTopicSetSummary', id, summary, tags),
     createTopicSetSession: (cwd, ids, options, firstMessage) => call('createTopicSetSession', cwd, ids, options, firstMessage),
     createHubSession: (cwd, options, firstMessage) => call('createHubSession', cwd, options, firstMessage),
@@ -117,6 +125,7 @@ function buildApi(ctx: Context): PanelApi | undefined {
     // The shell owns both navigations; a missing service must not throw inside
     // a click handler (ctx.get is typed as possibly-undefined).
     openSession: (sessionId) => { ctx.get('uiWorkspace')?.openSession(sessionId as never) },
+    openNativeBranch,
     startSession: () => { ctx.get('uiWorkspace')?.startSession() },
     loadTopicSets: (cwd) => call('listTopicSets', cwd) as Promise<TopicSetView[]>,
   }
@@ -131,12 +140,17 @@ function buildApi(ctx: Context): PanelApi | undefined {
  * yields '' and the New-session entry then leaves the click to the shell
  * instead of creating a session in an unknown workspace.
  */
-function resolveCwd(ctx: Context): string {
+function resolveCwd(ctx: Context, targetSessionId?: string): string {
   try {
     const sessions = ctx.get('sessions') as
       | { list?: { getSnapshot?: () => { byId?: Record<string, { retainedBy?: { mainView?: number }; cwd?: unknown; header?: { cwd?: unknown } }> } } }
       | undefined
     const byId = sessions?.list?.getSnapshot?.()?.byId ?? {}
+    if (targetSessionId) {
+      const direct = byId[targetSessionId]
+      const directCwd = direct?.cwd ?? direct?.header?.cwd
+      if (typeof directCwd === 'string' && directCwd) return directCwd
+    }
     for (const session of Object.values(byId)) {
       if ((session?.retainedBy?.mainView ?? 0) <= 0) continue
       const cwd = session.cwd ?? session.header?.cwd
@@ -147,9 +161,17 @@ function resolveCwd(ctx: Context): string {
   }
   try {
     const workspaces = ctx.get('workspaces') as
-      | { list?: { getSnapshot?: () => { items?: Array<{ path?: unknown }> } } }
+      | { list?: { getSnapshot?: () => { items?: Array<{ path?: unknown; sessionIds?: readonly string[] }> } } }
       | undefined
     const items = workspaces?.list?.getSnapshot?.()?.items ?? []
+    if (targetSessionId) {
+      const matched = items.find((item) => Array.isArray(item?.sessionIds) && item.sessionIds.includes(targetSessionId))
+      if (typeof matched?.path === 'string' && matched.path) return matched.path
+      // Do not guess another workspace's path when multiple workspaces are open
+      // and the target session's workspace could not be identified.
+      if (items.length === 1 && typeof items[0]?.path === 'string' && items[0].path) return items[0].path
+      return ''
+    }
     for (const item of items) {
       if (typeof item?.path === 'string' && item.path) return item.path
     }
@@ -170,13 +192,26 @@ function resolveCwd(ctx: Context): string {
  * neither is usable, so the caller can fall back to opening the created
  * session directly — never a dead click.
  */
-function selectSuperPanel(ctx: Context): boolean {
+interface LayoutLike {
+  selectPanel?: (id: string | null) => unknown
+}
+
+function selectSuperPanel(ctx: Context, injectedLayout?: LayoutLike, targetTab?: PanelNavTarget): boolean {
   try {
-    const holder = ctx as unknown as { layout?: { selectPanel?: (id: string) => unknown } }
-    const layout = holder.layout ?? (ctx.get('layout') as { selectPanel?: (id: string) => unknown } | undefined)
+    const holder = ctx as unknown as {
+      layout?: LayoutLike
+      root?: { get?: (name: string) => unknown; layout?: LayoutLike }
+    }
+    const layout = injectedLayout
+      ?? holder.layout
+      ?? (ctx.get('layout') as LayoutLike | undefined)
+      ?? holder.root?.layout
+      ?? (holder.root?.get?.('layout') as LayoutLike | undefined)
     const select = layout?.selectPanel
     if (typeof select !== 'function') return false
+    if (targetTab) publishPanelNav(targetTab)
     void Promise.resolve(select.call(layout, PANEL_ID)).catch(() => {
+      if (targetTab) clearPendingPanelNav()
       try {
         ctx.get('uiWorkspace')?.startSession()
       } catch {
@@ -185,6 +220,7 @@ function selectSuperPanel(ctx: Context): boolean {
     })
     return true
   } catch {
+    if (targetTab) clearPendingPanelNav()
     return false
   }
 }
@@ -215,7 +251,35 @@ export async function apply(ctx: Context): Promise<void> {
     console.error('supermemory: panel remote mount failed', error)
   }
 
-  const api = buildApi(ctx)
+  // Capture optional DSH 0.3 `sidebarRight` service so `api.openNativeBranch`
+  // works identically from BOTH the SuperMemory main panel and the right sidebar.
+  type SidebarRightLike = NonNullable<Context['sidebarRight']>
+  let sidebarRightService: SidebarRightLike | undefined
+  const openNativeBranch = (branchSessionId: string): void => {
+    const id = String(branchSessionId ?? '').trim()
+    if (!id) return
+    const sr = sidebarRightService
+      ?? ((ctx as unknown as { sidebarRight?: SidebarRightLike }).sidebarRight)
+      ?? (ctx.get('sidebarRight') as SidebarRightLike | undefined)
+    if (sr && typeof sr.openResource === 'function') {
+      const mountedSnapshot = sr.mounted?.getSnapshot?.()
+      // Only open inside the right sidebar when it is actually mounted (or the
+      // host doesn't expose `mounted`). When called from the full-screen
+      // SuperMemory main panel, `mounted` is undefined, so fall through to
+      // `uiWorkspace.openSession(id)` which opens DSH's native conversation directly.
+      if (!sr.mounted || mountedSnapshot !== undefined) {
+        try {
+          sr.openResource(nativeSidebarChatAddress(id), { kind: 'subagentchat' })
+          return
+        } catch (error) {
+          console.error('supermemory: native right-sidebar conversation open failed; falling back to openSession', error)
+        }
+      }
+    }
+    ctx.get('uiWorkspace')?.openSession(id as never)
+  }
+
+  const api = buildApi(ctx, openNativeBranch)
   if (!api) {
     console.error('supermemory: panel remote unavailable; the panel stays empty')
     return
@@ -235,6 +299,34 @@ export async function apply(ctx: Context): Promise<void> {
     } catch (error) {
       console.error(`supermemory: ${label} registration failed`, error)
     }
+  }
+
+  // Capture optional `layout` service via Cordis injection: in Cordis 4,
+  // reflected services not listed in root `inject` only bind inside an
+  // injected scope (fixing dead clicks on `selectPanel`).
+  let layoutService: LayoutLike | undefined
+  const injectable = ctx as unknown as {
+    inject?: (deps: readonly string[], callback: (scope: Context) => void) => unknown
+  }
+  if (typeof injectable.inject === 'function') {
+    contribute('layout binding', () => {
+      injectable.inject!(['layout'], (scope) => {
+        const found = ((scope as unknown as { layout?: LayoutLike }).layout ?? scope.get('layout')) as LayoutLike | undefined
+        layoutService = found
+        scope.effect(() => () => {
+          if (layoutService === found) layoutService = undefined
+        }, 'supermemory: layout ref')
+      })
+    })
+    contribute('sidebarRight binding', () => {
+      injectable.inject!(['sidebarRight'], (scope) => {
+        const found = ((scope as unknown as { sidebarRight?: SidebarRightLike }).sidebarRight ?? scope.get('sidebarRight')) as SidebarRightLike | undefined
+        sidebarRightService = found
+        scope.effect(() => () => {
+          if (sidebarRightService === found) sidebarRightService = undefined
+        }, 'supermemory: sidebarRight ref')
+      })
+    })
   }
 
   // 1. the left-sidebar launcher, beside the plugin/automation panel rows.
@@ -280,7 +372,7 @@ export async function apply(ctx: Context): Promise<void> {
         // and `selectPanel` reveals the panel so the receipt is visible.
         api,
         cwd: () => resolveCwd(ctx),
-        selectPanel: () => selectSuperPanel(ctx),
+        selectPanel: () => selectSuperPanel(ctx, layoutService),
       }),
     }, NewSessionChoice as never)), 'supermemory: new-session entry')
   })
@@ -300,12 +392,30 @@ export async function apply(ctx: Context): Promise<void> {
   //    first message yet — renders neither cell, so a brand-new empty hub
   //    session shows no badge until it has a message.
   contribute('session badge', () => {
-    ctx.effect(() => ctx.slots.inject('sidebar.session.row.trailing', () => ctx.slots.register({
-      name: 'sidebar.session.row.trailing',
-      id: 'supermemory-branch',
-      order: 30,
-      locale: NS,
-      inject: () => ({ api }),
-    }, SupermemorySessionBadge as never)), 'supermemory: session badge')
+    ctx.effect(() => {
+      const dispose = ctx.slots.inject('sidebar.session.row.trailing', () => ctx.slots.register({
+        name: 'sidebar.session.row.trailing',
+        id: 'supermemory-branch',
+        order: 30,
+        locale: NS,
+        inject: () => ({ api }),
+      }, SupermemorySessionBadge as never))
+      // Re-validate cached badges on plugin mount/re-enable so legacy branch
+      // rows recover their 「分支」 badge immediately without a full reload.
+      invalidateBadge()
+      return dispose
+    }, 'supermemory: session badge')
+  })
+
+  // 5. DSH 0.3 right-sidebar page + session-header utility button for hub
+  //    branch overview + native DSH right-sidebar conversation opening
+  //    (gracefully no-ops on DSH 0.2 without sidebarRight).
+  contribute('right sidebar running branches', () => {
+    attachRightSidebar(ctx, {
+      api,
+      t,
+      resolveCwd: (sessionId) => resolveCwd(ctx, sessionId),
+      selectPanel: (targetTab) => selectSuperPanel(ctx, layoutService, targetTab),
+    })
   })
 }

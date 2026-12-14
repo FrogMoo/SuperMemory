@@ -42,5 +42,33 @@ declare module '@deepseek-ai/cordis' {
        */
       startSession(workspaceId?: unknown): void
     }
+    /** Optional DSH 0.3 right-sidebar tab registry (absent on DSH 0.2). */
+    sidebarRightTabs?: {
+      register(definition: {
+        readonly id: string
+        readonly kind: string
+        readonly multiple?: boolean
+        readonly keepMounted?: boolean
+        readonly priority?: 'builtin' | 'extension' | string
+        readonly title: (address: string) => string
+        readonly guide?: ReadonlyArray<{
+          readonly id: string
+          readonly order: number
+          readonly title: () => string
+          readonly description?: () => string
+          readonly icon?: unknown
+        }>
+      }): () => void
+    }
+    /** Optional DSH 0.3 right-sidebar controller (absent on DSH 0.2). */
+    sidebarRight?: {
+      openTab(kind: string, options?: { params?: unknown; paneId?: string; replaceTab?: string }): unknown
+      openResource?(address: string, options?: { kind?: string; params?: unknown; paneId?: string; destination?: string }): unknown
+      mounted?: { getSnapshot?(): unknown }
+    }
+    /** Optional shell layout controller (provided via `ctx.reflect.provide('layout', ...)`). */
+    layout?: {
+      selectPanel(id: string | null): unknown
+    }
   }
 }

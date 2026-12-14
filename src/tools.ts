@@ -186,7 +186,7 @@ export async function attachTools(ctx: Context, deps: ToolsDeps, config: ToolsCo
       + 'collections 是命中的记忆集合（按分排序）。'
       + '返回的 topicSets 是**显式查询**得到的相关话题候选（同一候选层与排序；具体查询可宽查，空/短/通用词查询不返回候选；只是候选）。'
       + '候选不等于激活或归属：不要因为命中就新建/切换话题集；需要归属时用返回的 id 显式派发，'
-      + '要切换当前对话的激活集只能由用户显式 @、面板激活、/memory switch 或 memory_topicsets 的 activate。',
+      + '要切换当前对话的激活集只能由用户显式 @话题集名、执行 /memory switch，或调用 memory_topicsets 的 activate。',
     parameters: {
       query: { type: 'string', required: true, description: '检索问题或关键词' },
       limit: { type: 'integer', description: `返回条数上限，默认 ${config.recall.maxItems}` },
@@ -1104,9 +1104,9 @@ export async function attachTools(ctx: Context, deps: ToolsDeps, config: ToolsCo
       },
     },
     async execute(args: Record<string, unknown>, exec: ToolExec) {
-      const cwd = exec.agent?.session?.header?.cwd
-      const workspaceKey = cwd ? workspaceKeyOf(cwd) : undefined
-      const { loadCapabilityDoc } = await import('./capability.ts')
+      const { callerCwdOf, loadCapabilityDoc } = await import('./capability.ts')
+      const cwd = callerCwdOf(exec.agent)
+      const workspaceKey = cwd ? workspaceKeyOf(cwd) : (exec.agent ? 'unknown' : undefined)
       const result = await loadCapabilityDoc(
         store,
         workspaceKey,

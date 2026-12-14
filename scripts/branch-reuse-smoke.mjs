@@ -646,6 +646,113 @@ async function dispatch(f, args, hub = 'hub-1') {
   ok('R63-16 交接摘要：缺失显式 unknown、超长有界截断、不编造')
 }
 
+// ---- R63-22: realistic related tasks reuse (non-identical wording, empty keywords, explicit purpose, self-healing) ----
+{
+  // 1) Auto-created topic set (keywords: [], full-sentence title) + realistic follow-up without file paths.
+  const f1 = fixture({
+    set: topicSet({
+      title: '修复超级记忆面板中固化能力接受提案后无法刷新的问题',
+      keywords: [],
+      members: [member('branch-panel', { title: '修复超级记忆面板中固化能力接受提案后无法刷新的问题' })],
+    }),
+    dispatches: [dispatchRow('branch-panel', '修复超级记忆面板中固化能力接受提案后无法刷新的问题', { capability: 'full' })],
+    live: ['branch-panel'],
+  })
+  const r1 = await dispatch(f1, { task: '继续修复超级记忆面板分支详情刷新卡住的问题', capabilities: 'full' })
+  assert.equal(r1.action, 'reused', 'empty-keyword auto topic set reuses related same-duty branch')
+  assert.equal(r1.branchSessionId, 'branch-panel')
+
+  // 2) Same file path + same duty without "继续" follow-up keyword.
+  const f2 = fixture({
+    set: topicSet({
+      title: '修复右侧栏分支详情问题',
+      keywords: ['右侧栏', '分支详情'],
+      members: [member('branch-side', { title: '修复 src/client/right-sidebar.tsx 加载中卡死' })],
+    }),
+    dispatches: [dispatchRow('branch-side', '修复 src/client/right-sidebar.tsx 分支详情一直显示加载中的问题', { capability: 'full' })],
+    live: ['branch-side'],
+  })
+  const r2 = await dispatch(f2, { task: '修复 src/client/right-sidebar.tsx 多工作区切换时 cwd 为空不刷新的问题', capabilities: 'full' })
+  assert.equal(r2.action, 'reused', 'same file scope + same duty reuses even without follow-up word')
+  assert.equal(r2.branchSessionId, 'branch-side')
+
+  // 3) "验证码" must NOT be misclassified as kind='verify'; "优化/调整" must NOT be rejected as unclear.
+  const f3 = fixture({
+    set: topicSet({
+      title: '登录页面样式修复',
+      keywords: ['登录页面', '样式'],
+      members: [member('branch-login', { title: '修复登录页面密码输入框样式错位' })],
+    }),
+    dispatches: [dispatchRow('branch-login', '修复登录页面密码输入框样式错位')],
+    live: ['branch-login'],
+  })
+  const r3 = await dispatch(f3, { task: '修复登录页面验证码按钮样式对齐错位' })
+  assert.equal(r3.action, 'reused', '验证码 is not misclassified as verify; same-duty style fix reuses branch')
+  assert.equal(r3.branchSessionId, 'branch-login')
+
+  // 4) Explicit identical `purpose` always matches even when task wording differs.
+  const f4 = fixture({
+    set: topicSet({
+      title: '右侧栏分支详情优化',
+      keywords: ['右侧栏'],
+      members: [member('branch-exp', {
+        title: '修复右侧栏分支详情加载中问题',
+        purpose: '修复右侧栏分支详情',
+        purposeKey: derivePurpose({ task: '修复 src/client/right-sidebar.tsx 分支详情加载中问题', explicit: '修复右侧栏分支详情' }).key,
+        purposeKind: 'fix',
+        purposeDeliverable: 'code',
+        purposeScope: ['src/client'],
+      })],
+    }),
+    dispatches: [dispatchRow('branch-exp', '修复 src/client/right-sidebar.tsx 分支详情加载中问题', { capability: 'full' })],
+    live: ['branch-exp'],
+  })
+  const r4 = await dispatch(f4, {
+    task: '补齐 src/client/right-sidebar.tsx 切换工作区时的空态提示',
+    purpose: '修复右侧栏分支详情',
+    capabilities: 'full',
+  })
+  assert.equal(r4.action, 'reused', 'explicit identical purpose always matches and reuses')
+  assert.equal(r4.reused?.purposeMatch, true)
+  assert.equal(r4.branchSessionId, 'branch-exp')
+
+  // 5) Legacy stored branch previously stamped 'general'/'unknown' (e.g. "排查...") self-heals and reuses on fix.
+  const f5 = fixture({
+    set: topicSet({
+      title: '分支会话失败待处理排查',
+      keywords: ['分支会话', '失败待处理'],
+      members: [member('branch-inv', {
+        title: '排查分支会话完成后显示失败待处理的原因',
+        purpose: '任务 · 分支',
+        purposeKey: 'p1-legacy-general',
+        purposeKind: 'general',
+        purposeDeliverable: 'unknown',
+        purposeScope: [],
+      })],
+    }),
+    dispatches: [dispatchRow('branch-inv', '排查分支会话完成后显示失败待处理的原因', { capability: 'full' })],
+    live: ['branch-inv'],
+  })
+  const r5 = await dispatch(f5, { task: '修复分支会话完成后显示失败待处理的bug', capabilities: 'full' })
+  assert.equal(r5.action, 'reused', 'legacy general/unknown branch self-heals and reuses from investigation to fix')
+  assert.equal(r5.branchSessionId, 'branch-inv')
+
+  // 6) Anti-over-reuse boundary: same kind but different file directories stays NEW.
+  const f6 = fixture({
+    set: topicSet({
+      title: '后端缺陷修复',
+      keywords: ['后端'],
+      members: [member('branch-auth', { title: '修复 src/auth/token.ts 令牌刷新竞态' })],
+    }),
+    dispatches: [dispatchRow('branch-auth', '修复 src/auth/token.ts 令牌刷新竞态')],
+    live: ['branch-auth'],
+  })
+  const r6 = await dispatch(f6, { task: '修复 src/billing/invoice.ts 发票金额舍入误差' })
+  assert.equal(r6.action, 'new', 'same kind across unrelated directories must NOT over-reuse')
+
+  ok('R63-22 真实相关任务复用回归：空关键词话题集 / 同文件无续接词 / 验证码不误判 / 显式 purpose / 排查→修复自愈 / 异目录不误复用')
+}
+
 console.log('')
 console.log('branch-reuse-smoke: ' + passed + ' 组断言通过')
 process.exit(0)

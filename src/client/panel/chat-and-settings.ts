@@ -4,7 +4,7 @@
  */
 import { createElement as h, type ReactNode } from 'react'
 import { isRailCurrent } from '../../rail-selection.ts'
-import { BranchList, Button, EmptyState, titleBytes } from './primitives.ts'
+import { BranchList, Button, EmptyState, fmtTime, titleBytes } from './primitives.ts'
 import type {
   HubBranchView,
   HubSessionView,
@@ -24,46 +24,65 @@ export interface ChatViewProps {
   setChatDraft: (value: string) => void
   chatSending: boolean
   chatError?: string
+  backLabel?: string
+  onBack?: () => void
   onRefresh: () => void
   onOpenSession: (id: string) => void
-  onOpenChat: (id: string) => void
+  onOpenBranch: (id: string) => void
   onSend: () => void
   onOpenTitleEditor: (sessionId: string, current: string, kind: 'hub' | 'branch') => void
   onResetTitle: (sessionId: string) => void
+  /** A panel-wide mutation is running: branch rows disable their inline actions. */
+  busy?: boolean
+  ignoreConfirmId?: string
+  onIgnoreRequest?: (sessionId: string) => void
+  onIgnoreCancel?: () => void
+  onIgnoreFailure?: (sessionId: string) => void
 }
 
 export function renderChatView(p: ChatViewProps): ReactNode {
   const { t } = p
   return h('div', { key: 'chat', className: 'sm-chat' },
     h('div', { key: 'head', className: 'sm-chat-head' },
+      p.onBack
+        ? h(Button, { key: 'back', size: 'sm', label: p.backLabel || t('chat.back'), onClick: p.onBack })
+        : null,
       h('span', { key: 'title', className: 'sm-title' }, p.chatData?.title || p.sessionId.slice(-8)),
       p.chatData?.live
-        ? h('span', { key: 'live', className: 'sm-badge' }, t('chat.live'))
+        ? h('span', { key: 'live', className: 'sm-badge', 'data-tone': 'success' }, t('chat.live'))
         : h('span', { key: 'cold', className: 'sm-badge' }, t('chat.cold')),
-      p.chatData?.truncated ? h('span', { key: 'tr', className: 'sm-badge' }, t('chat.truncated')) : null,
+      p.chatData?.truncated ? h('span', { key: 'tr', className: 'sm-badge', 'data-tone': 'warn' }, t('chat.truncated')) : null,
       h('span', { key: 'grow', style: { flex: 1 } }),
       h(Button, { key: 'refresh', size: 'sm', label: t('chat.refresh'), onClick: p.onRefresh }),
       h(Button, { key: 'open', size: 'sm', label: t('chat.open'), onClick: () => p.onOpenSession(p.sessionId) }),
     ),
-    p.chatError ? h('div', { key: 'err', className: 'sm-error' }, p.chatError) : null,
+    p.chatError ? h('div', { key: 'err', className: 'sm-banner sm-error' }, h('span', { className: 'sm-banner-text' }, p.chatError)) : null,
     p.chatData?.note ? h('div', { key: 'note', className: 'sm-muted' }, p.chatData.note) : null,
     p.chatBranches.length > 0 ? BranchList({
       rows: p.chatBranches,
       t,
-      onOpen: p.onOpenChat,
+      onOpen: p.onOpenBranch,
       compact: true,
+      busy: p.busy,
+      ignoreConfirmId: p.ignoreConfirmId,
       onRename: (row) => p.onOpenTitleEditor(row.branchSessionId, row.title, 'branch'),
       onReset: (row) => p.onResetTitle(row.branchSessionId),
+      onIgnoreRequest: p.onIgnoreRequest ? (row) => p.onIgnoreRequest?.(row.branchSessionId) : undefined,
+      onIgnoreCancel: p.onIgnoreCancel,
+      onIgnoreFailure: p.onIgnoreFailure ? (row) => p.onIgnoreFailure?.(row.branchSessionId) : undefined,
     }) : null,
     (p.chatData?.messages ?? []).length === 0 && !p.chatData?.note
       ? h(EmptyState, { key: 'empty', label: t('chat.empty'), hint: t('chat.empty.hint') })
       : h('div', { key: 'msgs', className: 'sm-list' },
           (p.chatData?.messages ?? []).map((message) =>
             h('div', { key: `${message.role}-${message.seq}`, className: 'sm-msg', 'data-role': message.role },
-              h('span', { key: 'role', className: 'sm-msg-role' },
-                message.role === 'user' ? t('chat.you')
-                  : message.role === 'assistant' ? t('chat.assistant')
-                    : t('chat.tool')),
+              h('div', { key: 'head', className: 'sm-msg-head' },
+                h('span', { key: 'role', className: 'sm-msg-role' },
+                  message.role === 'user' ? t('chat.you')
+                    : message.role === 'assistant' ? t('chat.assistant')
+                      : t('chat.tool')),
+                message.at ? h('span', { key: 'at', className: 'sm-msg-time' }, fmtTime(message.at)) : null,
+              ),
               h('div', { key: 'text', className: 'sm-msg-text' }, message.text),
             ),
           ),
@@ -115,7 +134,7 @@ export function renderModelDefaultsCard(p: ModelDefaultsCardProps): ReactNode {
   const known = (value: string): boolean => choices.some((model) => `${model.provider}/${model.id}` === value)
   const select = (key: string, value: string, onChange: (next: string) => void): ReactNode =>
     h('select', {
-      key, className: 'sm-opt-select', value,
+      key, className: 'sm-select', value,
       onChange: (event: { target: { value: string } }) => onChange(String(event.target.value)),
     },
       h('option', { key: 'follow', value: '' }, t('settings.models.follow')),
@@ -135,7 +154,7 @@ export function renderModelDefaultsCard(p: ModelDefaultsCardProps): ReactNode {
     if (info?.known && info.efforts.length > 0) {
       const ids = info.efforts.map((effort) => effort.id)
       return h('select', {
-        key, className: 'sm-opt-select', value,
+        key, className: 'sm-select', value,
         onChange: (event: { target: { value: string } }) => onChange(String(event.target.value)),
       },
         h('option', { key: 'follow', value: '' },
@@ -159,36 +178,52 @@ export function renderModelDefaultsCard(p: ModelDefaultsCardProps): ReactNode {
     })
   }
 
-  return h('div', { key: 'models', className: 'sm-card' },
-    h('div', { key: 'head', className: 'sm-row' },
-      h('h3', { key: 'title' }, t('settings.models.title')),
-      h('span', { key: 'source', className: 'sm-badge' },
-        p.modelDefaults?.source === 'stored' ? t('hubPolicy.source.stored') : t('hubPolicy.source.default')),
+  return h('div', { key: 'models', className: 'sm-card sm-form-col' },
+    h('div', { key: 'head', className: 'sm-card-head', style: { marginBottom: 0 } },
+      h('div', { key: 'left', className: 'sm-row' },
+        h('h3', { key: 'title' }, t('settings.models.title')),
+        h('span', { key: 'source', className: 'sm-badge', 'data-tone': p.modelDefaults?.source === 'stored' ? 'accent' : undefined },
+          p.modelDefaults?.source === 'stored' ? t('hubPolicy.source.stored') : t('hubPolicy.source.default')),
+      ),
+      h('div', { key: 'actions', className: 'sm-row' },
+        h(Button, {
+          key: 'reset', size: 'sm', label: t('settings.models.reset'),
+          disabled: !p.cwd, onClick: p.onReset,
+        }),
+        h(Button, {
+          key: 'save', size: 'sm', variant: 'primary', label: t('settings.models.save'),
+          disabled: !p.cwd, onClick: p.onSave,
+        }),
+      ),
     ),
     h('div', { key: 'hint', className: 'sm-muted' }, t('settings.models.hint')),
-    h('div', { key: 'form', className: 'sm-form' },
-      h('label', { key: 'hub', className: 'sm-opt' },
-        h('span', { key: 'label', className: 'sm-opt-label' }, t('settings.models.hub')),
-        select('hub', p.hubModelDraft, p.onHubModelChange),
-        h('span', { key: 'effortLabel', className: 'sm-opt-label' }, t('settings.models.effort')),
-        effortControl('hubEffort', p.hubEffortDraft, p.hubReasoning, p.setHubEffortDraft),
+    h('div', { key: 'form', className: 'sm-settings-grid' },
+      h('div', { key: 'hub', className: 'sm-settings-row' },
+        h('div', { key: 'label', className: 'sm-settings-row-title' }, t('settings.models.hub')),
+        h('div', { key: 'pair', className: 'sm-settings-pair' },
+          h('div', { key: 'm', className: 'sm-field' },
+            h('span', { key: 'l', className: 'sm-field-label' }, t('launch.model')),
+            select('hub', p.hubModelDraft, p.onHubModelChange),
+          ),
+          h('div', { key: 'e', className: 'sm-field' },
+            h('span', { key: 'l', className: 'sm-field-label' }, t('settings.models.effort')),
+            effortControl('hubEffort', p.hubEffortDraft, p.hubReasoning, p.setHubEffortDraft),
+          ),
+        ),
       ),
-      h('label', { key: 'branch', className: 'sm-opt' },
-        h('span', { key: 'label', className: 'sm-opt-label' }, t('settings.models.branch')),
-        select('branch', p.branchModelDraft, p.onBranchModelChange),
-        h('span', { key: 'effortLabel', className: 'sm-opt-label' }, t('settings.models.effort')),
-        effortControl('branchEffort', p.branchEffortDraft, p.branchReasoning, p.setBranchEffortDraft),
+      h('div', { key: 'branch', className: 'sm-settings-row' },
+        h('div', { key: 'label', className: 'sm-settings-row-title' }, t('settings.models.branch')),
+        h('div', { key: 'pair', className: 'sm-settings-pair' },
+          h('div', { key: 'm', className: 'sm-field' },
+            h('span', { key: 'l', className: 'sm-field-label' }, t('launch.model')),
+            select('branch', p.branchModelDraft, p.onBranchModelChange),
+          ),
+          h('div', { key: 'e', className: 'sm-field' },
+            h('span', { key: 'l', className: 'sm-field-label' }, t('settings.models.effort')),
+            effortControl('branchEffort', p.branchEffortDraft, p.branchReasoning, p.setBranchEffortDraft),
+          ),
+        ),
       ),
-    ),
-    h('div', { key: 'actions', className: 'sm-actions' },
-      h(Button, {
-        key: 'save', variant: 'primary', label: t('settings.models.save'),
-        disabled: !p.cwd, onClick: p.onSave,
-      }),
-      h(Button, {
-        key: 'reset', label: t('settings.models.reset'),
-        disabled: !p.cwd, onClick: p.onReset,
-      }),
     ),
     h('div', { key: 'precedence', className: 'sm-desc' }, t('settings.models.precedence')),
   )
@@ -200,7 +235,7 @@ export interface SideRailProps {
   view: { kind: string; id?: string }
   sessionId: string
   launching: boolean
-  onOpenChat: (sessionId: string) => void
+  onSelectHub: (sessionId: string) => void
   onOpenTitleEditor: (sessionId: string, current: string, kind: 'hub' | 'branch') => void
   onCreateHubNow: () => void
 }
@@ -224,7 +259,7 @@ export function renderSideRail(p: SideRailProps): ReactNode {
                 className: 'sm-hub',
                 'data-current': String(current),
                 title: `${hubRow.title}${hubRow.topicSetTitle ? ` · 话题集 ${hubRow.topicSetTitle}` : ''} · ${hubRow.sessionId}`,
-                onClick: () => p.onOpenChat(hubRow.sessionId),
+                onClick: () => p.onSelectHub(hubRow.sessionId),
               },
                 hubRow.live
                   ? h('span', { key: 'dot', className: 'sm-dot', title: t('side.running') })

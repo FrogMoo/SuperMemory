@@ -355,16 +355,26 @@ export function capabilityRecordsOf(store: Store, workspaceKey?: string): Array<
     }))
 }
 
+function normalizeCapabilityWorkspaceKey(key: string | undefined): string {
+  const value = String(key ?? '').trim().replace(/\\/g, '/').replace(/\/{2,}/g, '/').replace(/\/+$/, '')
+  if (!value || value === 'unknown') return ''
+  return process.platform === 'win32' ? value.toLowerCase() : value
+}
+
 /** A capability belongs to a workspace via row ownership or scope. */
 export function capabilityAppliesToWorkspace(
   record: Pick<CapabilityRecord, 'scope'>,
   callerWorkspace: string | undefined,
   rowWorkspaceKey?: string,
 ): boolean {
-  if (!callerWorkspace) return true
-  const own = rowWorkspaceKey || (record.scope ? workspaceKeyOf(record.scope) : undefined)
+  if (callerWorkspace === undefined) return true
+  const ownRaw = (rowWorkspaceKey && rowWorkspaceKey !== 'unknown' ? rowWorkspaceKey : undefined)
+    || (record.scope ? workspaceKeyOf(record.scope) : undefined)
+  const own = normalizeCapabilityWorkspaceKey(ownRaw)
   if (!own) return true
-  return own === callerWorkspace
+  const caller = normalizeCapabilityWorkspaceKey(callerWorkspace)
+  if (!caller) return false
+  return own === caller
 }
 
 /** A caller cwd is inside the capability scope (equal or descendant). */
@@ -383,9 +393,11 @@ export function findCapabilityRow(store: Store, options: { id?: string; name?: s
   if (options.id) return readCapabilityRow(store.toolMemory.get(options.id), options.id)
   if (!options.name) return undefined
   const target = capabilityLogicalName(options.name)
+  const wantedWs = options.workspaceKey !== undefined ? normalizeCapabilityWorkspaceKey(options.workspaceKey) : ''
   for (const candidate of capabilityRows(store)) {
     if (candidate.record.name !== target) continue
-    if (options.workspaceKey && candidate.row.workspaceKey && candidate.row.workspaceKey !== options.workspaceKey) continue
+    const candidateWs = normalizeCapabilityWorkspaceKey(candidate.row.workspaceKey)
+    if (wantedWs && candidateWs && candidateWs !== wantedWs) continue
     return candidate
   }
   return undefined

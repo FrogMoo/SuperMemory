@@ -32,8 +32,6 @@ const descriptor = (method: string, resultSymbol: string, parameters: unknown[] 
 /** Remote descriptors for the panel service (wire contract). */
 export const PANEL_DESCRIPTORS = Object.freeze([
   descriptor('listTopicSets', 'TopicSetViews', [param('cwd', 'Cwd')]),
-  descriptor('activate', 'ActivateResult', [param('sessionId', 'SessionId'), param('topicSetId', 'TopicSetId')]),
-  descriptor('activeTopicSet', 'TopicSetView', [param('sessionId', 'SessionId')]),
   descriptor('hubState', 'HubState', [param('cwd', 'Cwd'), param('sessionId', 'SessionId')]),
   descriptor('listMemories', 'MemoryViews', [param('cwd', 'Cwd'), param('query', 'Query', true), param('limit', 'Limit', true)]),
   descriptor('createMemory', 'MutationResult', [
@@ -95,6 +93,16 @@ export const PANEL_DESCRIPTORS = Object.freeze([
   descriptor('listAllTopicSets', 'TopicSetViews', [param('cwd', 'Cwd')]),
   descriptor('listAllBranches', 'HubBranchViews', [
     param('cwd', 'Cwd'), param('topicSetId', 'TopicSetId', true), param('limit', 'Limit', true),
+  ]),
+  descriptor('listRunningBranches', 'RunningBranchesSnapshot', [
+    param('cwd', 'Cwd'), param('hubSessionId', 'HubSessionId', true), param('recentWindowMs', 'RecentWindowMs', true),
+  ]),
+  descriptor('getBranchDetail', 'BranchDetailView', [param('cwd', 'Cwd'), param('branchSessionId', 'BranchSessionId')]),
+  descriptor('resumeBranch', 'MutationResult', [
+    param('cwd', 'Cwd'), param('branchSessionId', 'BranchSessionId'), param('options', 'ResumeBranchOptions', true),
+  ]),
+  descriptor('ignoreBranchFailure', 'MutationResult', [
+    param('cwd', 'Cwd'), param('branchSessionId', 'BranchSessionId'),
   ]),
   descriptor('readSessionMessages', 'SessionChatView', [param('sessionId', 'SessionId'), param('limit', 'Limit', true)]),
   descriptor('sendSessionMessage', 'MutationResult', [param('sessionId', 'SessionId'), param('text', 'Text')]),

@@ -32,6 +32,7 @@ export function listTools(deps: PanelServiceDeps, cwd?: string): ToolView[] {
   for (const entry of capabilityRows(deps.store, workspaceKey)) {
     const record = entry.record
     if (isShellUnit(record)) continue
+    if (record.kind === 'proposal' && (record.proposalStatus !== 'pending' || entry.row.status === 'retired')) continue
     const h = health.get(entry.id)
     const name = record.kind === 'capability' ? capabilityToolName(record.name) : ('sm-' + record.name)
     rows.push({
@@ -94,7 +95,13 @@ export function listTools(deps: PanelServiceDeps, cwd?: string): ToolView[] {
       ...(record.expiresAt !== undefined ? { expiresAt: record.expiresAt } : {}),
     })
   }
-  rows.sort((left, right) => left.name.localeCompare(right.name))
+  const rank = (row: ToolView): number => {
+    if (row.kind === 'proposal') return 0
+    if (row.enabled === false || row.status === 'retired') return 3
+    if (row.kind === 'capability') return 1
+    return 2
+  }
+  rows.sort((left, right) => rank(left) - rank(right) || left.name.localeCompare(right.name))
   return rows
 }
 

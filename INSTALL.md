@@ -11,8 +11,8 @@
 
 | 项 | 要求 |
 |---|---|
-| DSH Desktop | `>=0.2.0 <0.3.0`（已初始化过 profile：至少完整打开过一次 DSH Desktop） |
-| Node.js | 22+（DSH 自带运行时亦可） |
+| DSH Desktop | `>=0.2.0 <0.4.0`（支持 0.2.x / 0.3.x；已初始化过 profile：至少完整打开过一次 DSH Desktop） |
+| Node.js | 22+（DSH 自带运行时亦可）；源码开发跑 `pnpm smoke` / `smoke:webui` 时需同时在 `PATH` 中提供 `npm`（供 `npm pack --dry-run` 校验打包清单） |
 | pnpm | 随 Node 安装或独立安装（`npm i -g pnpm`） |
 | 网络 | 挂载步骤默认**不需要**外网（本地构建的发布包已内置生产依赖）；本地构建首次 `pnpm install` 需能访问 npm registry 或使用已有 pnpm 缓存 |
 
@@ -21,7 +21,7 @@
 打开「侧边栏 → 插件 → 安装插件」，在「包名或地址」填以下**之一**：
 
 0. **npm 包名（scoped 名自 1.4.0 起；npm 首发 1.4.1）**：`@frogmoo/dsh-supermemory`
-   （或带版本 `@frogmoo/dsh-supermemory@^1.7.1`）。这是**唯一**会让插件页出现
+   （或带版本 `@frogmoo/dsh-supermemory@^1.8.0`，npm 当前最新发布）。这是**唯一**会让插件页出现
    「版本 → 重新检查 / 可更新到 x」的来源：DSH 0.2.2 只对 registry 来源做版本检查，
    Git / 本地目录 / tgz 来源都没有检查更新入口。
    > ⚠️ **npm 包名 `@frogmoo/dsh-supermemory` 与 GitHub 仓库名 `FrogMoo/SuperMemory`
@@ -117,13 +117,22 @@ node scripts/install-into-dsh.mjs
 
 1. 完全退出并重启 DSH Desktop（客户端 bundle 图仅在启动时构建，必须重启）；
 2. 「侧边栏 → 插件」页应出现 `@frogmoo/dsh-supermemory` 且为**启用**态（列表实时读盘，刷新页面即可见）；
-3. 侧边栏出现 SuperMemory 面板入口；新会话中模型可见 14 个 `memory_*` 工具与 `sm_cap_doc`（按需读取能力知识面正文；能力知识面不会出现在 `available_skills` 里）。
+3. 侧边栏出现 SuperMemory 面板入口；新会话中模型可见 14 个 `memory_*` 工具与 `sm_cap_doc`（共 15 个模型可见工具；`sm_cap_doc` 按需读取能力知识面正文，能力知识面不会出现在 `available_skills` 里）。
 
 ## 升级
 
 - **面板 Git 安装**：在插件面板重新安装 `https://github.com/FrogMoo/SuperMemory`，按提示完全重启 DSH。
 - **本地包安装**：拉取/下载新源码 → `pnpm install && pnpm build && pnpm package-release` → 解压新 zip 到**新目录** → 重跑 `node scripts/install-into-dsh.mjs`（脚本会把 profile 里的 link 指向新目录）→ 重启 DSH。旧目录确认无人引用后可删除。
 - Release 页面只提供源码归档，不提供可直接安装的新版本 zip/tgz。
+
+### 升级到 1.8.0 后要做什么（本轮发布）
+
+1. **安装来源**：优先在插件面板按包名 `@frogmoo/dsh-supermemory`（registry）安装或更新；也可用 Git 仓库地址安装 main，或本地 `pnpm build && pnpm package-release` 后用 `.tgz` 安装。
+2. **完全退出并重启 DSH Desktop**（客户端 bundle 只在启动时构建，必须重启）。
+3. **分支详情与失败恢复**：「分支会话」页点进任一分支可见详情——标题/状态、话题集与中枢归属、模型与能力档位、未决提问、派发记录；失败时给出阶段/分类/原因与建议。确定性模型（额度/鉴权/路由）问题需先在详情里选其他模型再「换模型续跑」；瞬时错误可直接「续跑该分支」；不再需要该任务时点「忽略失败」，分支恢复空闲，后续中枢派发可正常复用。
+4. **话题集激活入口**：面板不再有「激活」按钮；请用对话里的 `@话题集名`、`/memory switch <名称>` / `/memory switch off`，或由模型调用 `memory_topicsets`（`activate` / `deactivate`）。
+5. **DSH 0.3 兼容**：0.3.x 下能力执行面按 `tools.include` 作用域注册，每个会话只看到自己工作区的能力，中枢仍看不到 `sm_cap_*`；0.2.x 走原有注册路径。两条路径都无需改 profile 配置。
+6. **无数据迁移**：存储域仍是 `supermemory` v2（19 张表）；本版只新增 optional 字段 `dispatches.failureIgnoredAt`（「忽略失败」时间戳），旧记录照常读取。
 
 ### 升级到 1.3.5 后要做什么（R57：注入卡折叠标题按内容区分）
 
@@ -183,6 +192,7 @@ node scripts/install-into-dsh.mjs
 |---|---|
 | 插件页看不到插件 | 确认已跑过 `install-into-dsh.mjs` 且自检全 PASS；刷新插件页（实时读盘）；仍没有 → 重启 DSH |
 | 重启后不生效 | 必须**完全重启** DSH Desktop（不是刷新窗口） |
+| DSH 升到 0.3 后看不到 `sm_cap_*` | 0.3.x 按 `tools.include` 作用域注册：确认插件已重载、能力执行面已启用、当前会话工作区与能力 `scope` 一致；中枢会话与跨工作区看不到执行面是设计行为 |
 | 中枢调用 `sm_cap_*` 被拒（`HUB_CAPABILITY_EXEC_DENIED`） | 这是设计行为：中枢只做判断与派发。用 `memory_dispatch` 把任务派发到分支，任务里写清能力名、是否先预演、写操作 `confirm=true` |
 | 中枢读 `sm_cap_doc` 被拒（`CAPABILITY_DOC_ROLE_DENIED`） | 当前会话既不是中枢也不是分支。请在话题集的中枢/分支会话中读取，或先让中枢派发分支调查 |
 | 报缺少 `@deepseek-ai/schemastery` | 发布包 `node_modules/` 被解压工具丢弃（部分工具默认跳过点目录/链接）→ 用支持完整解压的工具重新解压，勿删 `node_modules` |

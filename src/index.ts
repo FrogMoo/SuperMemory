@@ -12,6 +12,7 @@ import type { Context } from '@deepseek-ai/cordis'
 import Schema from '@deepseek-ai/schemastery'
 import { attachCommands, type CommandsDeps } from './commands.ts'
 import { detachIdleBranches } from './dispatch.ts'
+import { unarchiveAllKnownLegacyBranches } from './workspace.ts'
 import { attachMaintenance } from './maintenance.ts'
 import type { ModelDeps } from './model.ts'
 import { attachObserve, flushObserve, settleInterruptedDispatches } from './observe.ts'
@@ -264,7 +265,7 @@ const PROMPT_TEXT = [  injectionTitle('pluginPrompt'),
   '- 用户明确要求记住某事、或某事实值得跨会话保留时，调用 memory_remember 写入（按工作区隔离）：',
   '  只写结论性、可复用的事实/决策/约定（标题 + 标签 + 正文），禁止把过程流水账、临时步骤、工具调用日志写进记忆。',
   '- 对话连续性：用户在当前对话框直接对话时，你就在当前对话的上下文中继续回答，不要询问是否切换话题、不要自行切换话题集；',
-  '  话题集只在用户显式 @话题集名、在 SuperMemory 面板中激活、执行 /memory switch，或调用 memory_topicsets 的 activate 时才切换；',
+  '  话题集只在用户显式 @话题集名、执行 /memory switch，或调用 memory_topicsets 的 activate 时才切换；',
   '  /memory switch off 或 memory_topicsets 的 deactivate 可取消激活（历史归属保留）。候选卡/候选列表/recall 的 topicSets 都只是候选，不等于激活或归属。',
   '- 实质工作必须开新对话执行：当用户提出问题需要实际操作（读改文件、执行命令、多步调研、修复与验证等）时，',
   '  调用 memory_dispatch 把任务派发到话题集分支会话中完成，由分支汇报结果——不要在主对话框里直接完成整套操作或长篇大论；',
@@ -727,6 +728,14 @@ export async function apply(ctx: Context, config: Config) {
           logger.warn('supermemory: branch restore failed: ' + String(error).slice(0, 160))
         })
     }
+    // One-time, per-workspace recovery of legacy branches that were
+    // auto-archived by an earlier build (new branches use native origin='side').
+    // Discovers real workspaces from store (topicsets / sessionTitles / hubs)
+    // instead of process.cwd(), and marks each migrated workspace in store.meta.
+    restoreTimers.push(setTimeout(() => {
+      void unarchiveAllKnownLegacyBranches(ctx, releaseStore, logger)
+        .catch(() => { /* best-effort */ })
+    }, 2000))
     restoreTimers.push(setTimeout(() => runBranchRestore('启动恢复'), 5000))
     restoreTimers.push(setTimeout(() => runBranchRestore('启动补恢复'), 35000))
     ctx.effect(() => () => { for (const timer of restoreTimers) clearTimeout(timer) }, 'supermemory: branch-restore')

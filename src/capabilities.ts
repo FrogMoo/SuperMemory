@@ -88,6 +88,7 @@ export function resolveCapabilities(name: unknown): ResolvedCapability {
 /** The structural slice of `ctx.tools` the restriction needs. */
 export interface CapabilityTools {
   restrict(filter: { allow?: readonly string[]; deny?: readonly string[] }): () => void
+  getAll?(scope?: unknown): readonly { name: string }[]
   definitions?(scope?: unknown): readonly { name: string }[]
 }
 
@@ -152,7 +153,9 @@ export function applyCapabilities(
   }
   let known: Set<string> | undefined
   try {
-    const rows = typeof service.definitions === 'function' ? service.definitions(agent) : undefined
+    const rows = typeof service.getAll === 'function'
+      ? service.getAll(agent)
+      : (typeof service.definitions === 'function' ? service.definitions(agent) : undefined)
     if (Array.isArray(rows)) known = new Set(rows.map((row) => String(row?.name ?? '')).filter(Boolean))
   } catch { /* no projection: fall back to the static list */ }
   let deny: string[]

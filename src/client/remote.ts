@@ -38,8 +38,6 @@ export const PANEL_REMOTE = Object.freeze({
   package: 'dsh-supermemory',
   descriptors: Object.freeze([
     method('listTopicSets', [param('cwd')]),
-    method('activate', [param('sessionId'), param('topicSetId')]),
-    method('activeTopicSet', [param('sessionId')]),
     method('hubState', [param('cwd'), param('sessionId')]),
     method('listMemories', [param('cwd'), param('query', true), param('limit', true)]),
     method('createMemory', [param('cwd'), param('text'), param('key', true), param('title', true), param('tags', true)]),
@@ -76,6 +74,10 @@ export const PANEL_REMOTE = Object.freeze({
     // R30 需求③: 中枢管理全部话题集（含归档）+ 查看全部分支会话（跨话题集）。
     method('listAllTopicSets', [param('cwd')]),
     method('listAllBranches', [param('cwd'), param('topicSetId', true), param('limit', true)]),
+    method('listRunningBranches', [param('cwd'), param('hubSessionId', true), param('recentWindowMs', true)]),
+    method('getBranchDetail', [param('cwd'), param('branchSessionId')]),
+    method('resumeBranch', [param('cwd'), param('branchSessionId'), param('options', true)]),
+    method('ignoreBranchFailure', [param('cwd'), param('branchSessionId')]),
     // R19 需求⑤: in-panel conversation (read surface + send followup).
     method('readSessionMessages', [param('sessionId'), param('limit', true)]),
     method('sendSessionMessage', [param('sessionId'), param('text')]),

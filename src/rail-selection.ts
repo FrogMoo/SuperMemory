@@ -22,6 +22,7 @@ export interface RailViewLike {
  * @returns true for exactly one row in any given state.
  */
 export function isRailCurrent(view: RailViewLike, hubSessionId: string, shellSessionId: string): boolean {
-  if (view.kind === 'chat') return !!view.id && view.id === hubSessionId
+  if ((view.kind === 'chat' || view.kind === 'hub') && view.id) return view.id === hubSessionId
+  if (view.kind === 'chat') return false
   return !!shellSessionId && shellSessionId === hubSessionId
 }

@@ -24,24 +24,62 @@ import {
   type CapabilityRecord,
 } from './records.ts'
 
-/** Live registrations of the execution face (tool name -> disposer). */
+/** Live registrations of the execution face (tool name / row id -> disposer). */
 const liveCapabilities = new Map<string, () => void>()
+const liveCapabilitiesByRow = new Map<string, { toolName: string; dispose: () => void }>()
 export const liveCapabilityToolNames = new Set<string>()
+
+function syncLiveCapabilityNames(): void {
+  liveCapabilityToolNames.clear()
+  for (const toolName of liveCapabilities.keys()) liveCapabilityToolNames.add(toolName)
+  for (const entry of liveCapabilitiesByRow.values()) liveCapabilityToolNames.add(entry.toolName)
+}
 
 export function liveCapabilityNames(): string[] {
   return [...liveCapabilityToolNames]
 }
 
-export function trackLiveCapability(toolName: string, disposer: () => void): void {
-  liveCapabilities.set(toolName, disposer)
-  liveCapabilityToolNames.add(toolName)
+export function trackLiveCapability(toolName: string, disposer: () => void, rowId?: string): void {
+  if (rowId) {
+    liveCapabilitiesByRow.set(rowId, { toolName, dispose: disposer })
+  } else {
+    liveCapabilities.set(toolName, disposer)
+  }
+  syncLiveCapabilityNames()
 }
 
-export function disposeCapabilityTool(toolName: string): void {
+export function disposeCapabilityTool(toolName: string, rowId?: string): void {
+  if (rowId) {
+    const entry = liveCapabilitiesByRow.get(rowId)
+    if (entry) {
+      try { entry.dispose() } catch { /* already gone */ }
+      liveCapabilitiesByRow.delete(rowId)
+      syncLiveCapabilityNames()
+      return
+    }
+    // DSH 0.2.x registers ONE global tool per name and this module historically
+    // tracked that handle by tool name only, so a rowId-scoped dispose (disable/
+    // delete/edit/rebuild) used to miss the handle and leave `sm_cap_*` visible
+    // after the capability was stopped. A rowId miss must therefore fall back to
+    // that row's own tool name — and ONLY the name layer: other rows tracked by
+    // row id (DSH 0.3.x scoped sources) stay untouched.
+    const fallback = liveCapabilities.get(toolName)
+    if (fallback) {
+      try { fallback() } catch { /* already gone */ }
+      liveCapabilities.delete(toolName)
+    }
+    syncLiveCapabilityNames()
+    return
+  }
   const dispose = liveCapabilities.get(toolName)
   if (dispose) { try { dispose() } catch { /* already gone */ } }
   liveCapabilities.delete(toolName)
-  liveCapabilityToolNames.delete(toolName)
+  for (const [id, entry] of [...liveCapabilitiesByRow.entries()]) {
+    if (entry.toolName !== toolName) continue
+    try { entry.dispose() } catch { /* already gone */ }
+    liveCapabilitiesByRow.delete(id)
+  }
+  syncLiveCapabilityNames()
 }
 
 /** One capability execution result (tool output and the webui endpoint share it). */
@@ -142,9 +180,20 @@ export function capabilityToolDescription(record: CapabilityRecord): string {
   return record.description + (record.routeNote ? '。' + record.routeNote : '') + semantics + '\n' + CAPABILITY_ROUTING_RULES
 }
 
+export function callerCwdOf(agent: unknown): string | undefined {
+  const record = agent as {
+    cwd?: unknown
+    session?: { cwd?: unknown; header?: { cwd?: unknown } }
+  } | undefined
+  const candidates = [record?.session?.header?.cwd, record?.session?.cwd, record?.cwd]
+  for (const candidate of candidates) {
+    if (typeof candidate === 'string' && candidate.trim().length > 0) return candidate
+  }
+  return undefined
+}
+
 function callerCwd(exec: { agent?: unknown }): string | undefined {
-  const cwd = (exec.agent as { session?: { header?: { cwd?: string } } } | undefined)?.session?.header?.cwd
-  return typeof cwd === 'string' && cwd.length > 0 ? cwd : undefined
+  return callerCwdOf(exec.agent)
 }
 
 /** The single model-visible tool of one capability (fixed entry, dry_run/confirm only). */
@@ -182,11 +231,18 @@ export function capabilityToolDef(store: Store, record: CapabilityRecord, rowId:
         return { status: 'failed' as const, stdout: '', stderr: '', durationMs: 0, dryRun: false, command: '', summary: '能力不存在或已停用。' }
       }
       const recordNow = parsed.record
+      const effectiveWs = (parsed.row.workspaceKey && parsed.row.workspaceKey !== 'unknown'
+        ? parsed.row.workspaceKey
+        : undefined) ?? (workspaceKey && workspaceKey !== 'unknown' ? workspaceKey : undefined)
+      const hasBoundWorkspace = Boolean(effectiveWs || (recordNow.scope && recordNow.scope.trim()))
       const cwd = callerCwd(exec)
+      if (exec.agent && !cwd && hasBoundWorkspace) {
+        return { status: 'failed' as const, stdout: '', stderr: '', durationMs: 0, dryRun: false, command: recordNow.entry, summary: '无法确定当前会话工作区，拒绝执行工作区限定能力（工作区隔离）。' }
+      }
       if (cwd && recordNow.scope && !scopeContains(recordNow.scope, cwd)) {
         return { status: 'failed' as const, stdout: '', stderr: '', durationMs: 0, dryRun: false, command: recordNow.entry, summary: '当前目录不在能力适用范围 ' + recordNow.scope + ' 内：不执行（scope 外拒绝）。' }
       }
-      if (cwd && workspaceKey && !capabilityAppliesToWorkspace(recordNow, workspaceKeyOf(cwd), workspaceKey)) {
+      if (cwd && hasBoundWorkspace && !capabilityAppliesToWorkspace(recordNow, workspaceKeyOf(cwd), effectiveWs)) {
         return { status: 'failed' as const, stdout: '', stderr: '', durationMs: 0, dryRun: false, command: recordNow.entry, summary: '该能力适用于其他工作区：不执行（工作区隔离）。' }
       }
       const result = runCapability(recordNow, {
@@ -222,11 +278,16 @@ export function capabilityVisibleToCaller(store: Store, context: unknown): boole
 export function capabilityWhenGate(record: Pick<CapabilityRecord, 'scope'>, rowWorkspaceKey: string | undefined): (context: unknown) => boolean {
   return (context: unknown): boolean => {
     try {
-      const cwd = (context as { agent?: { session?: { header?: { cwd?: string } } } } | undefined)?.agent?.session?.header?.cwd
-      if (!cwd || typeof cwd !== 'string') return true
-      return capabilityAppliesToWorkspace(record, workspaceKeyOf(cwd), rowWorkspaceKey)
+      const agent = (context as { agent?: unknown } | undefined)?.agent
+      if (!agent) return true
+      const cwd = callerCwdOf(agent)
+      const effectiveWs = rowWorkspaceKey && rowWorkspaceKey !== 'unknown' ? rowWorkspaceKey : undefined
+      const hasBoundWorkspace = Boolean(effectiveWs || (record.scope && record.scope.trim()))
+      if (!cwd) return !hasBoundWorkspace
+      if (record.scope && !scopeContains(record.scope, cwd)) return false
+      return capabilityAppliesToWorkspace(record, workspaceKeyOf(cwd), effectiveWs)
     } catch {
-      return true
+      return false
     }
   }
 }

@@ -28,6 +28,7 @@ import * as sessionPanel from './panel/sessions.ts'
 import * as settingsPanel from './panel/settings.ts'
 import type {
   AgentPresetView,
+  BranchDetailView,
   HubPolicyPatch,
   HubPolicyView,
   HubSessionRow,
@@ -41,6 +42,7 @@ import type {
   PanelOptions,
   PanelServiceDeps,
   PermissionCatalogView,
+  RunningBranchesSnapshot,
   SessionBadge,
   SessionChatView,
   SessionMessageView,
@@ -51,6 +53,10 @@ import type {
 
 export {
   type TopicSetView,
+  type BranchDetailView,
+  type BranchFailureDetail,
+  type BranchDispatchSummary,
+  type BranchQuestionSummary,
   type MemoryView,
   type MemoryCollectionView,
   type HubPolicyView,
@@ -63,6 +69,8 @@ export {
   type PermissionPresetView,
   type PermissionCatalogView,
   type SessionOptions,
+  type RunningBranchItem,
+  type RunningBranchesSnapshot,
   type SessionBadge,
   type HubSessionRow,
   type MemoryShapeView,
@@ -143,14 +151,6 @@ export class SupermemoryPanelService {
     return sessionPanel.listTopicSets(this.deps, cwd)
   }
 
-  activate(sessionId: string, topicSetId: string): Promise<boolean> {
-    return sessionPanel.activate(this.deps, sessionId, topicSetId)
-  }
-
-  activeTopicSet(sessionId: string): TopicSetView | undefined {
-    return sessionPanel.activeTopicSet(this.deps, sessionId)
-  }
-
   hubState(cwd: string, sessionId: string): HubState {
     return sessionPanel.hubState(this.deps, cwd, sessionId)
   }
@@ -181,6 +181,26 @@ export class SupermemoryPanelService {
 
   listAllBranches(cwd: string, topicSetId?: string, limit = 100): HubBranchView[] {
     return sessionPanel.listAllBranches(this.deps, cwd, topicSetId, limit)
+  }
+
+  listRunningBranches(cwd: string, hubSessionId?: string, recentWindowMs?: number): RunningBranchesSnapshot {
+    return sessionPanel.listRunningBranches(this.deps, cwd, hubSessionId, recentWindowMs)
+  }
+
+  getBranchDetail(cwd: string, branchSessionId: string): BranchDetailView | undefined {
+    return sessionPanel.getBranchDetail(this.deps, cwd, branchSessionId)
+  }
+
+  resumeBranch(
+    cwd: string,
+    branchSessionId: string,
+    options: { retrySameModel?: boolean; provider?: string; model?: string; reasoningEffort?: string } = {},
+  ): Promise<MutationResult> {
+    return sessionPanel.resumeBranch(this.deps, cwd, branchSessionId, options)
+  }
+
+  ignoreBranchFailure(cwd: string, branchSessionId: string): Promise<MutationResult> {
+    return sessionPanel.ignoreBranchFailure(this.deps, cwd, branchSessionId)
   }
 
   readSessionMessages(sessionId: string, limit = 80): Promise<SessionChatView> {

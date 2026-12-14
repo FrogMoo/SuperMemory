@@ -201,7 +201,21 @@ export async function loadCapabilityDoc(store: Store, workspaceKey: string | und
   const entry = rows.find((row) => row.record.name === logical)
     ?? rows.find((row) => capabilityToolName(row.record.name) === raw)
     ?? rows.find((row) => capabilitySkillName(row.record.name) === raw)
-  if (!entry) return { status: 'error', message: '能力不存在：' + raw + '（可在「固化能力」面板查看可用能力）。' }
+  if (!entry) {
+    if (workspaceKey !== undefined) {
+      const other = capabilityRows(store).find((row) =>
+        row.record.name === logical
+        || capabilityToolName(row.record.name) === raw
+        || capabilitySkillName(row.record.name) === raw)
+      if (other) {
+        return {
+          status: 'error',
+          message: '能力「' + raw + '」属于其他工作区（' + (other.row.workspaceKey || other.record.scope || '其他目录') + '），当前工作区不可读取（工作区隔离）。',
+        }
+      }
+    }
+    return { status: 'error', message: '能力不存在：' + raw + '（可在「固化能力」面板查看可用能力）。' }
+  }
   const record = entry.record
   if (record.kind === 'proposal') return { status: 'error', message: '能力「' + record.name + '」还是待接受提案，尚未生成知识面。' }
   if (record.enabled === false || entry.row.status === 'retired') return { status: 'error', message: '能力「' + record.name + '」已停用：不加载知识面。' }
