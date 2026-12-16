@@ -345,4 +345,31 @@ route.driftThreshold= 0.2               # 只被 legacy 读取，单位=归一�
 - 需在 DSH 中重载插件后再验收：管理台 `/memory ui` 的 app.js/style.css 能加载（本次从 registry 安装形态修复）、记忆编辑器 placeholder 正常显示。
 - 发布链：双推 / 附注 tag / GitHub source-only Release / npm stage + OTP 的最终结果以本轮发布汇报为准；OTP 由账号持有人提供，不落盘。
 
+---
+
+## 76. v1.9.0 发布轮：DSH 0.3.0-rc.2 适配收尾（2026-12-16）
+
+> 结论先行：DSH 0.3.0-rc.2 适配进入发布：上一轮 10 项审查问题全部修复，真实验证又发现并修复 2 个缺陷（`src/web/app.js` 管理台多余 `.join`、重启恢复保留分支未传 recorded capability）；新增 `tsconfig.dsh03.json` + `_dsh_src` 的 0.3.0-rc.2 真实类型包，`lib/` 重建，全量闸门 exit 0；随 `v1.9.0` 单条发布提交入库。
+
+### 76.1 改动
+
+- 能力档位（`src/capabilities.ts`）：静态 deny 覆盖 DSH 0.3 工具名，永不 deny PTC `run_code`；清单探测 `registrations.getAll` → `names()` → `getAll` → `definitions`，PTC 根下回退静态 deny，`inventory` 诊断字段。
+- 能力注册（`src/capability.ts`）：Cordis 4.x `ctx.tools` 每次读取新 Proxy → 作用域宿主按插件 `ctx` 共享；0.2.x 两参 `register(def, { when })` 走结构视图。
+- 派发/恢复（`src/dispatch.ts`、`src/panel/sessions.ts`、`src/panel/settings.ts`）：`compositionSetup` 安装 `installModelSelection` + 预设挂载 + 能力档位；`agentPresets` 支持 `defaultId/composedPreset/resolve`；`applyCapabilities` 使用 `agent.ctx.tools`；中枢目录读 `registrations.getAll` + 实时 agent/preset 作用域；清理失效权限时 `acquireScope` 默认预设作用域。
+- 结构化宿主读取（`src/services.ts`）：`liveSessionOf` / `promptRegistryOf`；`src/index.ts`、`src/maintenance.ts`、`src/resume.ts`、`src/reconcile.ts` 接入；`engines.dsh` 收紧为 `>=0.2.0 <0.4.0-0`。
+- 分支能力保留：`branchCapabilityProfile`（`src/branch-meta.ts`）；启动恢复 `src/branch-restore.ts`、面板冷会话恢复、`src/reconcile.ts` 死分支恢复均经 `compositionSetup(..., capabilities)` 重新施加记录/默认档位。
+- 修复：`src/web/app.js` 管理台中枢会话页签多余 `.join('')`。
+- 类型基线：`tsconfig.dsh03.json` + `_dsh_src` 下 19 个 0.3.0-rc.2 包（含 `.tgz` 与 cordis 4.2.0）；`pnpm typecheck:03` 闸门入 `package.json`。
+- 文档：CHANGELOG [1.9.0]、README / INSTALL / docs/architecture.md / docs/release.md 同步；`package.json` `files` 仍不含 `_dsh_src/` / `tsconfig*`（`npm pack --dry-run` 24 条目）。
+
+### 76.2 闸门（2026-12-16）
+
+- `pnpm typecheck` exit 0；`pnpm typecheck:03` exit 0；`pnpm build` exit 0（`lib/` 14 个 Host chunk + `lib/client.js`，wrap 343,438 bytes）。
+- `pnpm smoke` exit 0（17 套）；`pnpm smoke:badge` exit 0（7 组）；`node scripts/memory-organize-smoke.mjs` 8 checks passed；`node scripts/tool-schema-probe.mjs` 真实宿主（DSH 0.3.0-rc.2）4/4 passed。
+- `npm pack --dry-run --json`：24 文件 / 535,403 B（解包 1,890,302 B），含 `src/web` 三文件，无 `_dsh_src`、`tsconfig*`、`node_modules`。
+
+### 76.3 发布链结果
+
+- 单条发布提交 + 附注 tag `v1.9.0`；`pnpm git:sync` 双推（GitHub + Gitee）；GitHub source-only Release（`assets` 为空）；npm：`npm stage publish` / 用户 OTP + `npm stage approve`（OTP 不落盘）——最终 SHA / stage id / 审批状态以本轮发布汇报为准。
+
 

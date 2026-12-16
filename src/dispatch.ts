@@ -9,6 +9,7 @@ import type { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import type { UserMessage, createUserMessage as CreateUserMessage } from '@deepseek-ai/dsh-llm'
 import { loadHostModule } from './host.ts'
+import { liveSessionOf } from './services.ts'
 import type { Dispatch, TopicSet } from './schema.ts'
 import type { Store } from './store.ts'
 import { newId, workspaceKeyOf } from './store.ts'
@@ -302,6 +303,10 @@ function ensureBranchAgent(
 interface PresetRegistryLike {
   presetForSession(session: unknown): string | null
   mount(agentCtx: Context, id: string): Promise<unknown>
+  defaultId?: string
+  composedPreset?(ctx: Context): string | undefined
+  resolve?(id?: string): Promise<{ id: string; broken?: unknown }>
+  list?(): Promise<Array<{ id: string; broken?: unknown }>>
 }
 
 interface PermissionPresetsLike {
@@ -345,14 +350,32 @@ function sessionOf(agent: unknown): unknown {
   return (agent as { session?: unknown } | undefined)?.session
 }
 
+function agentToolsOf(agentCtx: unknown): unknown {
+  if (!agentCtx || typeof agentCtx !== 'object') return undefined
+  const scoped = agentCtx as { get?: (key: string) => unknown; tools?: unknown }
+  if (typeof scoped.get === 'function') {
+    try {
+      const viaGet = scoped.get('tools')
+      if (viaGet !== undefined) return viaGet
+    } catch { /* fall through to property lookup */ }
+  }
+  try {
+    return scoped.tools
+  } catch {
+    return undefined
+  }
+}
+
 /** Read the hub's preset and permission facts, each independently optional. */
 export function hubComposition(ctx: Context, hubAgent: unknown): HubComposition {
   const session = sessionOf(hubAgent)
   if (!session) return {}
   const out: HubComposition = {}
   try {
-    const presetId = serviceOf<PresetRegistryLike>(ctx, 'agentPresets')
-      ?.presetForSession(session)
+    const presets = serviceOf<PresetRegistryLike>(ctx, 'agentPresets')
+    const hubCtx = (hubAgent as { ctx?: Context } | undefined)?.ctx
+    const presetId = presets?.presetForSession(session)
+      ?? (hubCtx ? presets?.composedPreset?.(hubCtx) : undefined)
       ?? (session as { header?: { agentPreset?: string } }).header?.agentPreset
     if (presetId) out.presetId = presetId
   } catch { /* no projection: the header read above already covered the common case */ }
@@ -370,8 +393,50 @@ export function hubComposition(ctx: Context, hubAgent: unknown): HubComposition 
 }
 
 /**
- * Build the pre-publication `setup` callback that mounts the preset onto the
- * fresh agent scope and copies the hub's permission facts.
+ * Install DSH's model-selection pre-step onto a plugin-created/resumed agent.
+ *
+ * The 0.3 session controller does this in its own setup alongside the preset
+ * mount (dsh-api-session-controller/src/agent.ts:271-274); agents this plugin
+ * creates never pass through it, so the same listener is installed here. The
+ * host export is loaded lazily through the host anchor, so a unit context
+ * without DSH packages silently degrades and a host that ships dsh-agent
+ * installs it. Returns whether the listener was installed.
+ */
+export async function installHostModelSelection(
+  agentCtx: Context,
+  logger: { warn: (msg: string) => void; info?: (msg: string) => void },
+  loader: (specifier: string) => Promise<unknown> = loadHostModule,
+): Promise<boolean> {
+  let agentPkg: { installModelSelection?: unknown } | undefined
+  try {
+    agentPkg = await loader('@deepseek-ai/dsh-agent') as { installModelSelection?: unknown } | undefined
+  } catch (error) {
+    // Host-free unit contexts cannot resolve the package: stay quiet. A real
+    // host that fails any other way must surface the degradation.
+    const code = String((error as { code?: unknown } | undefined)?.code ?? '')
+    if (code !== 'ERR_MODULE_NOT_FOUND' && code !== 'MODULE_NOT_FOUND') {
+      logger.warn?.('supermemory: installModelSelection load failed (' + String(error).slice(0, 160) + '); model-switch notices stay disabled')
+    }
+    return false
+  }
+  const install = agentPkg?.installModelSelection
+  if (typeof install !== 'function') {
+    logger.warn?.('supermemory: host @deepseek-ai/dsh-agent does not export installModelSelection; model-switch notices stay disabled')
+    return false
+  }
+  try {
+    (install as (ctx: Context) => unknown).call(agentPkg, agentCtx)
+    return true
+  } catch (error) {
+    logger.warn?.('supermemory: installModelSelection failed (' + String(error).slice(0, 160) + '); model-switch notices stay disabled')
+    return false
+  }
+}
+
+/**
+ * Build the pre-publication `setup` callback that installs the host model-
+ * selection listener, mounts the preset onto the fresh agent scope and copies
+ * the hub's permission facts (same order as the DSH 0.3 session controller).
  *
  * Exported as the seam scripts/mechanism-smoke.mjs drives (F5): the branch
  * capability contract must hold without a DSH host.
@@ -385,6 +450,7 @@ export function compositionSetup(
   wanted: HubComposition,
   logger: { warn: (msg: string) => void; info?: (msg: string) => void },
   capabilities?: ResolvedCapability,
+  options: { hostLoader?: (specifier: string) => Promise<unknown> } = {},
 ): (agentCtx: Context, agent: unknown) => Promise<void> {
   return async (agentCtx, agent) => {
     const session = sessionOf(agent)
@@ -396,6 +462,13 @@ export function compositionSetup(
       const recorded = session ? presets?.presetForSession(session) : null
       if (recorded) presetId = recorded
     } catch { /* projection unreadable: keep the requested preset */ }
+    if (!presetId && typeof presets?.defaultId === 'string' && presets.defaultId.trim()) {
+      // DSH 0.3 disables per-agent tools on the host plane and mounts them
+      // only through presets; fall back to the host default preset so a fresh
+      // or pre-0.3 session never runs as a tool-less bare shell.
+      presetId = presets.defaultId.trim()
+    }
+    await installHostModelSelection(agentCtx, logger, options.hostLoader)
     if (presets && presetId) {
       try {
         await presets.mount(agentCtx, presetId)
@@ -404,12 +477,11 @@ export function compositionSetup(
       }
     }
     // R18: the capability profile is enforced on the BRANCH scope only. The
-    // preset was mounted above, so `definitions(agent)` now reports the tools
-    // the branch would really see; the static deny list is intersected with
-    // them because tools.restrict() rejects unknown names outright.
+    // preset was mounted above, so `registrations.getAll(agent)` now reports
+    // the tools the branch would really see (including under PTC roots).
     if (capabilities) {
       const applied = applyCapabilities(
-        (agentCtx as unknown as { tools?: unknown }).tools,
+        agentToolsOf(agentCtx),
         agent,
         capabilities,
         logger,
@@ -1009,7 +1081,7 @@ async function dispatchOne(
     ...r,
     branchSessionId,
     // §2.2: startSeq is the BRANCH log position this dispatch's input starts from
-    startSeq: (ctx.sessions.get(branchSessionId as never) as { seq?: number } | undefined)?.seq ?? 0,
+    startSeq: liveSessionOf(ctx, branchSessionId)?.seq ?? 0,
     status: 'dispatched',
     // R63: the acquisition outcome + bounded relevance diagnostics (durable).
     ...(acquisition
@@ -1132,7 +1204,7 @@ async function dispatchOne(
       }) as never,
     })
     if (!handle) throw new Error('分支句柄缺失（acquireBranch 未返回 handle）')
-    const seqBefore = (ctx.sessions.get(branchSessionId as never) as { seq?: number } | undefined)?.seq
+    const seqBefore = liveSessionOf(ctx, branchSessionId)?.seq
     handle.agent.followup(message as UserMessage)
     // R22 需求①: the receipt must reach the hub IMMEDIATELY. This used to await
     // a 300ms `setTimeout` probe that re-read the branch log to "confirm the
@@ -1283,7 +1355,11 @@ function reapplyCapabilitiesForReuse(
   logger: { warn: (msg: string) => void; info?: (msg: string) => void },
 ): void {
   try {
-    const tools = (ctx as unknown as { tools?: unknown }).tools
+    // DSH 0.3 `tools.restrict()` requires the agent's SCOPED context (`agent.ctx.tools`);
+    // calling it on the unscoped plugin `ctx.tools` throws. Fall back to `ctx.tools`
+    // only for legacy/mock hosts where `agent.ctx` is absent.
+    const agentCtx = (agent as { ctx?: unknown } | undefined)?.ctx
+    const tools = agentToolsOf(agentCtx) ?? agentToolsOf(ctx)
     const applied = applyCapabilities(tools, agent, capabilities, logger)
     if (applied.status === 'applied' && applied.denied.length > 0) {
       logger.info?.('supermemory: capability re-applied on live branch reuse ('
@@ -1395,7 +1471,9 @@ async function acquireBranch(
       sessionId: sessionId as never,
       meta: { cwd, origin: 'side', ...(composition.presetId ? { agentPreset: composition.presetId } : {}) } as never,
       setup: compositionSetup(ctx, composition, logger, capabilities),
-      agentOptions: { ...agentOptions },
+      // ReasoningEffortId is branded in the 0.3 baseline; the plugin stores the
+      // route as plain strings (durable text) — same cast convention as sessionId.
+      agentOptions: { ...agentOptions } as never,
     }, logger, 'branch')
     // R62: persist the route so the branch survives a bare resume later.
     ensureBranchAgent(ctx, store, logger, handle.agent, {
@@ -1530,7 +1608,7 @@ async function acquireBranch(
         : agentOptions
       const handle = await ctx.agents.resume({
         resumeSessionId: target.sessionId as never,
-        ...(resumeOptions ? { agentOptions: { ...resumeOptions } } : {}),
+        ...(resumeOptions ? { agentOptions: { ...resumeOptions } as never } : {}),
         setup: compositionSetup(ctx, composition, logger, capabilities),
       })
       // R62: a resumed session may record no selection and get no default from
@@ -1740,7 +1818,7 @@ export async function forkFromParent(
       inheritedEventCount: cut as never,
       meta: forkMeta as never,
       setup: compositionSetup(ctx, composition, logger, capabilities),
-      ...(route ? { agentOptions: { ...route } } : {}),
+      ...(route ? { agentOptions: { ...route } as never } : {}),
     }, logger, 'fork')
     // R62: keep a route the seed already recorded; otherwise persist the resolved
     // one. No route at all → the caller falls back to a fresh branch, which then

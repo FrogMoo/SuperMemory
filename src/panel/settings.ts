@@ -31,35 +31,95 @@ import type {
   PermissionCatalogView,
 } from './types.ts'
 
-function runtimeHubTools(deps: PanelServiceDeps): HubToolDescriptor[] {
-  const ctx = deps.ctx as (PanelServiceDeps['ctx'] & { get?: (name: string) => unknown }) | undefined
-  const tools = (ctx?.tools ?? (typeof ctx?.get === 'function' ? ctx.get('tools') : undefined)) as unknown as {
-    getAll?: (scope?: unknown) => unknown
-    definitions?: (scope?: unknown) => unknown
-  } | undefined
-  const readList = typeof tools?.getAll === 'function'
-    ? { fn: () => tools.getAll!(), label: 'ctx.tools.getAll()' }
-    : typeof tools?.definitions === 'function'
-      ? { fn: () => tools.definitions!(), label: 'ctx.tools.definitions()' }
-      : undefined
-  if (!readList) {
-    throw new Error('宿主未暴露 ctx.tools.getAll() / ctx.tools.definitions()')
+interface RuntimeToolsLike {
+  // INTERNAL HOST CONTRACT (best-effort, NOT public API): on DSH 0.3.0-rc.2
+  // `registrations` is a TypeScript-private field of ToolsService
+  // (dsh-tools/src/index.ts:138) that happens to be an ordinary JS object at
+  // runtime. It is probed first, and the public `getAll` / `definitions`
+  // chain plus the built-in fallback catalog remain the supported path.
+  registrations?: { getAll?: (scope?: unknown) => unknown }
+  getAll?: (scope?: unknown) => unknown
+  definitions?: (scope?: unknown) => unknown
+}
+
+function appendDescriptors(
+  definitions: unknown,
+  seen: Set<string>,
+  out: HubToolDescriptor[],
+  skipPtcOnlyCollapse = false,
+): void {
+  if (!Array.isArray(definitions)) return
+  if (skipPtcOnlyCollapse && definitions.length === 1) {
+    const sole = String((definitions[0] as { name?: unknown } | undefined)?.name ?? '').trim()
+    if (sole === 'run_code') return
   }
-  const definitions = readList.fn()
-  if (!Array.isArray(definitions)) throw new Error(`${readList.label} 未返回数组`)
-  const descriptors: HubToolDescriptor[] = []
   for (const definition of definitions) {
     const record = definition as { name?: unknown; description?: unknown } | undefined
     const name = String(record?.name ?? '').trim()
-    if (!name) continue
+    if (!name || seen.has(name)) continue
+    seen.add(name)
     const declared = declaredHubToolSource(definition)
     const description = typeof record?.description === 'string' ? record.description : undefined
-    descriptors.push({
+    out.push({
       name,
       ...(description ? { description } : {}),
       ...(declared ? { source: declared } : {}),
     })
   }
+}
+
+function runtimeHubTools(deps: PanelServiceDeps, extraScopes: readonly unknown[] = []): HubToolDescriptor[] {
+  const ctx = deps.ctx as (PanelServiceDeps['ctx'] & {
+    get?: (name: string) => unknown
+    agents?: { list?: () => readonly unknown[] }
+  }) | undefined
+  let tools: RuntimeToolsLike | undefined
+  if (typeof ctx?.get === 'function') {
+    try { tools = ctx.get('tools') as RuntimeToolsLike | undefined } catch { /* fall through */ }
+  }
+  if (!tools) {
+    try { tools = ctx?.tools as unknown as RuntimeToolsLike | undefined } catch { /* absent */ }
+  }
+  const hasRegistrations = typeof tools?.registrations?.getAll === 'function'
+  // `registrations.getAll` is the private 0.3 surface that still sees preset-
+  // mounted tools under a PTC root; without it fall back to the public getters.
+  const readList = hasRegistrations
+    ? { fn: (scope?: unknown) => tools!.registrations!.getAll!(scope), label: 'ctx.tools.registrations.getAll()' }
+    : typeof tools?.getAll === 'function'
+      ? { fn: (scope?: unknown) => tools!.getAll!(scope), label: 'ctx.tools.getAll()' }
+      : typeof tools?.definitions === 'function'
+        ? { fn: (scope?: unknown) => tools!.definitions!(scope), label: 'ctx.tools.definitions()' }
+        : undefined
+  if (!readList) {
+    throw new Error('宿主未暴露 ctx.tools.registrations.getAll() / ctx.tools.getAll() / ctx.tools.definitions()')
+  }
+  const baseDefinitions = readList.fn()
+  if (!Array.isArray(baseDefinitions)) throw new Error(`${readList.label} 未返回数组`)
+  const descriptors: HubToolDescriptor[] = []
+  const seen = new Set<string>()
+  appendDescriptors(baseDefinitions, seen, descriptors)
+
+  // DSH 0.3 mounts per-agent tools (fs/search/shell/web/goal/skill/...) inside
+  // preset scopes rather than the host global layer. Merge registrations visible
+  // to live agents and any caller-leased preset scopes (via `registrations.getAll`
+  // so PTC roots do not collapse the view to `[run_code]`).
+  const scopes: unknown[] = [...extraScopes]
+  try {
+    const agents = (typeof ctx?.get === 'function' ? ctx.get('agents') : undefined) as { list?: () => readonly unknown[] } | undefined
+      ?? ctx?.agents
+    const live = typeof agents?.list === 'function' ? agents.list() : undefined
+    if (Array.isArray(live)) {
+      for (const agent of live) {
+        if (agent) scopes.push(agent)
+      }
+    }
+  } catch { /* best-effort live agent enumeration */ }
+  for (const scope of scopes) {
+    try {
+      appendDescriptors(readList.fn(scope), seen, descriptors, !hasRegistrations)
+    } catch { /* one unreadable scope must not fail the catalog */ }
+  }
+
   if (descriptors.length === 0) throw new Error(`${readList.label} 返回空清单`)
   return descriptors
 }
@@ -100,13 +160,31 @@ export function getHubPolicy(deps: PanelServiceDeps, cwd: string): HubPolicyView
 export async function cleanupStaleHubPolicy(deps: PanelServiceDeps, cwd: string): Promise<MutationResult> {
   const workspaceKey = workspaceKeyOf(cwd)
   const resolved: ResolvedHubPolicy = readHubPolicy(deps.store, workspaceKey, (message) => console.warn(message))
+  // On DSH 0.3, lease the host's default preset scope when available so cleanup
+  // sees preset-mounted tools (`web_search`, `pwsh`, `document_*`, etc.) even
+  // when no agent session is currently live.
+  let presetLease: { key?: unknown; [Symbol.asyncDispose]?: () => Promise<void> } | undefined
+  try {
+    const presets = (deps.ctx as unknown as { get?: (name: string) => unknown } | undefined)?.get?.('agentPresets') as {
+      defaultId?: string
+      acquireScope?: (id?: string) => Promise<{ key?: unknown; [Symbol.asyncDispose]?: () => Promise<void> }>
+    } | undefined
+    if (presets && typeof presets.acquireScope === 'function') {
+      presetLease = await presets.acquireScope(presets.defaultId)
+    }
+  } catch { /* best-effort: fall back to global + live agents */ }
   let runtimeNames: string[]
   try {
-    runtimeNames = runtimeHubTools(deps).map((tool) => tool.name)
+    runtimeNames = runtimeHubTools(deps, presetLease?.key ? [presetLease.key] : []).map((tool) => tool.name)
   } catch (error) {
     return {
       status: 'error',
       message: `动态目录不可用，无法判断失效条目：${String(error instanceof Error ? error.message : error).slice(0, 160)}`,
+    }
+  } finally {
+    const disposeLease = presetLease?.[Symbol.asyncDispose]
+    if (typeof disposeLease === 'function') {
+      try { await disposeLease.call(presetLease) } catch { /* ignore release failure */ }
     }
   }
   const cleaned = cleanStaleHubPolicy({ allowTools: resolved.tools, prefixes: resolved.prefixes, runtimeNames })

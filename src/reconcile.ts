@@ -13,7 +13,9 @@ import type { Context } from '@deepseek-ai/cordis'
 import type { SessionEventLike, UserMessageLike } from './events.ts'
 import { loadHostModule } from './host.ts'
 import type { Store } from './store.ts'
-import { branchHandles } from './dispatch.ts'
+import { branchHandles, compositionSetup, hubComposition, parseMemberModel } from './dispatch.ts'
+import { DEFAULT_CAPABILITY, resolveCapabilities } from './capabilities.ts'
+import type { ResolvedCapability } from './capabilities.ts'
 import { sessionTitleOf } from './session-title/resolve.ts'
 import { ensureMemberTitle } from './session-title/member.ts'
 import { applySessionTitle } from './session-title/gate.ts'
@@ -24,7 +26,6 @@ import { openQuestionsOfDispatch, renderQuestionsBlock } from './questions.ts'
 // R62: the restart-recovery wake path also refuses to followup a branch that
 // cannot start a turn (no route) — it reports an honest model-route failure.
 import { agentCwdOf, ensureAgentModel, noModelMessage } from './model-resolve.ts'
-import { parseMemberModel } from './dispatch.ts'
 
 export interface ReconcileDeps {
   ctx: Context
@@ -32,6 +33,12 @@ export interface ReconcileDeps {
   logger: { warn: (msg: string) => void; info: (msg: string) => void }
   /** Live observe configuration: a restart must settle with the SAME policy. */
   observe: { enabled: boolean; maxTokensPolicy: 'deliver-partial' | 'fail'; interruptAfterMs?: number }
+  /**
+   * Optional capability source for the dead-branch resume path. Defaults to
+   * `record.capability || DEFAULT_CAPABILITY`; exposed so tests can observe
+   * the resolved profile without driving a real host tool registry.
+   */
+  capabilityFor?: (record: { capability?: string }) => ResolvedCapability
 }
 
 async function coldRead(ctx: Context, sessionId: string, afterSeq: number): Promise<SessionEventLike[]> {
@@ -161,7 +168,17 @@ export function runReconciliation(deps: ReconcileDeps): void {
           if (!target) {
             // the branch died before its input landed: resume it, then re-wake
             try {
-              const handle = await ctx.agents.resume({ resumeSessionId: record.branchSessionId as never })
+              const hubAgent = record.hubSessionId ? ctx.agents.get(record.hubSessionId as never) : undefined
+              const composition = hubComposition(ctx, hubAgent)
+              // A dispatch row always carries a capability profile; rows written
+              // before R33 predate the field and carry ''. Grant them the dispatch
+              // default (read-write) so a recovered branch keeps the same boundary
+              // a fresh dispatch would get instead of silently running unrestricted.
+              const capabilities = deps.capabilityFor ? deps.capabilityFor(record) : resolveCapabilities(record.capability || DEFAULT_CAPABILITY)
+              const handle = await ctx.agents.resume({
+                resumeSessionId: record.branchSessionId as never,
+                setup: compositionSetup(ctx, composition, logger, capabilities),
+              })
               target = handle.agent
               branchHandles.set(record.branchSessionId, { agent: handle.agent, dispose: () => handle.dispose() })
               logger.info(`supermemory: reconcile ${dispatchId}: resumed dead branch`)

@@ -37,6 +37,7 @@ import { agentCwdOf, ensureAgentModel, noModelMessage } from './model-resolve.ts
 import { categoryLabel, isDeterministicCategory, stageLabel } from './model-errors.ts'
 import { openModelQuestionIdsOfDispatch, resolveQuestions } from './questions.ts'
 import { loadHostModule } from './host.ts'
+import { liveSessionOf } from './services.ts'
 import { dispatchSource } from './chat-card.ts'
 import { sessionTitleOf } from './session-title/resolve.ts'
 
@@ -461,7 +462,7 @@ export async function resumeDispatch(
       const composition = hubComposition(ctx, options.exec?.agent)
       const resumed = await ctx.agents.resume({
         resumeSessionId: record.branchSessionId as never,
-        ...(options.model ? { agentOptions: { ...options.model } } : {}),
+        ...(options.model ? { agentOptions: { ...options.model } as never } : {}),
         setup: compositionSetup(ctx, composition, logger, capabilities),
       })
       agent = resumed.agent
@@ -502,7 +503,7 @@ export async function resumeDispatch(
     }
     const newDispatchId = newId('dsp')
     const now = Date.now()
-    const seqBefore = (ctx.sessions.get(record.branchSessionId as never) as { seq?: number } | undefined)?.seq ?? 0
+    const seqBefore = liveSessionOf(ctx, record.branchSessionId)?.seq ?? 0
     await store.dispatches.put(newDispatchId, {
       topicSetId: record.topicSetId,
       branchSessionId: record.branchSessionId,
@@ -557,7 +558,7 @@ export async function resumeDispatch(
           status: 'dispatched',
         }) as never,
       }) as UserMessage)
-      const seqAfter = (ctx.sessions.get(record.branchSessionId as never) as { seq?: number } | undefined)?.seq ?? seqBefore
+      const seqAfter = liveSessionOf(ctx, record.branchSessionId)?.seq ?? seqBefore
       if (seqAfter > seqBefore) {
         await store.dispatches.update(newDispatchId, (row) => ({ ...row, startSeq: seqBefore, updatedAt: Date.now() }))
       }

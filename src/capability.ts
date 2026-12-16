@@ -168,11 +168,26 @@ type IncludeCapableTools = {
   register?: (def: unknown, options?: { when?: (context: unknown) => boolean }) => () => void
 }
 
+// Host shared per OWNERSHIP CONTEXT, never per `ctx.tools` read: Cordis 4.x
+// returns a fresh traceable Proxy on every property access (`ctx.tools !== ctx.tools`),
+// so a WeakMap keyed by that proxy misses every time and leaves one include layer
+// per registration. The plugin context object is stable for the lifetime of the
+// plugin instance and changes on reload, which is exactly the lifetime of the host.
 const scopedCapabilityHosts = new WeakMap<object, ScopedCapabilityRegistryHost>()
 
-function getScopedCapabilityHost(toolsService: IncludeCapableTools & object): ScopedCapabilityRegistryHost {
-  const existing = scopedCapabilityHosts.get(toolsService)
+function getScopedCapabilityHost(
+  owner: object | undefined,
+  toolsService: IncludeCapableTools & object,
+): ScopedCapabilityRegistryHost {
+  if (!owner) return buildScopedCapabilityHost(toolsService)
+  const existing = scopedCapabilityHosts.get(owner)
   if (existing) return existing
+  const host = buildScopedCapabilityHost(toolsService)
+  scopedCapabilityHosts.set(owner, host)
+  return host
+}
+
+function buildScopedCapabilityHost(toolsService: IncludeCapableTools & object): ScopedCapabilityRegistryHost {
   const entries = new Map<string, ScopedCapabilityEntry>()
   const visibleFor = (scope: unknown): ScopedCapabilityEntry[] => {
     const out: ScopedCapabilityEntry[] = []
@@ -211,7 +226,6 @@ function getScopedCapabilityHost(toolsService: IncludeCapableTools & object): Sc
       }
     },
   }
-  scopedCapabilityHosts.set(toolsService, host)
   return host
 }
 
@@ -232,7 +246,7 @@ export async function registerCapabilityTool(ctx: Context, store: Store, entry: 
   // through a per-host scoped ToolSource so each Agent only sees capabilities
   // belonging to its own workspace (and hubs never see `sm_cap_*`).
   if (toolsService && typeof toolsService.include === 'function') {
-    const host = getScopedCapabilityHost(toolsService)
+    const host = getScopedCapabilityHost(ctx as unknown as object, toolsService)
     host.entries.set(entry.id, { rowId: entry.id, toolName, definition, gate })
     host.sync()
     const disposer = () => {
@@ -247,10 +261,13 @@ export async function registerCapabilityTool(ctx: Context, store: Store, entry: 
   // registration, then track the new handle BY ROW so disable/delete/edit can
   // release exactly this row's registration.
   disposeCapabilityTool(toolName)
-  const disposer = ctx.tools.register(
-    definition,
-    { when: gate },
-  )
+  // 0.3 declares `register(definition)` with one argument; this branch only
+  // runs on 0.2.x or legacy mocks, so the 2-arg call is made through a local
+  // structural view (compiles against both host type baselines).
+  const legacyTools = ctx.tools as unknown as {
+    register(def: unknown, options?: { when?: (context: unknown) => boolean }): () => void
+  }
+  const disposer = legacyTools.register(definition, { when: gate })
   trackLiveCapability(toolName, disposer, entry.id)
   return disposer
 }

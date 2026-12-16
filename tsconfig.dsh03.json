@@ -1,0 +1,83 @@
+{
+  "extends": "./tsconfig.json",
+  "compilerOptions": {
+    "baseUrl": ".",
+    "paths": {
+      "@deepseek-ai/cordis": [
+        "./_dsh_src/deepseek-ai-cordis-4.2.0/package/lib/types/index.d.ts"
+      ],
+      "@deepseek-ai/dsh-agent": [
+        "./_dsh_src/deepseek-ai-dsh-agent-0.3.0-rc.2/package/lib/types/index.d.ts"
+      ],
+      "@deepseek-ai/dsh-agent/types": [
+        "./_dsh_src/deepseek-ai-dsh-agent-0.3.0-rc.2/package/lib/types/types.d.ts"
+      ],
+      "@deepseek-ai/dsh-llm": [
+        "./_dsh_src/deepseek-ai-dsh-llm-0.3.0-rc.2/package/lib/types/index.d.ts"
+      ],
+      "@deepseek-ai/dsh-llm/types": [
+        "./_dsh_src/deepseek-ai-dsh-llm-0.3.0-rc.2/package/lib/types/types.d.ts"
+      ],
+      "@deepseek-ai/dsh-llm/message": [
+        "./_dsh_src/deepseek-ai-dsh-llm-0.3.0-rc.2/package/lib/types/message.d.ts"
+      ],
+      "@deepseek-ai/dsh-storage-domain": [
+        "./_dsh_src/deepseek-ai-dsh-storage-domain-0.3.0-rc.2/package/lib/types/index.d.ts"
+      ],
+      "@deepseek-ai/dsh-tools": [
+        "./_dsh_src/deepseek-ai-dsh-tools-0.3.0-rc.2/package/lib/types/index.d.ts"
+      ],
+      "@deepseek-ai/dsh-tools/pipeline": [
+        "./_dsh_src/deepseek-ai-dsh-tools-0.3.0-rc.2/package/lib/types/pipeline.d.ts"
+      ],
+      "@deepseek-ai/dsh-user-questions": [
+        "./_dsh_src/deepseek-ai-dsh-user-questions-0.3.0-rc.2/package/lib/types/index.d.ts"
+      ],
+      "@deepseek-ai/dsh-user-questions/types": [
+        "./_dsh_src/deepseek-ai-dsh-user-questions-0.3.0-rc.2/package/lib/types/types.d.ts"
+      ],
+      "@deepseek-ai/dsh-workspace": [
+        "./_dsh_src/deepseek-ai-dsh-workspace-0.3.0-rc.2/package/lib/types/index.d.ts"
+      ],
+      "@deepseek-ai/dsh-session": [
+        "./_dsh_src/deepseek-ai-dsh-session-0.3.0-rc.2/package/lib/types/index.d.ts"
+      ],
+      "@deepseek-ai/dsh-session/types": [
+        "./_dsh_src/deepseek-ai-dsh-session-0.3.0-rc.2/package/lib/types/types.d.ts"
+      ],
+      "@deepseek-ai/dsh-scope": [
+        "./_dsh_src/deepseek-ai-dsh-scope-0.3.0-rc.2/package/lib/types/index.d.ts"
+      ],
+      "@deepseek-ai/dsh-attachment": [
+        "./_dsh_src/deepseek-ai-dsh-attachment-0.3.0-rc.2/package/lib/types/index.d.ts"
+      ],
+      "@deepseek-ai/dsh-brand": [
+        "./_dsh_src/deepseek-ai-dsh-brand-0.3.0-rc.2/package/lib/types/index.d.ts"
+      ],
+      "@deepseek-ai/dsh-error": [
+        "./_dsh_src/deepseek-ai-dsh-error-0.3.0-rc.2/package/lib/types/index.d.ts"
+      ],
+      "@deepseek-ai/dsh-package-manifest": [
+        "./_dsh_src/deepseek-ai-dsh-package-manifest-0.3.0-rc.2/package/lib/types/index.d.ts"
+      ],
+      "@deepseek-ai/dsh-session-data": [
+        "./_dsh_src/deepseek-ai-dsh-session-data-0.3.0-rc.2/package/lib/types/index.d.ts"
+      ],
+      "@deepseek-ai/dsh-session-projection": [
+        "./_dsh_src/deepseek-ai-dsh-session-projection-0.3.0-rc.2/package/lib/types/index.d.ts"
+      ],
+      "@deepseek-ai/dsh-storage": [
+        "./_dsh_src/deepseek-ai-dsh-storage-0.3.0-rc.2/package/lib/types/index.d.ts"
+      ],
+      "@deepseek-ai/dsh-system-prompt": [
+        "./_dsh_src/deepseek-ai-dsh-system-prompt-0.3.0-rc.2/package/lib/types/index.d.ts"
+      ],
+      "@deepseek-ai/dsh-typert-protocol": [
+        "./_dsh_src/deepseek-ai-dsh-typert-protocol-0.3.0-rc.2/package/lib/types/index.d.ts"
+      ],
+      "@deepseek-ai/dsh-util-values": [
+        "./_dsh_src/deepseek-ai-dsh-util-values-0.3.0-rc.2/package/lib/types/index.d.ts"
+      ]
+    }
+  }
+}

@@ -927,6 +927,77 @@ const legacyCapSpec = {
   ok('R63-1 宿主兼容：0.2 回退停用后工具名不可见且 disposer 恰好一次；0.3 rowId 只删本行、未命中不误删')
 }
 
+
+// ---- R63-2: host shared per ownership ctx even when ctx.tools is a fresh Proxy each read ----
+{
+  const includeCalls = []
+  const makeProxyTools = () => ({
+    include: (source) => {
+      includeCalls.push(source)
+      return () => {
+        const index = includeCalls.indexOf(source)
+        if (index >= 0) includeCalls.splice(index, 1)
+      }
+    },
+    register: () => { throw new Error('0.3 host uses include()') },
+  })
+  // Every `ctx.tools` read returns a brand-new object, like the Cordis 4.x proxy:
+  // `get tools() { return makeProxyTools() }`.
+  const proxyCtx = {}
+  Object.defineProperty(proxyCtx, 'tools', { get: makeProxyTools })
+  assert.notEqual(proxyCtx.tools, proxyCtx.tools, 'the fixture really returns a fresh tools object per read')
+  const store = { ...fakeStore(), hubs: table() }
+  const r1 = await capability.registerCapability(proxyCtx, store, { name: 'r63-shared-a', description: 'A', entry: 'echo a', scope: ws }, workspaceKey)
+  const r2 = await capability.registerCapability(proxyCtx, store, { name: 'r63-shared-b', description: 'B', entry: 'echo b', scope: ws }, workspaceKey)
+  assert.equal(r1.status, 'ok', r1.message)
+  assert.equal(r2.status, 'ok', r2.message)
+  assert.equal(includeCalls.length, 1, 'two registrations through one plugin ctx share ONE include source despite ctx.tools proxy identity')
+  const sharedSource = includeCalls[0]
+  const names = sharedSource.getAll({ id: 'b', session: { header: { cwd: ws } } }).map((def) => def.name)
+  assert.ok(names.includes('sm_cap_r63_shared_a') && names.includes('sm_cap_r63_shared_b'), 'both capability tools are served by the shared source')
+  await capability.setCapabilityEnabled(proxyCtx, store, r1.id, false)
+  assert.equal(includeCalls.length, 1, 'disabling one row keeps the shared source (still one include)')
+  const after = sharedSource.getAll({ id: 'b', session: { header: { cwd: ws } } }).map((def) => def.name)
+  assert.ok(!after.includes('sm_cap_r63_shared_a') && after.includes('sm_cap_r63_shared_b'), 'disable removes only its row from the shared source')
+  await capability.setCapabilityEnabled(proxyCtx, store, r2.id, false)
+  assert.equal(includeCalls.length, 0, 'disabling the last row disposes the shared include')
+  // a second plugin context gets its own host
+  const otherCtx = {}
+  Object.defineProperty(otherCtx, 'tools', { get: makeProxyTools })
+  const r3 = await capability.registerCapability(otherCtx, store, { name: 'r63-shared-c', description: 'C', entry: 'echo c', scope: ws }, workspaceKey)
+  assert.equal(r3.status, 'ok', r3.message)
+  assert.equal(includeCalls.length, 1, 'a different ownership ctx creates its own include source')
+  await capability.setCapabilityEnabled(otherCtx, store, r3.id, false)
+  ok('R63-2 能力宿主共享：同一插件 ctx 的多次注册（即使 ctx.tools 每次读取都是新对象）共享一个 include source；停用逐行移除；跨 ctx 隔离')
+}
+
+// ---- R63-3: internal registry contract detection (registrations/names are private in 0.3) ----
+{
+  const quiet = { warn: () => {} }
+  const { capabilityInventoryPaths, applyCapabilities, resolveCapabilities } = await import('../src/capabilities.ts')
+  assert.deepEqual(
+    capabilityInventoryPaths({ restrict: () => () => {}, registrations: { getAll: () => [] }, names: () => ({ known: [] }), getAll: () => [], definitions: () => [] }),
+    ['registrations', 'names', 'getAll', 'definitions'],
+    'inventory probe lists every available source in read order',
+  )
+  assert.deepEqual(capabilityInventoryPaths({ restrict: () => () => {} }), [], 'a bare tools object has no inventory source')
+  const viaReg = { restrict: () => () => {}, registrations: { getAll: () => [{ name: 'bash' }, { name: 'read' }] }, getAll: () => [{ name: 'run_code' }] }
+  assert.equal(applyCapabilities(viaReg, { id: 'a' }, resolveCapabilities('read-write'), quiet).inventory, 'registrations',
+    'the private registrations projection is probed first and reported')
+  const viaNames = { restrict: () => () => {}, names: () => ({ restrictable: ['bash', 'read'] }), getAll: () => [{ name: 'run_code' }] }
+  assert.equal(applyCapabilities(viaNames, { id: 'a' }, resolveCapabilities('read-write'), quiet).inventory, 'names',
+    'private names() is the second fallback')
+  const viaGetAll = { restrict: () => () => {}, getAll: () => [{ name: 'bash' }, { name: 'read' }] }
+  assert.equal(applyCapabilities(viaGetAll, { id: 'a' }, resolveCapabilities('read-write'), quiet).inventory, 'getAll',
+    'public getAll() is the third fallback')
+  const bare = applyCapabilities({ restrict: () => () => {} }, { id: 'a' }, resolveCapabilities('read-write'), quiet)
+  assert.equal(bare.inventory, undefined, 'no inventory source → undefined, static deny still applied')
+  assert.ok(bare.denied.includes('bash') && bare.denied.includes('pwsh') && bare.denied.includes('apply_patch'), 'static deny used without an inventory (bash/pwsh/apply_patch/terminal_*)')
+  assert.ok(!bare.denied.includes('write') && !bare.denied.includes('edit'), 'read-write static deny keeps write/edit')
+  assert.ok(bare.status === 'applied')
+  ok('R63-3 内部契约探测：registrations→names→getAll→definitions 逐级探测/回退并记录 inventory，缺失时仍用静态 deny')
+}
+
 rmSync(root, { recursive: true, force: true })
 console.log('\ncapability-smoke: ' + passed + ' groups passed')
 process.exit(0)

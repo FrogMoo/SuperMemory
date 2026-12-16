@@ -2,8 +2,8 @@
 
 DeepSeek Harness（DSH）的跨会话记忆与中枢/分支协同插件：把「结论性事实、话题集、派发归档、固化能力」持久化到存储域，让中枢与分支会话跨会话可续、可追溯、可召回。
 
-- **包名**：`@frogmoo/dsh-supermemory`　**版本**：`1.8.0`（本轮发布；上一发布 `v1.7.1`，首个正式版 `v1.0.0`，npm 首发 `1.4.1`）　**许可**：MIT（见 [LICENSE](LICENSE)）
-- **宿主要求**：DSH `>=0.2.0 <0.4.0`（同时支持 0.2.x / 0.3.x；见 `package.json` 的 `engines.dsh`）
+- **包名**：`@frogmoo/dsh-supermemory`　**版本**：`1.9.0`（本轮发布；上一发布 `v1.8.0`，首个正式版 `v1.0.0`，npm 首发 `1.4.1`）　**许可**：MIT（见 [LICENSE](LICENSE)）
+- **宿主要求**：DSH `>=0.2.0 <0.4.0-0`（同时支持 0.2.x / 0.3.x；上界 `-0` 明确排除 0.4.0 的 alpha/rc；见 `package.json` 的 `engines.dsh`）
 - **产物形态**：ESM。宿主半边 `lib/supermemory.js`，浏览器半边 `lib/client.js`（DSH 侧边栏/主区面板）
 - **存储**：DSH `storageDomain` 域 `supermemory`（**version 2，兼容 v1，共 19 张表**），表定义集中在 `src/schema.ts`；所有业务表按工作区隔离（`workspaceKey`，决策 D4）
 - **架构与流程图**：完整分层架构、19 表存储模型与 6 张核心业务流程图见 [docs/architecture.md](docs/architecture.md)
@@ -104,7 +104,7 @@ DSH 会话默认是「一次性」的：上一次对话得出的结论、派发�
 │   │                           #   session-badge.tsx、chat-card.tsx、icon.tsx
 │   └── web/                    # 管理台静态资源：app.js、style.css、index.html
 ├── docs/
-│   ├── architecture.md         # 最新项目架构与 6 张核心流程图（v1.8.0）
+│   ├── architecture.md         # 最新项目架构与 6 张核心流程图（v1.9.0）
 │   ├── session-title.md        # R59 会话命名独立化设计与验收矩阵
 │   ├── topicset-injection-governance-decision.md  # 话题集注入治理 D1–D7 决策文档
 │   ├── topicset-release-readiness.md              # 话题集治理发布就绪与复验记录
@@ -132,11 +132,12 @@ DSH 会话默认是「一次性」的：上一次对话得出的结论、派发�
 
 ## 4. 开发与构建
 
-环境：Node 22+（产物 target `node22`）、pnpm；运行 `pnpm smoke` / `smoke:webui` 需保证 `npm` 在 `PATH` 中（用于 `npm pack --dry-run --json` 校验发布包静态资源）；运行侧需要 DSH `>=0.2.0 <0.4.0`（0.2.x / 0.3.x）。
+环境：Node 22+（产物 target `node22`）、pnpm；运行 `pnpm smoke` / `smoke:webui` 需保证 `npm` 在 `PATH` 中（用于 `npm pack --dry-run --json` 校验发布包静态资源）；运行侧需要 DSH `>=0.2.0 <0.4.0-0`（0.2.x / 0.3.x）。
 
 ```bash
 pnpm install        # 安装依赖
 pnpm typecheck      # tsc 双配置：宿主（tsconfig.json）+ 客户端（tsconfig.client.json），目标 0 错
+pnpm typecheck:03   # tsc 双基线：宿主（tsconfig.dsh03.json，DSH 0.3.0-rc.2 类型）+ 客户端，目标 0 错
 pnpm build          # tsdown 宿主 + tsdown 客户端 + wrap-client（产物落 lib/）
 pnpm smoke          # 17 套主冒烟一次跑完（见下）
 pnpm smoke:badge    # 侧栏徽标状态机与缓存失效冒烟（7 组）
@@ -167,7 +168,7 @@ pnpm smoke:badge    # 侧栏徽标状态机与缓存失效冒烟（7 组）
   `https://github.com/FrogMoo/SuperMemory`。DSH 安装器接受 `kind=git`，会 clone 默认分支并安装；
   **不要填**裸 `FrogMoo/SuperMemory`（会被当成 npm 包名）、Release 页面 URL 或 `.zip` 资产。
 - **npm 包（scoped 名自 1.4.0 起；npm 首发 1.4.1）**：面板里填包名 `@frogmoo/dsh-supermemory`（或带版本
-  `@frogmoo/dsh-supermemory@^1.8.0`，npm 当前最新发布）。只有以 **registry 来源**安装时，插件页的「版本 → 重新检查 /
+  `@frogmoo/dsh-supermemory@^1.9.0`，npm 当前最新发布）。只有以 **registry 来源**安装时，插件页的「版本 → 重新检查 /
   可更新到 x」才会出现；Git / 本地目录 / tgz 来源在 DSH 0.2.2 里没有版本检查入口（详见 INSTALL.md）。
   注意：**npm 包名 `@frogmoo/dsh-supermemory` 与 GitHub 仓库名 `FrogMoo/SuperMemory` 是两回事**，
   面板按前者查 registry、按后者走 git。
@@ -212,7 +213,7 @@ pnpm git:sync             # 工作区检查 → fetch → rebase（behind>0 时�
 
 约定：
 
-- **提交前闸门**：`pnpm typecheck` + `pnpm build` + `pnpm smoke` + `pnpm smoke:badge` 全绿后才提交；
+- **提交前闸门**：`pnpm typecheck` + `pnpm typecheck:03` + `pnpm build` + `pnpm smoke` + `pnpm smoke:badge` 全绿后才提交；
 - **提交信息**：中文写进临时文件，`git commit -F <文件>`（不用 `-m` 传长消息）；
 - **凭据**：走仓库本地 Git Credential Manager（Windows 凭据存储），脚本不读写 `~/.git-credentials`；
 - **安全约束**：工作区脏拒绝执行（不 stash 不自动提交）、rebase 冲突自动 abort、push 失败原样退出不重试、**绝不 force push**。
@@ -220,7 +221,7 @@ pnpm git:sync             # 工作区检查 → fetch → rebase（behind>0 时�
 ## 7. 文档索引
 
 - **架构与设计**：
-  - [docs/architecture.md](docs/architecture.md) —— v1.8.0 总体分层架构、19 表存储模型、子域目录说明与 6 张核心流程图；
+  - [docs/architecture.md](docs/architecture.md) —— v1.9.0 总体分层架构、19 表存储模型、子域目录说明与 6 张核心流程图；
   - [docs/topicset-injection-governance-decision.md](docs/topicset-injection-governance-decision.md) / [docs/topicset-release-readiness.md](docs/topicset-release-readiness.md) —— 话题集注入治理 D1–D7 决策与发布复验；
   - [docs/session-title.md](docs/session-title.md) —— R59 会话命名独立化设计与验收矩阵；
   - [docs/memory-quality-retrieval-branch-lifecycle-plan.md](docs/memory-quality-retrieval-branch-lifecycle-plan.md) / [discussion](docs/memory-quality-retrieval-branch-lifecycle-discussion.md) —— R63 记忆检索去偏与分支用途复用方案；

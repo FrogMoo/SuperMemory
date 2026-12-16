@@ -6,7 +6,8 @@
 import type { Context } from '@deepseek-ai/cordis'
 import type { UserMessage, createUserMessage as CreateUserMessage } from '@deepseek-ai/dsh-llm'
 import { capabilityRows, isShellUnit } from '../capability.ts'
-import { latestBranchMeta } from '../branch-meta.ts'
+import { resolveCapabilities } from '../capabilities.ts'
+import { branchCapabilityProfile, latestBranchMeta } from '../branch-meta.ts'
 import { branchHandles, compositionSetup, parseMemberModel } from '../dispatch.ts'
 import { loadHostModule } from '../host.ts'
 import {
@@ -1288,10 +1289,21 @@ export async function sendSessionMessage(deps: PanelServiceDeps, sessionId: stri
     if (typeof agents.resume !== 'function') {
       return { status: 'error', message: '该会话未运行，且宿主不支持恢复；请点「打开会话」在 DSH 中打开后再发送。' }
     }
+    // A branch keeps the capability profile it was dispatched with: resume mounts the
+    // preset (and its tools) again, so the restriction must be re-applied too.
+    const resumedRole = (() => {
+      try { return resolveRole(deps.store, { id }).role } catch { return 'other' as const }
+    })()
+    const resumedCapability = resumedRole === 'branch' ? branchCapabilityProfile(deps.store, id) : undefined
     try {
       const handle = await agents.resume({
         resumeSessionId: id,
-        setup: compositionSetup(ctx, {}, { warn: (msg) => console.warn(msg) }),
+        setup: compositionSetup(
+          ctx,
+          {},
+          { warn: (msg) => console.warn(msg) },
+          resumedCapability ? resolveCapabilities(resumedCapability) : undefined,
+        ),
       })
       resumedChatHandles.set(id, handle)
       agent = handle.agent
@@ -1399,6 +1411,58 @@ function applyPermission(ctx: Context | undefined, sessionId: string, preset: st
   }
 }
 
+function defaultAgentPresetId(ctx: Context | undefined): string | undefined {
+  if (!ctx) return undefined
+  try {
+    const service = (ctx as unknown as { get?: (key: string) => unknown }).get?.('agentPresets') as
+      | { defaultId?: unknown }
+      | undefined
+    const id = typeof service?.defaultId === 'string' ? service.defaultId.trim() : ''
+    return id || undefined
+  } catch {
+    return undefined
+  }
+}
+
+/**
+ * Verify a preset identity BEFORE it lands in `meta.agentPreset`.
+ *
+ * DSH 0.3 resolves the recorded `agentPreset` again when the GUI opens or
+ * resumes a session (`presets.resolve(id)` throws `agent-preset/not-found`),
+ * so writing an unknown or broken id makes a session that was created fine
+ * unopenable later. The explicit request wins when it resolves; otherwise the
+ * host default is tried; if neither resolves no preset is recorded and the
+ * setup callback's own defaultId fallback takes over. A host registry without
+ * `resolve` (older DSH 0.2.x / test doubles) is trusted as before.
+ */
+async function validatedAgentPresetId(ctx: Context | undefined, requested: string | undefined): Promise<string | undefined> {
+  if (!ctx) return requested
+  let service: { resolve?: (id?: string) => Promise<{ id: string; broken?: unknown }>; defaultId?: unknown } | undefined
+  try {
+    service = (ctx as unknown as { get?: (key: string) => unknown }).get?.('agentPresets') as typeof service
+  } catch {
+    service = undefined
+  }
+  if (!service) return requested
+  const fallback = defaultAgentPresetId(ctx)
+  if (typeof service.resolve !== 'function') return requested ?? fallback
+  const candidates: string[] = []
+  for (const id of [requested, fallback]) if (id && !candidates.includes(id)) candidates.push(id)
+  for (const candidate of candidates) {
+    try {
+      const row = await service.resolve(candidate)
+      if (row?.broken !== undefined) {
+        console.warn(`supermemory: agent preset「${candidate}」failed to activate (${String(row.broken).slice(0, 160)}); falling back`)
+        continue
+      }
+      return row?.id ?? candidate
+    } catch (error) {
+      console.warn(`supermemory: agent preset「${candidate}」is not available (${String(error).slice(0, 160)}); falling back`)
+    }
+  }
+  return undefined
+}
+
 async function createSessionWithOptions(
   ctx: Context | undefined,
   cwd: string,
@@ -1407,8 +1471,12 @@ async function createSessionWithOptions(
   if (!ctx) return { error: '宿主上下文不可用，无法创建会话。' }
   if (!cwd) return { error: '无法确定工作区。' }
   const sessionId = newId('session')
+  const requested = typeof options.agentPreset === 'string' && options.agentPreset.trim()
+    ? options.agentPreset.trim()
+    : undefined
+  const requestedPreset = await validatedAgentPresetId(ctx, requested)
   const meta: Record<string, unknown> = { cwd }
-  if (options.agentPreset) meta.agentPreset = options.agentPreset
+  if (requestedPreset) meta.agentPreset = requestedPreset
   const agentOptions: Record<string, unknown> = {}
   if (options.model?.provider && options.model?.model) {
     agentOptions.provider = options.model.provider
@@ -1420,6 +1488,11 @@ async function createSessionWithOptions(
     handle = await ctx.agents.create({
       sessionId: sessionId as never,
       meta: meta as never,
+      setup: compositionSetup(
+        ctx,
+        requestedPreset ? { presetId: requestedPreset } : {},
+        { warn: (msg) => console.warn(msg) },
+      ),
       ...(Object.keys(agentOptions).length > 0 ? { agentOptions: agentOptions as never } : {}),
     }) as unknown as SessionHandle
   } catch (error) {
@@ -1610,10 +1683,17 @@ export async function followupTopicSet(
     const target = [...topicSet.members].sort((a, b) => b.lastActiveAt - a.lastActiveAt)[0]
     const memberRoute = target.model ? parseMemberModel(target.model, target.reasoningEffort) : undefined
     const resumeRoute = memberRoute ?? route.selection
+    const resumeCapability = branchCapabilityProfile(deps.store, target.sessionId)
     try {
       const handle = await ctx.agents.resume({
         resumeSessionId: target.sessionId as never,
-        ...(resumeRoute ? { agentOptions: { ...resumeRoute } } : {}),
+        ...(resumeRoute ? { agentOptions: { ...resumeRoute } as never } : {}),
+        setup: compositionSetup(
+          ctx,
+          {},
+          { warn: (msg) => console.warn(msg) },
+          resumeCapability ? resolveCapabilities(resumeCapability) : undefined,
+        ),
       })
       branchHandles.set(target.sessionId, { agent: handle.agent, dispose: () => handle.dispose() })
       sessionId = target.sessionId
@@ -1622,11 +1702,17 @@ export async function followupTopicSet(
   if (!sessionId) {
     if (!route.selection) return { status: 'error', message: noModelMessage('branch', '创建分支会话') }
     sessionId = newId('branch')
+    const defaultPreset = await validatedAgentPresetId(ctx, undefined)
     try {
       const handle = await ctx.agents.create({
         sessionId: sessionId as never,
-        meta: { cwd },
-        agentOptions: { ...route.selection },
+        meta: { cwd, ...(defaultPreset ? { agentPreset: defaultPreset } : {}) },
+        setup: compositionSetup(
+          ctx,
+          defaultPreset ? { presetId: defaultPreset } : {},
+          { warn: (msg) => console.warn(msg) },
+        ),
+        agentOptions: { ...route.selection } as never,
       })
       branchHandles.set(sessionId, { agent: handle.agent, dispose: () => handle.dispose() })
     } catch (error) {

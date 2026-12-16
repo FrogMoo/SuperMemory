@@ -31,6 +31,9 @@ export interface ResolvedCapability {
   description: string
 }
 
+/** Reserved PTC program entry; `tools.restrict()` forbids naming it directly. */
+const PTC_PROGRAM_ENTRY = 'run_code'
+
 /**
  * The static vocabulary. `minimal` denies everything the other profiles deny
  * (an exhaustive deny list is impossible without the live registry, so the
@@ -41,10 +44,16 @@ export const CAPABILITY_PROFILES: Readonly<Record<CapabilityProfile, ResolvedCap
   minimal: Object.freeze({
     profile: 'minimal',
     deny: Object.freeze([
-      'write', 'edit', 'apply_patch', 'bash', 'terminal_open', 'terminal_read', 'terminal_close',
-      'terminal_signal', 'job_kill', 'job_output', 'job_list', 'memory_dispatch',
-      'web_search', 'web_fetch', 'subagent', 'subagent_fork', 'workflow', 'present', 'todo_write',
-      'glob', 'grep', 'read_image', 'office_render', 'office_convert', 'office_recalculate',
+      'write', 'edit', 'str_replace_editor', 'apply_patch', 'bash', 'pwsh',
+      'terminal_open', 'terminal_send', 'terminal_read', 'terminal_close', 'terminal_signal', 'terminal_list',
+      'job_kill', 'job_output', 'job_list', 'memory_dispatch',
+      'web_search', 'web_fetch', 'subagent', 'subagent_fork', 'interrupt_agent', 'list_subagent_models',
+      'workflow', 'present', 'todo_write',
+      'glob', 'grep', 'read_image',
+      'document_render', 'document_convert', 'document_recalculate',
+      'create_goal', 'update_goal', 'get_goal',
+      'team_task_create', 'team_task_list', 'team_task_get', 'team_task_update',
+      'schedule_create', 'schedule_edit',
       'inspect', 'session_search', 'session_trace',
     ]),
     label: '最小（只读文件 + 记忆/汇总）',
@@ -53,8 +62,10 @@ export const CAPABILITY_PROFILES: Readonly<Record<CapabilityProfile, ResolvedCap
   read: Object.freeze({
     profile: 'read',
     deny: Object.freeze([
-      'write', 'edit', 'apply_patch', 'bash', 'terminal_open', 'terminal_read', 'terminal_close',
-      'terminal_signal', 'job_kill', 'job_output', 'job_list', 'memory_dispatch',
+      'write', 'edit', 'str_replace_editor', 'apply_patch', 'bash', 'pwsh',
+      'terminal_open', 'terminal_send', 'terminal_read', 'terminal_close', 'terminal_signal',
+      'job_kill', 'job_output', 'job_list', 'memory_dispatch',
+      'document_convert', 'document_recalculate',
     ]),
     label: '只读审阅',
     description: '可读文件、检索记忆、汇报结果；不能写文件、不能执行 shell/终端命令、不能继续派发',
@@ -62,7 +73,8 @@ export const CAPABILITY_PROFILES: Readonly<Record<CapabilityProfile, ResolvedCap
   'read-write': Object.freeze({
     profile: 'read-write',
     deny: Object.freeze([
-      'bash', 'apply_patch', 'terminal_open', 'terminal_read', 'terminal_close', 'terminal_signal',
+      'bash', 'pwsh', 'apply_patch',
+      'terminal_open', 'terminal_send', 'terminal_read', 'terminal_close', 'terminal_signal',
     ]),
     label: '读写代码（无命令）',
     description: '可读改文件（write/edit），不能执行 shell/终端命令；需要跑命令时请让中枢用 full 派发',
@@ -88,9 +100,23 @@ export function resolveCapabilities(name: unknown): ResolvedCapability {
 /** The structural slice of `ctx.tools` the restriction needs. */
 export interface CapabilityTools {
   restrict(filter: { allow?: readonly string[]; deny?: readonly string[] }): () => void
+  // --- INTERNAL HOST CONTRACT (best-effort, NOT public API) -----------------
+  // DSH 0.3.0-rc.2 `ToolsService` declares `registrations` and `names()` as
+  // TypeScript-private members (dsh-tools/src/index.ts:138,329); they happen to
+  // be ordinary JS fields at runtime, which is the only reason this inventory
+  // sees through a PTC root. They are deliberately optional and every caller
+  // keeps the public fallback chain (`getAll` -> `definitions` -> static deny);
+  // a host that renames or `#private`s them degrades, it does not break.
+  /** DSH 0.3+: underlying registrations before a PTC root collapses them to `run_code`. */
+  registrations?: { getAll?(scope?: unknown): readonly { name: string }[] }
+  /** DSH 0.3+: scope-visible known/restrictable names (works on both native and PTC roots). */
+  names?(scope?: unknown): { restrictable?: Iterable<string>; known?: Iterable<string> }
   getAll?(scope?: unknown): readonly { name: string }[]
   definitions?(scope?: unknown): readonly { name: string }[]
 }
+
+/** Which host projection answered the tool inventory (diagnostics + tests). */
+export type CapabilityInventoryPath = 'registrations' | 'names' | 'getAll' | 'definitions' | 'none'
 
 /** Outcome of applying one profile to one agent scope (never throws). */
 export interface CapabilityApplyResult {
@@ -100,6 +126,8 @@ export interface CapabilityApplyResult {
   denied: readonly string[]
   /** Present for `failed`: the caught error text. */
   message?: string
+  /** Which inventory source was used (absent when no registry answered). */
+  inventory?: CapabilityInventoryPath
 }
 
 /**
@@ -112,13 +140,66 @@ export interface CapabilityApplyResult {
  * restriction on the branch.
  */
 function refusedNames(message: string): string[] {
-  const head = message.split('; known global tools:')[0] ?? ''
+  const head = message.split(/;\s*known\s+(?:global|inherited)\s+tools:/i)[0] ?? ''
   return [...head.matchAll(/"([^"]+)"/g)].map((match) => match[1]).filter(Boolean)
 }
 
 /** A tool the minimal profile keeps: `memory_*` plus the explicit allow list. */
 function minimalAllowed(name: string): boolean {
   return name.startsWith('memory_') || MINIMAL_ALLOWED.includes(name)
+}
+
+/** Probe the inventory sources this `ctx.tools` surface exposes, in read order. */
+export function capabilityInventoryPaths(service: unknown): CapabilityInventoryPath[] {
+  const tools = service as CapabilityTools | undefined
+  if (!tools || typeof tools !== 'object') return []
+  const paths: CapabilityInventoryPath[] = []
+  if (typeof tools.registrations?.getAll === 'function') paths.push('registrations')
+  if (typeof tools.names === 'function') paths.push('names')
+  if (typeof tools.getAll === 'function') paths.push('getAll')
+  if (typeof tools.definitions === 'function') paths.push('definitions')
+  return paths
+}
+
+/**
+ * Enumerate the underlying tool names visible to `agent` without letting a
+ * DSH 0.3 PTC root collapse the inventory to `[run_code]`.
+ */
+function knownToolNames(service: CapabilityTools, agent: unknown): { names: Set<string>; path: CapabilityInventoryPath } | undefined {
+  try {
+    if (typeof service.registrations?.getAll === 'function') {
+      const rows = service.registrations.getAll(agent)
+      if (Array.isArray(rows)) {
+        const names = rows.map((row) => String(row?.name ?? '')).filter(Boolean)
+        if (names.length > 0) return { names: new Set(names), path: 'registrations' }
+      }
+    }
+  } catch { /* fall through */ }
+  try {
+    if (typeof service.names === 'function') {
+      const info = service.names(agent)
+      const source = info?.restrictable ?? info?.known
+      if (source) {
+        const names = [...source].map((name) => String(name ?? '')).filter(Boolean)
+        if (names.length > 0) return { names: new Set(names), path: 'names' }
+      }
+    }
+  } catch { /* fall through */ }
+  try {
+    const viaGetAll = typeof service.getAll === 'function'
+    const rows = viaGetAll
+      ? service.getAll!(agent)
+      : (typeof service.definitions === 'function' ? service.definitions(agent) : undefined)
+    if (Array.isArray(rows)) {
+      const names = rows.map((row) => String(row?.name ?? '')).filter(Boolean)
+      // Under a PTC root without `registrations`/`names`, `getAll(agent)` returns
+      // only `run_code`. Intersecting with `Set(['run_code'])` would silently drop
+      // every restriction, so fall back to the static deny list instead.
+      if (names.length === 1 && names[0] === PTC_PROGRAM_ENTRY) return undefined
+      return { names: new Set(names), path: viaGetAll ? 'getAll' : 'definitions' }
+    }
+  } catch { /* no projection: fall back to the static list */ }
+  return undefined
 }
 
 /**
@@ -151,27 +232,26 @@ export function applyCapabilities(
     // still states the boundary, so this is a documented degradation.
     return { status: 'unsupported', profile: resolved.profile, denied: [] }
   }
-  let known: Set<string> | undefined
-  try {
-    const rows = typeof service.getAll === 'function'
-      ? service.getAll(agent)
-      : (typeof service.definitions === 'function' ? service.definitions(agent) : undefined)
-    if (Array.isArray(rows)) known = new Set(rows.map((row) => String(row?.name ?? '')).filter(Boolean))
-  } catch { /* no projection: fall back to the static list */ }
+  const known = knownToolNames(service, agent)
+  const inventory = known?.path
   let deny: string[]
   if (resolved.profile === 'minimal') {
     // "Deny everything except" needs the live inventory; without it the static
-    // list still removes every capability the profiles know about.
-    deny = known ? [...known].filter((name) => !minimalAllowed(name)) : [...resolved.deny]
+    // list still removes every capability the profiles know about. Never name
+    // `run_code`: DSH's `tools.restrict()` forbids restricting the PTC entry
+    // itself and instead filters the underlying tools bound inside `run_code`.
+    deny = (known ? [...known.names].filter((name) => !minimalAllowed(name)) : [...resolved.deny])
+      .filter((name) => name !== PTC_PROGRAM_ENTRY)
   } else {
-    deny = known ? resolved.deny.filter((name) => known.has(name)) : [...resolved.deny]
+    deny = (known ? resolved.deny.filter((name) => known.names.has(name)) : [...resolved.deny])
+      .filter((name) => name !== PTC_PROGRAM_ENTRY)
   }
   if (deny.length === 0) {
-    return { status: 'applied', profile: resolved.profile, denied: [] }
+    return { status: 'applied', profile: resolved.profile, denied: [], ...(inventory ? { inventory } : {}) }
   }
   try {
     service.restrict({ deny })
-    return { status: 'applied', profile: resolved.profile, denied: deny }
+    return { status: 'applied', profile: resolved.profile, denied: deny, ...(inventory ? { inventory } : {}) }
   } catch (error) {
     // One bounded retry: remove the names the registry itself refused (a
     // scope-local registration is not restrictable) and keep the rest.
@@ -180,7 +260,7 @@ export function applyCapabilities(
     if (refused.size > 0 && retry.length > 0 && retry.length < deny.length) {
       try {
         service.restrict({ deny: retry })
-        return { status: 'applied', profile: resolved.profile, denied: retry }
+        return { status: 'applied', profile: resolved.profile, denied: retry, ...(inventory ? { inventory } : {}) }
       } catch { /* fall through to the reported failure */ }
     }
     const message = String(error).slice(0, 200)

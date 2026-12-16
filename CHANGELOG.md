@@ -2,6 +2,48 @@
 
 本仓库采用[语义化版本](https://semver.org/lang/zh-CN/)。首个正式 Release 之前的所有开发轮次（R1–R31，2026-11-16 → 2026-11-23）合并计入 `v1.0.0`。
 
+## [1.9.0] - 2026-12-16
+
+发布轮（minor）：DSH **0.3.0-rc.2** 适配收尾——上一轮 10 项审查问题全部修复，并在真实验证（插件重载 + 多次完整重启、能力档位限制、`installModelSelection`、restore 探针）中再发现并修复 2 个缺陷；新增 DSH 0.3.0-rc.2 类型基线（`tsconfig.dsh03.json` + `_dsh_src/` vendored 类型包）。**包名、15 个模型可见工具、`sm_cap_*` 命名、存储域 `supermemory` v2 与 domain version 均不变，无 schema 迁移、无数据迁移。** 上一发布 `v1.8.0`（commit `156c2db`）保持不变。
+
+### DSH 0.3.0-rc.2 适配与修复
+
+- **能力档位收紧**（`src/capabilities.ts`）：`minimal` / `read` / `read-write` 的静态 deny 列表覆盖 DSH 0.3 的实际工具名（`pwsh`、`str_replace_editor`、`terminal_send`、`terminal_list`、`interrupt_agent`、`list_subagent_models`、`team_task_*`、`goal` 工具、`schedule_*`、`document_*` 等），不再把旧的 `office_*` 当作能力清单；`deny` 永不列表 PTC 程序入口 `run_code`（`tools.restrict()` 不允许限制 PTC 入口本身）。
+- **工具清单探测**（`src/capabilities.ts`）：`applyCapabilities` 按 `registrations.getAll` → `names()` → `getAll` → `definitions` 顺序探测宿主清单（前两者是 v0.3 的 TypeScript-private 成员，best-effort 使用，缺失/改名时回退）；在 PTC 根下 `getAll(agent)` 只剩 `[run_code]` 时回退到静态 deny；结果附带 `inventory` 诊断字段。`refusedNames` 兼容 `known inherited tools` 提示文本。
+- **能力注册宿主按插件 ctx 共享**（`src/capability.ts`）：Cordis 4.x 每次读 `ctx.tools` 都返回新的 traceable Proxy，原 WeakMap 按 `toolsService` 索引会每次 miss，导致多次注册产生多个 include 层；改为按插件 `ctx` 索引，共享一个作用域 ToolSource；0.2.x 回退路径的 2 参 `register(def, { when })` 改走本地结构视图，同时兼容两套宿主类型基线。
+- **派发与恢复**（`src/dispatch.ts`、`src/panel/sessions.ts`、`src/panel/settings.ts`）：
+  - `compositionSetup` 依次安装宿主 `installModelSelection` 模型选择监听、挂载预设、施加能力档位；处理 DSH 0.3 的 `agentPresets`（`defaultId`、`composedPreset`、`resolve`）——创建/恢复的会话在没有记录预设时回落到宿主默认预设，`agentPreset` 写入前经 `resolve` 校验（未知/损坏回退默认，仍无则不写）。
+  - `applyCapabilities` 取 `agent.ctx.tools` 作用域上下文（0.3 的 `tools.restrict()` 在未作用域 `ctx.tools` 上会抛错；旧 mock 回退 `ctx.tools`）。
+  - 中枢工具目录读取 `ctx.tools.registrations.getAll()` + 实时 agent 的 preset 作用域；「清理失效中枢权限」会临时 `acquireScope` 默认预设作用域，使 `web_search`/`pwsh`/`document_*` 等 preset 挂载工具不再被误判失效。
+  - `ctx.sessions` / `ctx.systemPrompt` 改为结构化读取（`src/services.ts` 的 `liveSessionOf` / `promptRegistryOf`），移除与 0.3 `SessionStore` 冲突的模块级声明；`agentOptions` 的 `reasoningEffort` 品牌类型按既有约定 `as never`。
+- **会话创建预设**（`src/panel/sessions.ts`）：`createSessionWithOptions` / `followupTopicSet` 的 `ctx.agents.create` 携带 `setup: compositionSetup(...)`（此前不传 setup，新会话不挂预设、模型选择监听缺失）。
+
+### 修复：重启恢复与冷恢复的能力档位保留
+
+- 新增 `src/branch-meta.ts` 的 `branchCapabilityProfile(store, branchSessionId)`：从派发台账最新行读取能力档位，成员记录为回落，无记录返回 `undefined`（保持旧的不受限行为）。
+- `src/branch-restore.ts`：启动恢复分支时把记录的档位经 `compositionSetup(..., capabilities)` 重新施加（`pnpm smoke` 的 mechanism-smoke R7-5 覆盖）。
+- 面板冷会话恢复（`src/panel/sessions.ts` 的 `sendSessionMessage` / `followupTopicSet`）与 `src/reconcile.ts` 对死分支的恢复同样携带记录/默认档位（旧派发行空档位按 `DEFAULT_CAPABILITY` 授予，避免恢复后变成不受限）。
+- **真实验证发现的缺陷 2**：`src/web/app.js` 管理台中枢会话页签多余的 `.join('')` 已移除（此前页面渲染异常）。
+
+### 工具与中枢目录
+
+- `src/hub-policy.ts`：`HUB_EXECUTION_TOOLS` 更新为 0.3 工具名（`pwsh`、`str_replace_editor`、`terminal_send`、`document_*`）；`HOST_SESSION_TOOLS` / 证据表补 `interrupt_agent`、`list_subagent_models`、`web_search`、`web_fetch`、`create_goal`/`get_goal`/`update_goal`、`team_task_create/list/get/update`。
+- `src/index.ts` / `src/maintenance.ts` / `src/resume.ts`：结构化读取 `ctx.systemPrompt` 与 `ctx.sessions`（见上）。
+
+### 类型基线与发布包
+
+- 新增 `tsconfig.dsh03.json`，把 `_dsh_src` 里 vendored 的 DSH 0.3.0-rc.2 包（19 个 `.d.ts` 基线 + 对应 `.tgz`，含 cordis 4.2.0）路径映射到 `@deepseek-ai/*`；`pnpm typecheck:03` 用这套真实类型基线编译。
+- `_dsh_src/` 新类型包随仓库入库（与既有 0.2.2-rc.3 快照同一口径、同一离线解析用途）；`package.json` 的 `files` 白名单不含 `_dsh_src` 与 `tsconfig*`，`npm pack --dry-run` 24 条目，发布包内无大文件。
+- 文档：README / INSTALL 同步 1.9.0、`engines.dsh` `>=0.2.0 <0.4.0-0`、`typecheck:03` 闸门与升级说明；`docs/release.md` 补 0.3 类型基线与闸门口径；`docs/architecture.md` 同步 v1.9.0。
+
+### 闸门（本轮实测，2026-12-16）
+
+- `pnpm typecheck` exit 0（宿主 + client 双工程 0 错）；`pnpm typecheck:03` exit 0（DSH 0.3.0-rc.2 类型基线 0 错）。
+- `pnpm build` exit 0（`lib/` 14 个 Host chunk + `lib/client.js`，wrap 343,438 bytes；`lib/panel--Wdqq_73.js` 等新 hash chunk，旧 chunk 已删除）。
+- `pnpm smoke` exit 0（17 套串行全绿）；`pnpm smoke:badge` exit 0（7 组）；`node scripts/memory-organize-smoke.mjs` 8 checks passed；`node scripts/tool-schema-probe.mjs` 在真实宿主（DSH 0.3.0-rc.2）4/4 passed。
+- `npm pack --dry-run --json`：24 文件 / 535,403 B（解包 1,890,302 B），含 `src/web` 3 文件，无 `_dsh_src`、`tsconfig*`、`node_modules`。
+- 真实验证（测试机）：插件重载 + 多次完整重启、管理台 10 页签、read 档能力限制、`installModelSelection` 模型切换提示、完整重启后只读探针分支的 restore 能力探针均 PASS。
+
 ## [1.8.0] - 2026-12-14
 
 发布轮（minor）：主面板 UX 重做、分支详情与失败恢复链路、DSH 0.3 能力工具注册与工作区隔离守卫，schema 新增一个 optional 字段。**包名、15 个模型可见工具、`sm_cap_*` 命名、存储域 `supermemory` v2 与 domain version 均不变，无 schema 迁移、无数据迁移。** 上一发布 `v1.7.1`（commit `a33abc5`，用户手动 npm 发布）保持不变。

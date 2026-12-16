@@ -14,22 +14,58 @@ import type { SessionEventLike, SessionLike } from './events.ts'
 
 export type { SessionEventLike, SessionLike }
 
+/** The fields of a live Session this plugin reads without host type imports. */
+export interface LiveSessionView {
+  readonly seq?: number
+  readonly header?: { cwd?: string }
+}
+
+/**
+ * Read a live session from `ctx.sessions` structurally. Works under both type
+ * baselines: DSH 0.3 declares `sessions: SessionStore` (typed getter wants a
+ * branded SessionId), the 0.2.2 vendored baseline does not declare it at all.
+ */
+export function liveSessionOf(ctx: unknown, sessionId: string): LiveSessionView | undefined {
+  try {
+    const sessions = (ctx as { sessions?: { get?: (id: string) => unknown } } | undefined)?.sessions
+    if (typeof sessions?.get !== 'function') return undefined
+    return sessions.get(sessionId) as LiveSessionView | undefined
+  } catch {
+    return undefined
+  }
+}
+
+/** Structural slice of the prompt-section registry (both host baselines). */
+export interface PromptSectionRegistryLike {
+  section(section: {
+    name: string
+    order: number
+    text: string | ((context: unknown) => string)
+  }): () => void
+}
+
+/** Read `ctx.systemPrompt` structurally (see {@link liveSessionOf}). */
+export function promptRegistryOf(ctx: unknown): PromptSectionRegistryLike | undefined {
+  try {
+    return (ctx as { systemPrompt?: PromptSectionRegistryLike } | undefined)?.systemPrompt
+  } catch {
+    return undefined
+  }
+}
+
 declare module '@deepseek-ai/cordis' {
   interface Events {
     'session/event'(session: SessionLike, event: SessionEventLike): void
   }
 
   interface Context {
-    /**
-     * Live in-memory session store. A session exposes its log `append` method:
-     * the shape required by the `session/title` fallback in title.ts.
-     */
-    sessions: {
-      get(id: string): (SessionLike & {
-        readonly seq?: number
-        append?(type: string, data: unknown): unknown
-      } & Record<string, unknown>) | undefined
-    }
+    // `sessions` is declared by the real host types (`@deepseek-ai/dsh-session`
+    // augments Context with SessionStore; 0.2.2's baseline does not carry it).
+    // Declaring it here again breaks `tsc` against the 0.3 baseline with TS2717
+    // (a subsequent property declaration must match the real SessionStore), so
+    // this module no longer re-declares it: the 0.3 typecheck resolves the host
+    // type, and on the 0.2.2 baseline the few direct reads (dispatch/resume/
+    // maintenance) are guarded individually.
     /** Durable session-log persistence seam. */
     sessionPersistence: {
       open(id: string, access: 'read' | 'write'): Promise<{
@@ -62,14 +98,9 @@ declare module '@deepseek-ai/cordis' {
         }) => { kind: 'success'; text?: string } | { kind: 'error'; text: string } | Promise<{ kind: 'success'; text?: string } | { kind: 'error'; text: string }>
       }): () => void
     }
-    /** System-prompt assembly service. */
-    systemPrompt: {
-      section(section: {
-        name: string
-        order: number
-        text: string | ((context: unknown) => string)
-      }): () => void
-    }
+    // `systemPrompt` is declared by @deepseek-ai/dsh-system-prompt in both host
+    // baselines' real packages but not by the vendored 0.2.2 Context; the plugin
+    // reads it through `promptRegistryOf(ctx)` (structural, compiles under both).
     /** User-question service (validation + scoped answerer waterfall). */
     userQuestions: {
       ask(request: {

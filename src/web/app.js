@@ -647,7 +647,7 @@ function renderHubs(d) {
       </div>
       ${branchHtml}
     </div>`
-  }).join('')
+  })
   // R30 需求③: 按话题集筛选分支（管理台与面板同一份 ledger 投影）。
   const setOptions = (d.topicsets || []).map((t) =>
     `<option value="${esc(t.id)}"${state.branchFilter === t.id ? ' selected' : ''}>${esc(t.title)}${t.status === 'archived' ? '（归档）' : ''}</option>`).join('')

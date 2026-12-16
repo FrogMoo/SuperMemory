@@ -153,22 +153,25 @@ export const DEFAULT_HUB_PREFIXES: readonly string[] = Object.freeze(['schedule_
  */
 export const HUB_EXECUTION_TOOLS: readonly string[] = Object.freeze([
   'bash',
+  'pwsh',
   'gitbash_native',
   'write',
   'edit',
+  'str_replace_editor',
   'apply_patch',
   'multi_edit',
   'create_file',
   'delete_file',
   'move_file',
   'terminal_open',
+  'terminal_send',
   'terminal_read',
   'terminal_close',
   'terminal_signal',
   'job_kill',
-  'office_render',
-  'office_convert',
-  'office_recalculate',
+  'document_render',
+  'document_convert',
+  'document_recalculate',
   'subagent',
   'subagent_fork',
   'workflow',
@@ -445,7 +448,7 @@ export const HUB_CATALOG_GROUPS = Object.freeze({
  *     talk to its branches and collect asynchronous results.
  *
  * Deliberately NOT synthesized: hands-on execution and third-party shell tools
- * (`bash`, `gitbash_native`, `write`, `edit`, `office_*`, …). Their presence
+ * (`bash`, `gitbash_native`, `write`, `edit`, `document_*`, …). Their presence
  * depends on the selected preset and installed bundles, so a workspace-level
  * panel cannot truthfully claim `available: true` for them. They remain
  * addable by name, and this list can be extended when the host exposes a
@@ -454,12 +457,14 @@ export const HUB_CATALOG_GROUPS = Object.freeze({
 export const HOST_SESSION_TOOLS: readonly string[] = Object.freeze([
   // 宿主保留名：PTC 传输（ToolsService 拒绝注册同名工具）
   'run_code',
-  // agent 级注册：会话的 agent.ctx 注册，全局 definitions() 看不到
+  // agent 级注册：会话的 agent.ctx / preset 注册，全局 unscoped 视图看不到
   'plugin_manager',
   'ask_user_question',
   'send_message',
   'wait_agent',
   'list_agents',
+  'interrupt_agent',
+  'list_subagent_models',
   'todo_write',
   'present',
   'read',
@@ -467,6 +472,15 @@ export const HOST_SESSION_TOOLS: readonly string[] = Object.freeze([
   'glob',
   'grep',
   'skill',
+  'web_search',
+  'web_fetch',
+  'get_goal',
+  'create_goal',
+  'update_goal',
+  'team_task_create',
+  'team_task_list',
+  'team_task_get',
+  'team_task_update',
   'job_output',
   'job_list',
   'job_kill',
@@ -487,6 +501,8 @@ const HOST_SESSION_TOOL_EVIDENCE: Readonly<Record<string, string>> = Object.free
   send_message: 'agent 级注册：@deepseek-ai/dsh-tool-subagent-control 由 preset 挂载，负责分支消息。',
   wait_agent: 'agent 级注册：@deepseek-ai/dsh-tool-subagent-control 由 preset 挂载，负责等待子代理输入。',
   list_agents: 'agent 级注册：@deepseek-ai/dsh-tool-subagent-control 由 preset 挂载，负责子代理目录。',
+  interrupt_agent: 'agent 级注册：@deepseek-ai/dsh-tool-subagent-control 由 preset 挂载，负责中断子代理。',
+  list_subagent_models: 'agent 级注册：@deepseek-ai/dsh-tool-subagent 由 preset 挂载，负责列举可用子代理模型。',
   todo_write: 'agent 级注册：@deepseek-ai/dsh-tool-todo 由 preset 挂载。',
   present: 'agent 级注册：@deepseek-ai/dsh-tool-present 由 preset 挂载，负责交付文件卡片。',
   read: 'agent 级注册：@deepseek-ai/dsh-tool-fs 由 preset 挂载（Web 面禁用了宿主全局行，改为每会话注册）。',
@@ -494,6 +510,15 @@ const HOST_SESSION_TOOL_EVIDENCE: Readonly<Record<string, string>> = Object.free
   glob: 'agent 级注册：@deepseek-ai/dsh-tool-fs-search 由 preset 挂载。',
   grep: 'agent 级注册：@deepseek-ai/dsh-tool-fs-search 由 preset 挂载。',
   skill: 'agent 级注册：@deepseek-ai/dsh-tool-skill 由 preset 挂载。',
+  web_search: 'agent 级注册：@deepseek-ai/dsh-tool-web 由 preset 挂载（DSH 0.3 Web 面已移入各 preset）。',
+  web_fetch: 'agent 级注册：@deepseek-ai/dsh-tool-web 由 preset 挂载（DSH 0.3 Web 面已移入各 preset）。',
+  get_goal: 'agent 级注册：@deepseek-ai/dsh-tool-goal 由 preset 挂载，读取当前会话目标。',
+  create_goal: 'agent 级注册：@deepseek-ai/dsh-tool-goal 由 preset 挂载，创建会话目标。',
+  update_goal: 'agent 级注册：@deepseek-ai/dsh-tool-goal 由 preset 挂载，更新会话目标。',
+  team_task_create: 'agent 级注册：@deepseek-ai/dsh-tool-agent-team 由 dsh-base 全局行挂载（不在 preset 里），创建团队任务。',
+  team_task_list: 'agent 级注册：@deepseek-ai/dsh-tool-agent-team 由 dsh-base 全局行挂载（不在 preset 里），查看团队任务列表。',
+  team_task_get: 'agent 级注册：@deepseek-ai/dsh-tool-agent-team 由 dsh-base 全局行挂载（不在 preset 里），查看单个团队任务。',
+  team_task_update: 'agent 级注册：@deepseek-ai/dsh-tool-agent-team 由 dsh-base 全局行挂载（不在 preset 里），更新团队任务。',
   job_output: 'agent 级注册：@deepseek-ai/dsh-tool-jobs 由 preset 挂载，负责后台任务输出。',
   job_list: 'agent 级注册：@deepseek-ai/dsh-tool-jobs 由 preset 挂载，负责后台任务列表。',
   job_kill: 'agent 级注册：@deepseek-ai/dsh-tool-jobs 由 preset 挂载，负责取消后台任务（实操类）。',
@@ -1140,5 +1165,4 @@ export const BUILTIN_HUB_CATALOG: readonly HubBuiltinGroup[] = Object.freeze([
     ],
   },
 ])
-
 

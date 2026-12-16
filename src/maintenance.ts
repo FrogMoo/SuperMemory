@@ -26,7 +26,7 @@ import {
 import { createMemoryVersioned } from './memory-versions.ts'
 // R30/D3: the drift-suspension threshold is shared with the routing layer.
 import { STICKY_DRIFT_SUSPEND_TURNS } from './topicsets.ts'
-import './services.ts'
+import { liveSessionOf } from './services.ts'
 
 
 export interface MaintenanceConfig {
@@ -148,7 +148,7 @@ export function attachMaintenance(
     const cursor = cursors.get(task.sessionId) ?? -1
     let users = (buffers.get(task.sessionId) ?? []).filter((u) => u.seq > cursor)
     let workspaceKey: string | undefined
-    const live = ctx.sessions.get(task.sessionId)
+    const live = liveSessionOf(ctx, task.sessionId)
     // Only a REAL cwd may seed the key: workspaceKeyOf(undefined) yields the
     // literal 'unknown' workspace, which would strand these facts outside every
     // workspace filter instead of taking the cold-read fallback below.

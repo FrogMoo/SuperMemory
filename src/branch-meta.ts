@@ -118,6 +118,30 @@ export interface BranchMeta {
  * branch's identity is its latest dispatch, and a resumed dispatch carries the
  * mapping forward (resume.ts copies it). One pass over the dispatch table.
  */
+/**
+ * The capability profile last granted to a branch, read from the durable ledger.
+ * The newest dispatch row's profile wins; the topic-set member row is the
+ * fallback. Returns undefined when no grant is recorded (legacy rows /
+ * panel-created branches) — callers then keep the unrestricted behaviour.
+ */
+export function branchCapabilityProfile(store: Store | undefined, branchSessionId: string): string | undefined {
+  if (!store) return undefined
+  try {
+    let latest: NonNullable<ReturnType<Store['dispatches']['get']>> | undefined
+    for (const [, row] of store.dispatches.entries()) {
+      if (String(row.branchSessionId ?? '') !== branchSessionId) continue
+      if (!latest || compareDispatchesNewestFirst(row, latest) < 0) latest = row
+    }
+    const fromDispatch = String(latest?.capability ?? '').trim()
+    if (fromDispatch) return fromDispatch
+    for (const [, topicSet] of store.topicsets.entries()) {
+      const member = (topicSet.members ?? []).find((entry) => entry.sessionId === branchSessionId)
+      const fromMember = String(member?.capability ?? '').trim()
+      if (fromMember) return fromMember
+    }
+  } catch { /* ledger unavailable: caller resumes without a restriction */ }
+  return undefined
+}
 export function latestBranchMeta(store: Store | undefined): Map<string, BranchMeta> {
   const latest = new Map<string, { title: string; tags: string[]; row: Dispatch }>()
   if (store) {

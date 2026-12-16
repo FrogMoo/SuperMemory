@@ -43,7 +43,7 @@ import { ROLE_GUARD_VERSION, roleGuardDecision } from './role-guard.ts'
 import { mergeLockedHubPolicies } from './hub-policy.ts'
 // R62: boot-time lazy repair of live plugin-owned hubs that lost their model.
 import { repairPluginHubModels } from './hub-model-repair.ts'
-import './services.ts'
+import { promptRegistryOf } from './services.ts'
 import './source.ts'
 
 export const name = 'supermemory'
@@ -555,11 +555,18 @@ export async function apply(ctx: Context, config: Config) {
     collectionProfile: config.recall.profile,
   }, logger), 'supermemory: web-console')
 
-  ctx.effect(() => ctx.systemPrompt.section({
-    name: 'supermemory:role',
-    order: 900,
-    text: PROMPT_TEXT,
-  }), 'supermemory: prompt')
+  // Both host baselines declare `ctx.systemPrompt` differently (0.2.2's vendored
+  // Context omits it; 0.3's is `SystemPrompt`); the structural helper compiles
+  // under either baseline and returns the live service at runtime.
+  const promptRegistry = promptRegistryOf(ctx)
+  ctx.effect(() => {
+    const dispose = promptRegistry?.section({
+      name: 'supermemory:role',
+      order: 900,
+      text: PROMPT_TEXT,
+    })
+    return dispose ?? (() => {})
+  }, 'supermemory: prompt')
 
   // R18 需求⑤: hub-role section (order 901, right after the memory rules). The
   // provider reads the initiating agent at assembly time — `currentInitiator()`
@@ -567,7 +574,8 @@ export async function apply(ctx: Context, config: Config) {
   // when that agent is not a hub. R35: "hub" is resolveRole's POSITIVE judgement
   // (hub_sessions record / topic-set ROOT member / a session that dispatched),
   // so a topic-set root DOES get the hub prompt; branches and subagents do not.
-  ctx.effect(() => ctx.systemPrompt.section({
+  ctx.effect(() => {
+    const dispose = promptRegistry?.section({
     name: 'supermemory:hub-role',
     order: 901,
     text: (context: unknown) => {
@@ -584,7 +592,9 @@ export async function apply(ctx: Context, config: Config) {
       }
       return isHubSession(store, agent) ? HUB_ROLE_TEXT : ''
     },
-  }), 'supermemory: prompt (hub role)')
+    })
+    return dispose ?? (() => {})
+  }, 'supermemory: prompt (hub role)')
 
   // §2.4: startup reconciliation, detached.
   if (store) {

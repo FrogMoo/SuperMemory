@@ -47,15 +47,20 @@ GitHub 对每个已发布 Release 自动提供两个源码归档（由 tag 指�
 4. 全量闸门（缺一不可）：
 
    ```bash
-   pnpm typecheck   # 宿主 + client 双工程 0 错
-   pnpm build       # 宿主 + 客户端产物落 lib/
-   pnpm smoke       # 17 套主冒烟全绿（另有链外 pnpm smoke:badge，7 组）
+   pnpm typecheck      # 宿主 + client 双工程 0 错（DSH 0.2.2-rc.3 类型基线）
+   pnpm typecheck:03   # DSH 0.3.0-rc.2 真实类型基线（tsconfig.dsh03.json）0 错
+   pnpm build          # 宿主 + 客户端产物落 lib/
+   pnpm smoke          # 17 套主冒烟全绿
+   pnpm smoke:badge    # 链外徽标冒烟 7 组
    ```
 
-   宿主兼容口径：`pnpm typecheck` 用仓库 `_dsh_src/` 里的 DSH 0.2.2-rc.3 类型编译，
-   覆盖 0.2.x 回退路径的类型面；0.3.x 的 `tools.include({ get, getAll })` 作用域注册由
-   `workspace-scope-smoke`（W7）与 `capability-smoke` 的宿主兼容组覆盖。`engines.dsh` 声明
-   `>=0.2.0 <0.4.0`，发布时不为任何运行版本申请兼容豁免。
+  宿主兼容口径：`pnpm typecheck` 编译 `tsconfig.json`，用仓库 `_dsh_src/` 里的
+  DSH 0.2.2-rc.3 类型，覆盖 0.2.x 回退路径的类型面；`pnpm typecheck:03` 编译
+  `tsconfig.dsh03.json`，路径映射到 `_dsh_src` 里 vendored 的 DSH 0.3.0-rc.2
+  （含 cordis 4.2.0）`.d.ts` 类型基线，确保源码对 0.3 真实类型通过。两份基线都参与的闸门：
+  `pnpm typecheck && pnpm typecheck:03 && pnpm build && pnpm smoke && pnpm smoke:badge`。
+  `engines.dsh` 声明 `>=0.2.0 <0.4.0-0`（上界 `-0` 排除 0.4.0 alpha/rc），发布时不为
+  任何运行版本申请兼容豁免。
 
 5. 确认 v1.3.5 及以前的 tag / Release / 资产没有被改动。
 

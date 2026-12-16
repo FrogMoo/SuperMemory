@@ -32,6 +32,8 @@ import type { Agent } from '@deepseek-ai/dsh-agent'
 import type { Store } from './store.ts'
 import { branchHandles, compositionSetup, hubComposition, parseMemberModel } from './dispatch.ts'
 import { isPluginBranchId } from './hub-sessions.ts'
+import { branchCapabilityProfile } from './branch-meta.ts'
+import { resolveCapabilities } from './capabilities.ts'
 import { ensureMemberTitle } from './session-title/member.ts'
 import { applySessionTitle } from './session-title/gate.ts'
 import { attachBranchToWorkspace } from './workspace.ts'
@@ -223,9 +225,14 @@ async function restoreOne(
     return
   }
   // No hub agent exists at startup: composition is the resumed session's own
-  // recorded preset (compositionSetup prefers the session-logged preset), and
-  // no capability boundary is re-imposed here — a dispatch/resume that drives
-  // the branch re-applies its own contract (R18).
+  // recorded preset (compositionSetup prefers the session-logged preset). The
+  // recorded capability profile is re-applied here too: a restored branch is
+  // live in the host and the panel's send path / a live resume will NOT run
+  // compositionSetup again, so without this a read-only branch would come back
+  // unrestricted after a restart. No recorded profile (legacy rows, panel-created
+  // branches) keeps the previous unrestricted behaviour.
+  const recordedCapability = branchCapabilityProfile(store, id)
+  const capabilities = recordedCapability ? resolveCapabilities(recordedCapability) : undefined
   // A per-member model override (panel / /memory model branch) lives only as
   // durable text: it must WIN on resume, exactly as acquireBranch does.
   const ownerSet = target.topicSetId ? store.topicsets.get(target.topicSetId) : undefined
@@ -247,7 +254,7 @@ async function restoreOne(
   const handle = await agents.resume({
     resumeSessionId: id,
     ...(resumeRoute ? { agentOptions: { ...resumeRoute } } : {}),
-    setup: compositionSetup(ctx, hubComposition(ctx, undefined), logger),
+    setup: compositionSetup(ctx, hubComposition(ctx, undefined), logger, capabilities),
   })
   // R62: persist what resume only had as options; refuse (as a failed restore)
   // when the session has no route at all.

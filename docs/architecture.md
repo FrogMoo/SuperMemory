@@ -1,6 +1,6 @@
 # SuperMemory 项目架构与核心流程图
 
-> 适用版本：`@frogmoo/dsh-supermemory` **v1.8.0**（本轮发布；DSH `>=0.2.0 <0.4.0`，Node 22+ ESM 宿主 + Web CJS 客户端）。
+> 适用版本：`@frogmoo/dsh-supermemory` **v1.9.0**（本轮发布；DSH `>=0.2.0 <0.4.0-0`，Node 22+ ESM 宿主 + Web CJS 客户端）。
 
 ---
 

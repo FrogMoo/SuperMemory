@@ -4993,6 +4993,57 @@ const { collectBranchRestoreTargets, restoreBranchSessions, renderBranchRestoreS
 }
 
 {
+  // R7-5: a branch restored after a restart keeps its recorded capability profile
+  // (a read-only branch must not come back unrestricted).
+  const stale = now - 3600000
+  const store = fakeStore({
+    topicsets: [['ts-r7f', {
+      workspaceKey: 'ws', title: '话题己', summary: '', keywords: [], status: 'active',
+      members: [
+        { sessionId: 'branch-r7f-read', kind: 'root', title: '只读分支', summary: '', status: 'idle', lastActiveAt: now - 60000, capability: 'read' },
+        { sessionId: 'branch-r7f-plain', kind: 'root', title: '无档位分支', summary: '', status: 'idle', lastActiveAt: now - 60000 },
+      ],
+      createdAt: stale, updatedAt: stale, lastActiveAt: stale,
+    }]],
+    dispatches: [
+      ['dsp-r7f-read', { topicSetId: 'ts-r7f', branchSessionId: 'branch-r7f-read', task: '只读任务', hubSessionId: 'hub', startSeq: 0, status: 'delivered', capability: 'read', createdAt: stale, updatedAt: stale }],
+      ['dsp-r7f-plain', { topicSetId: 'ts-r7f', branchSessionId: 'branch-r7f-plain', task: '普通任务', hubSessionId: 'hub', startSeq: 0, status: 'delivered', createdAt: stale, updatedAt: stale }],
+    ],
+  })
+  const restrictCalls = []
+  const resumeSeen = []
+  const ctx = {
+    get: (key) => (key === 'agents' ? {
+      get: () => undefined,
+      resume: async (options) => {
+        resumeSeen.push(options.resumeSessionId)
+        const agent = { id: options.resumeSessionId, session: { id: options.resumeSessionId, header: { cwd: 'ws' }, append: () => {} } }
+        if (typeof options.setup === 'function') {
+          await options.setup({
+            get: (n) => (n === 'tools' ? { restrict: (f) => { restrictCalls.push({ id: options.resumeSessionId, deny: [...(f.deny ?? [])] }); return () => {} }, registrations: { getAll: () => [{ name: 'read' }, { name: 'write' }, { name: 'pwsh' }, { name: 'edit' }] } } : undefined),
+            tools: { restrict: (f) => { restrictCalls.push({ id: options.resumeSessionId, deny: [...(f.deny ?? [])] }); return () => {} }, registrations: { getAll: () => [{ name: 'read' }, { name: 'write' }, { name: 'pwsh' }, { name: 'edit' }] } },
+          }, agent)
+        }
+        return { agent, dispose: async () => {} }
+      },
+    } : undefined),
+    sessions: { get: () => undefined },
+  }
+  const outcome = await restoreBranchSessions({ ctx, store, logger })
+  assert.deepEqual(resumeSeen.sort(), ['branch-r7f-plain', 'branch-r7f-read'], 'both dead branches are resumed')
+  assert.equal(outcome.resumed.length, 2)
+  const readRestrict = restrictCalls.filter((c) => c.id === 'branch-r7f-read')
+  assert.equal(readRestrict.length, 1, 'the read branch gets its recorded capability restriction on restore')
+  assert.ok(readRestrict[0].deny.includes('write') && readRestrict[0].deny.includes('pwsh'), 'read profile denies write/pwsh on restore')
+  assert.ok(!readRestrict[0].deny.includes('read'), 'read profile keeps read')
+  const plainRestrict = restrictCalls.filter((c) => c.id === 'branch-r7f-plain')
+  assert.equal(plainRestrict.length, 0, 'a branch with no recorded capability stays unrestricted on restore')
+  branchHandles.delete('branch-r7f-read')
+  branchHandles.delete('branch-r7f-plain')
+  ok('R7-5 恢复携带能力：有记录档位的分支 restore 时重新施加 read 限制；无档位分支保持不限制')
+}
+
+{
   // R22 需求④⑤: 记忆集合 + 条目。这里守两件事：
   //  (a) 工具契约——模型只看得到 parameters/description，模型写 collection、
   //      读 collectionTitle 的前提是声明存在；
@@ -6073,6 +6124,509 @@ const { collectBranchRestoreTargets, restoreBranchSessions, renderBranchRestoreS
   assert.ok(dMovedTo?.recentDispatches.some((r) => r.dispatchId === 'dsp-big-new'), 'reassigned dispatch appears immediately on new branch')
 
   ok('大账本分支详情轮询边界：dispatches/topicsets/questions 三表 O(k) 索引 + update() 归属变更失效 + 改名/新提问快照签名联动')
+}
+
+// ---- DSH 0.3.0-rc.2 compatibility: preset mounting, PTC/Windows capabilities, preset-aware hub catalog ----
+{
+  // 1) createHubSession / createTopicSetSession / followupTopicSet mount default or explicit preset via setup()
+  const mounted = []
+  const createdCalls = []
+  const resumedCalls = []
+  const defaultPresetService = {
+    defaultId: 'ptc',
+    presetForSession: () => null,
+    composedPreset: (c) => (c?.presetId ?? undefined),
+    mount: async (_agentCtx, id) => { mounted.push(id) },
+  }
+  const panelAgents = new Map()
+  const panelCtx = {
+    get: (name) => ({
+      agentPresets: defaultPresetService,
+      agentDefaultModel: { currentSelection: () => ({ provider: 'deepseek-official', model: 'deepseek-flash' }) },
+      permissionPresets: { set: () => {} },
+      sessions: { get: () => undefined },
+      workspaceRegistry: { resolveByPath: async () => ({ attachSession: async () => {} }) },
+    })[name],
+    agents: {
+      get: (id) => panelAgents.get(id),
+      create: async (opts) => {
+        createdCalls.push(opts)
+        const session = { id: opts.sessionId, header: { cwd: opts.meta?.cwd }, append: () => {} }
+        const agent = { id: opts.sessionId, session, ctx: { presetId: opts.meta?.agentPreset }, model: { current: () => opts.agentOptions, select: () => {} }, followup: () => {} }
+        if (typeof opts.setup === 'function') await opts.setup({ tools: { restrict: () => () => {} } }, agent)
+        panelAgents.set(opts.sessionId, agent)
+        return { agent, dispose: async () => {} }
+      },
+      resume: async (opts) => {
+        resumedCalls.push(opts)
+        const session = { id: opts.resumeSessionId, header: { cwd: 'F:\\ws-dsh03' }, append: () => {} }
+        const agent = { id: opts.resumeSessionId, session, model: { current: () => opts.agentOptions, select: () => {} }, followup: () => {} }
+        if (typeof opts.setup === 'function') await opts.setup({ tools: { restrict: () => () => {} } }, agent)
+        panelAgents.set(opts.resumeSessionId, agent)
+        return { agent, dispose: async () => {} }
+      },
+    },
+    sessions: { get: () => undefined },
+    workspaceRegistry: { resolveByPath: async () => ({ attachSession: async () => {} }) },
+  }
+  const store03 = fakeStore({
+    topicsets: [['ts-03', {
+      workspaceKey: nodePath.resolve('F:\\ws-dsh03'), title: '0.3兼容测试', summary: 's', keywords: ['dsh'],
+      status: 'active', members: [{ sessionId: 'branch-cold-03', kind: 'root', title: '冷分支', summary: '', status: 'idle', lastActiveAt: 1 }],
+      createdAt: 1, updatedAt: 1,
+    }]],
+  })
+  const svc03 = new SupermemoryPanelService(store03, panelCtx)
+  const hubRes = await svc03.createHubSession('F:\\ws-dsh03', {}, '')
+  assert.equal(hubRes.status, 'ok', 'createHubSession succeeds with defaultId preset')
+  assert.equal(createdCalls[0]?.meta?.agentPreset, 'ptc', 'createHubSession writes host defaultId into meta.agentPreset')
+  assert.equal(typeof createdCalls[0]?.setup, 'function', 'createHubSession passes setup to mount preset')
+  assert.deepEqual(mounted, ['ptc'], 'createHubSession mounts host defaultId preset')
+
+  // hubComposition picks up composedPreset(agent.ctx) before first turn logs agent-preset/selected
+  const hubAgent = panelAgents.get(hubRes.id)
+  assert.equal(hubComposition(panelCtx, hubAgent).presetId, 'ptc', 'hubComposition reads composedPreset before first turn')
+
+  // followupTopicSet resumes cold branch WITH setup() and mounts defaultId when no recorded preset exists
+  const { setPanelMessageFactory } = await import('../src/panel.ts')
+  setPanelMessageFactory((input) => ({ role: 'user', ...input }))
+  let followRes
+  try {
+    followRes = await svc03.followupTopicSet('F:\\ws-dsh03', 'ts-03', '继续任务')
+  } finally {
+    setPanelMessageFactory(undefined)
+  }
+  assert.equal(followRes.status, 'ok')
+  assert.equal(resumedCalls.length, 1)
+  assert.equal(typeof resumedCalls[0]?.setup, 'function', 'followupTopicSet resume passes setup()')
+  assert.deepEqual(mounted, ['ptc', 'ptc'], 'followupTopicSet resume mounts fallback defaultId preset')
+
+  // compositionSetup falls back to defaultId when wanted.presetId & recorded are both absent
+  const mountedFallback = []
+  await compositionSetup(
+    { get: (n) => n === 'agentPresets' ? { defaultId: 'standard', presetForSession: () => null, mount: async (_c, id) => { mountedFallback.push(id) } } : undefined },
+    {},
+    logger,
+  )({ id: 'c' }, { session: { id: 'b', append: () => {} } })
+  assert.deepEqual(mountedFallback, ['standard'], 'compositionSetup falls back to host defaultId when preset is unspecified')
+
+  // 2) PTC root + Windows pwsh / DSH 0.3 document_* / str_replace_editor capability restrictions
+  const ptcUnderlying = [
+    { name: 'memory_recall' }, { name: 'memory_dispatch' },
+    { name: 'read' }, { name: 'write' }, { name: 'edit' }, { name: 'str_replace_editor' },
+    { name: 'pwsh' }, { name: 'bash' }, { name: 'document_convert' }, { name: 'web_search' },
+  ]
+  const ptcRestrictCalls = []
+  const ptcTools = {
+    getAll: () => [{ name: 'run_code' }], // PTC root collapses getAll() to run_code!
+    registrations: { getAll: () => ptcUnderlying },
+    restrict: (filter) => {
+      if (filter.deny?.includes('run_code')) throw new Error('tools.restrict() cannot name reserved PTC program entry "run_code"')
+      ptcRestrictCalls.push(filter)
+      return () => {}
+    },
+  }
+  const ptcRead = applyCapabilities(ptcTools, { id: 'ptc-branch' }, resolveCapabilities('read'), logger)
+  assert.equal(ptcRead.status, 'applied', 'PTC read profile applies via registrations.getAll')
+  assert.ok(ptcRead.denied.includes('pwsh') && ptcRead.denied.includes('write') && ptcRead.denied.includes('str_replace_editor') && ptcRead.denied.includes('document_convert'),
+    'PTC read profile denies pwsh, write, str_replace_editor, document_convert')
+  assert.ok(!ptcRead.denied.includes('run_code'), 'PTC read profile never names run_code')
+
+  const ptcRw = applyCapabilities(ptcTools, { id: 'ptc-branch' }, resolveCapabilities('read-write'), logger)
+  assert.equal(ptcRw.status, 'applied')
+  assert.ok(ptcRw.denied.includes('pwsh') && ptcRw.denied.includes('bash'), 'PTC read-write denies both pwsh and bash')
+  assert.ok(!ptcRw.denied.includes('write') && !ptcRw.denied.includes('edit'), 'PTC read-write keeps write/edit')
+
+  const ptcMin = applyCapabilities(ptcTools, { id: 'ptc-branch' }, resolveCapabilities('minimal'), logger)
+  assert.equal(ptcMin.status, 'applied', 'PTC minimal profile succeeds without naming run_code')
+  assert.ok(!ptcMin.denied.includes('run_code'), 'PTC minimal never tries to restrict run_code')
+  assert.ok(ptcMin.denied.includes('pwsh') && ptcMin.denied.includes('web_search') && ptcMin.denied.includes('write'),
+    'PTC minimal denies underlying non-allowed tools')
+  assert.ok(!ptcMin.denied.includes('read') && !ptcMin.denied.includes('memory_recall'), 'PTC minimal keeps read & memory_*')
+
+  // Fallback when only getAll() exists and returns [run_code]: falls back to static deny list without run_code
+  const collapsedCalls = []
+  const collapsedPtcTools = {
+    getAll: () => [{ name: 'run_code' }],
+    restrict: (filter) => {
+      if (filter.deny?.includes('run_code')) throw new Error('cannot name run_code')
+      collapsedCalls.push(filter)
+      return () => {}
+    },
+  }
+  const collapsedRead = applyCapabilities(collapsedPtcTools, { id: 'ptc-branch' }, resolveCapabilities('read'), logger)
+  assert.equal(collapsedRead.status, 'applied')
+  assert.ok(collapsedRead.denied.includes('pwsh') && collapsedRead.denied.includes('write'),
+    'collapsed getAll([run_code]) falls back to static deny list instead of dropping restrictions')
+
+  // 3) DSH 0.3 hub policy dynamic catalog & cleanup sees preset-scoped tools via registrations + acquireScope
+  let leaseDisposed = false
+  const presetKey = { scope: 'ptc-preset' }
+  const liveAgent = { id: 'live-hub-03' }
+  const hubCatalogCtx = {
+    get: (name) => ({
+      tools: {
+        getAll: (scope) => (scope ? [{ name: 'run_code' }] : [{ name: 'memory_recall' }, { name: 'memory_dispatch' }]),
+        registrations: {
+          getAll: (scope) => {
+            const globalDefs = [
+              { name: 'memory_recall' }, { name: 'memory_dispatch' },
+              { name: 'memory_questions' }, { name: 'sm_cap_doc' },
+            ]
+            if (scope === liveAgent || scope === presetKey) {
+              return [
+                ...globalDefs,
+                { name: 'read' }, { name: 'pwsh' }, { name: 'web_search' }, { name: 'document_render' },
+              ]
+            }
+            return globalDefs
+          },
+        },
+      },
+      agents: { list: () => [liveAgent] },
+      agentPresets: {
+        defaultId: 'ptc',
+        acquireScope: async () => ({
+          key: presetKey,
+          [Symbol.asyncDispose]: async () => { leaseDisposed = true },
+        }),
+      },
+    })[name],
+  }
+  const ws03 = nodePath.resolve('F:\\ws-dsh03-policy')
+  const policyStore03 = fakeStore({
+    hubPolicies: [[ws03, {
+      workspaceKey: ws03,
+      tools: ['memory_dispatch', 'memory_questions', 'memory_recall', 'ask_user_question', 'send_message', 'run_code', 'sm_cap_doc', 'web_search', 'pwsh', 'document_render', 'ghost_dead_tool'],
+      prefixes: ['schedule_'],
+      updatedAt: 1,
+    }]],
+  })
+  const policySvc03 = new SupermemoryPanelService(policyStore03, hubCatalogCtx)
+  const policyView03 = policySvc03.getHubPolicy(ws03)
+  assert.equal(policyView03.catalogMeta.mode, 'dynamic')
+  const allCatalogItems = policyView03.catalog.flatMap((g) => g.items)
+  assert.ok(allCatalogItems.some((i) => i.name === 'pwsh' && i.risk === true), 'pwsh discovered via live agent registrations and marked risk')
+  assert.ok(allCatalogItems.some((i) => i.name === 'document_render' && i.risk === true), 'document_render discovered and marked risk')
+  assert.ok(allCatalogItems.some((i) => i.name === 'web_search'), 'web_search discovered as live tool')
+  assert.deepEqual(policyView03.stale.map((s) => s.name), ['ghost_dead_tool'], 'only truly dead tool is flagged stale')
+
+  // Even with ZERO live agents, cleanupStaleHubPolicy leases default preset scope and keeps pwsh/web_search/document_render
+  const noLiveAgentsCtx = {
+    get: (name) => (name === 'agents' ? { list: () => [] } : hubCatalogCtx.get(name)),
+  }
+  const cleanupRes = await new SupermemoryPanelService(policyStore03, noLiveAgentsCtx).cleanupStaleHubPolicy(ws03)
+  assert.equal(cleanupRes.status, 'ok')
+  assert.equal(leaseDisposed, true, 'cleanupStaleHubPolicy disposes the leased preset scope')
+  const savedAfterClean = policyStore03.hubPolicies.get(ws03)
+  assert.ok(savedAfterClean.tools.includes('pwsh') && savedAfterClean.tools.includes('web_search') && savedAfterClean.tools.includes('document_render'),
+    'cleanup preserves preset-scoped tools even when zero agents are live')
+  assert.ok(!savedAfterClean.tools.includes('ghost_dead_tool'), 'cleanup still removes genuinely stale tools')
+
+  ok('DSH 0.3.0-rc.2 兼容回归：会话创建/恢复预设挂载与 defaultId 回退 + PTC/Windows(pwsh) 能力限制 + 预设感知中枢工具目录与清理')
+}
+
+
+
+// ---- DSH 0.3.0-rc.2 round 2: model-selection install, preset validation, capability-aware resume ----
+{
+  // A) compositionSetup installs the host model-selection listener via the
+  //    injected host loader, after the preset mount, on the AGENT scope.
+  const calls = []
+  const presetService = { defaultId: 'ptc', presetForSession: () => null, mount: async () => { calls.push('mount') }, resolve: async (id) => ({ id }) }
+  const loader = async (spec) => {
+    calls.push('load:' + spec)
+    return { installModelSelection: (ctx) => { calls.push('install'); return () => {} }, otherExport: true }
+  }
+  const agentCtx = { id: 'agent-scope' }
+  const warnings = []
+  await compositionSetup(
+    { get: (n) => (n === 'agentPresets' ? presetService : undefined) },
+    { presetId: 'standard' },
+    { info: () => {}, warn: (m) => warnings.push(m) },
+    undefined,
+    { hostLoader: loader },
+  )(agentCtx, { session: { id: 'b1', append: () => {} } })
+  assert.deepEqual(calls, ['load:@deepseek-ai/dsh-agent', 'install', 'mount'],
+    'dsh-agent is loaded and installModelSelection is called on the agent scope BEFORE the preset mount (same order as the DSH 0.3 session controller)')
+  assert.equal(warnings.length, 0, 'a successful install logs nothing')
+
+  // loader that resolves but lacks the export → reported, never throws
+  const warnings2 = []
+  const noExportLoader = async () => ({ somethingElse: true })
+  await compositionSetup(
+    { get: () => undefined },
+    {},
+    { info: () => {}, warn: (m) => warnings2.push(m) },
+    undefined,
+    { hostLoader: noExportLoader },
+  )({ id: 'agent-scope' }, { session: { id: 'b2' } })
+  assert.equal(warnings2.length, 1, 'missing host export degrades with one warning')
+  assert.ok(warnings2[0].includes('installModelSelection'), 'the warning names the missing export')
+
+  // a host that fails to load with a non-MODULE_NOT_FOUND error → reported
+  const warnings3 = []
+  const brokenLoader = async () => { const e = new Error('boom'); e.code = 'EACCES'; throw e }
+  await compositionSetup(
+    { get: () => undefined },
+    {},
+    { info: () => {}, warn: (m) => warnings3.push(m) },
+    undefined,
+    { hostLoader: brokenLoader },
+  )({ id: 'agent-scope' }, { session: { id: 'b3' } })
+  assert.equal(warnings3.length, 1, 'a non-resolution load failure is surfaced')
+
+  // installModelSelection itself throwing → reported, not propagated to create/resume
+  const warnings4 = []
+  const throwingLoader = async () => ({ installModelSelection: () => { throw new Error('listener failed') } })
+  await compositionSetup(
+    { get: () => undefined },
+    {},
+    { info: () => {}, warn: (m) => warnings4.push(m) },
+    undefined,
+    { hostLoader: throwingLoader },
+  )({ id: 'agent-scope' }, { session: { id: 'b4' } })
+  assert.equal(warnings4.length, 1, 'an install failure is logged and swallowed')
+  ok('DSH0.3-2a compositionSetup：在 preset mount 之前安装 installModelSelection（可注入 loader，顺序同宿主 controller）；缺导出/加载失败/安装抛错均只告警不失败')
+}
+
+
+// ---- DSH 0.3.0-rc.2 round 2 (2): preset validation, capability-aware resume, reconcile default ----
+{
+  // 1) createHubSession validates an explicit preset; unknown explicit falls back to defaultId.
+  const created = []
+  const resolved = []
+  const presets = {
+    defaultId: 'ptc',
+    presetForSession: () => null,
+    composedPreset: () => undefined,
+    mount: async () => {},
+    resolve: async (id) => {
+      resolved.push(id)
+      if (id === 'ghost-preset') throw new Error('Unknown agent preset: ghost-preset')
+      return { id }
+    },
+  }
+  const agentMap = new Map()
+  const services = {
+    agentPresets: presets,
+    agentDefaultModel: { currentSelection: () => ({ provider: 'host', model: 'm' }) },
+    permissionPresets: { set: () => {} },
+    sessions: { get: (id) => agentMap.get(id) },
+    workspaceRegistry: { resolveByPath: async () => ({ attachSession: async () => {} }) },
+    agents: {
+      get: (id) => agentMap.get(id),
+      create: async (opts) => {
+        created.push(opts)
+        const session = { id: opts.sessionId, header: { cwd: opts.meta?.cwd }, append: () => {} }
+        const agent = { id: opts.sessionId, session, ctx: {}, model: { current: () => opts.agentOptions, select: () => {} }, followup: () => {} }
+        if (typeof opts.setup === 'function') await opts.setup({ tools: { restrict: () => () => {} } }, agent)
+        agentMap.set(opts.sessionId, agent)
+        return { agent, dispose: async () => {} }
+      },
+      resume: async () => { throw new Error('not used') },
+    },
+  }
+  const svc = new SupermemoryPanelService(fakeStore(), serviceCtx(services))
+  const hub = await svc.createHubSession('F:\\ws-validate', { agentPreset: 'ghost-preset' }, '')
+  assert.equal(hub.status, 'ok', 'unknown explicit preset still creates the session: ' + hub.message)
+  assert.equal(created.at(-1).meta.agentPreset, 'ptc', 'unknown explicit preset falls back to the validated host defaultId')
+  assert.ok(resolved.includes('ghost-preset') && resolved.includes('ptc'), 'both the explicit request and the fallback were resolved before use')
+  // explicit preset that DOES resolve is written unchanged
+  const hub2 = await svc.createHubSession('F:\\ws-validate', { agentPreset: 'plan' }, '')
+  assert.equal(hub2.status, 'ok')
+  assert.equal(created.at(-1).meta.agentPreset, 'plan', 'a resolving explicit preset is kept')
+  // defaultId invalid → no agentPreset recorded
+  const brokenPresets = { ...presets, resolve: async (id) => { if (id === 'ptc') throw new Error('Unknown agent preset: ptc'); return { id } } }
+  const createdBroken = []
+  const brokenSvc = new SupermemoryPanelService(fakeStore(), serviceCtx({
+    ...services,
+    agentPresets: brokenPresets,
+    agents: {
+      ...services.agents,
+      create: async (opts) => {
+        createdBroken.push(opts)
+        const session = { id: opts.sessionId, header: { cwd: opts.meta?.cwd }, append: () => {} }
+        const agent = { id: opts.sessionId, session, ctx: {}, model: { current: () => opts.agentOptions, select: () => {} }, followup: () => {} }
+        if (typeof opts.setup === 'function') await opts.setup({ tools: { restrict: () => () => {} } }, agent)
+        return { agent, dispose: async () => {} }
+      },
+    },
+  }))
+  const hub3 = await brokenSvc.createHubSession('F:\\ws-validate-broken', {}, '')
+  assert.equal(hub3.status, 'ok', 'create still succeeds when even the defaultId does not resolve')
+  assert.equal(createdBroken.at(-1).meta.agentPreset, undefined, 'an unresolvable defaultId is never written into meta.agentPreset')
+  ok('DSH0.3-2b preset 校验：显式坏 preset 回退 defaultId；显式好 preset 保留；default 也坏时不写 meta.agentPreset')
+}
+
+{
+  // 2) capability-aware cold resume: sendSessionMessage on a branch re-applies its
+  //    dispatched capability profile; a hub session resume restricts nothing.
+  const { setPanelMessageFactory } = await import('../src/panel.ts')
+  setPanelMessageFactory((input) => input)
+  try {
+    const ws = 'F:\\ws-cap-resume'
+    const capStore = fakeStore({
+      dispatches: [['dsp-cap-1', { branchSessionId: 'branch-cap-1', task: '任务', hubSessionId: 'hub-x', topicSetId: 'ts-cap', status: 'completed', capability: 'read', createdAt: 1, updatedAt: 2 }]],
+      topicsets: [['ts-cap', {
+        workspaceKey: ws, title: '能力恢复', summary: '', keywords: [], status: 'active',
+        members: [{ sessionId: 'branch-cap-1', kind: 'root', title: '分支', summary: '', status: 'idle', lastActiveAt: 1, capability: 'read' }],
+        createdAt: 1, updatedAt: 1,
+      }]],
+    })
+    const restrictedBatches = []
+    const resumeOpts = []
+    const agents = {
+      get: () => undefined,
+      resume: async (opts) => {
+        resumeOpts.push(opts)
+        await opts.setup(
+          { tools: { restrict: (f) => { restrictedBatches.push(f); return () => {} }, definitions: () => [{ name: 'read' }, { name: 'write' }, { name: 'pwsh' }] } },
+          { id: opts.resumeSessionId, session: { id: opts.resumeSessionId, header: { cwd: ws }, append: () => {} }, ctx: {} },
+        )
+        return { agent: { id: opts.resumeSessionId, session: { id: opts.resumeSessionId, header: { cwd: ws }, append: () => {} }, model: { current: () => ({ provider: 'p', model: 'm' }), select: () => {} }, followup: () => {} }, dispose: async () => {} }
+      },
+    }
+    const svc = new SupermemoryPanelService(capStore, serviceCtx({
+      agents,
+      sessions: { get: () => undefined },
+      agentPresets: { defaultId: 'ptc', presetForSession: () => null, mount: async () => {}, resolve: async (id) => ({ id }) },
+      permissionPresets: { set: () => {} },
+      workspaceRegistry: { resolveByPath: async () => ({ attachSession: async () => {} }) },
+    }))
+    const sent = await svc.sendSessionMessage('branch-cap-1', '继续')
+    assert.equal(sent.status, 'ok', 'cold branch resume succeeds: ' + sent.message)
+    assert.equal(resumeOpts.length, 1)
+    assert.equal(restrictedBatches.length, 1, 'the resumed branch scope was restricted once')
+    const denied = restrictedBatches[0].deny ?? []
+    assert.ok(denied.includes('write') && denied.includes('pwsh'), 'read profile denies write and pwsh on resume')
+    assert.ok(!denied.includes('read'), 'read profile keeps read')
+
+    // a hub session resume applies NO restriction
+    const hubStore = fakeStore({ hubs: [['hub-only', { workspaceKey: ws, sessionId: 'hub-only', title: 'Hub', source: 'manual', createdAt: 1, updatedAt: 1 }]] })
+    let hubRestricted = 0
+    const hubAgents = {
+      get: () => undefined,
+      resume: async (opts) => {
+        await opts.setup({ tools: { restrict: () => { hubRestricted += 1; return () => {} } } }, { id: opts.resumeSessionId, session: { id: opts.resumeSessionId, header: { cwd: ws }, append: () => {} }, ctx: {} })
+        return { agent: { id: opts.resumeSessionId, session: { id: opts.resumeSessionId, header: { cwd: ws }, append: () => {} }, model: { current: () => ({ provider: 'p', model: 'm' }), select: () => {} }, followup: () => {} }, dispose: async () => {} }
+      },
+    }
+    const hubSvc = new SupermemoryPanelService(hubStore, serviceCtx({
+      agents: hubAgents,
+      sessions: { get: () => undefined },
+      agentPresets: { defaultId: 'ptc', presetForSession: () => null, mount: async () => {}, resolve: async (id) => ({ id }) },
+      permissionPresets: { set: () => {} },
+      workspaceRegistry: { resolveByPath: async () => ({ attachSession: async () => {} }) },
+    }))
+    const hubSent = await hubSvc.sendSessionMessage('hub-only', '你好')
+    assert.equal(hubSent.status, 'ok', 'hub resume succeeds: ' + hubSent.message)
+    assert.equal(hubRestricted, 0, 'a hub session resume is never capability-restricted')
+  } finally {
+    setPanelMessageFactory(undefined)
+  }
+  ok('DSH0.3-2c resume 能力保留：分支冷恢复重新施加已记录的 read 档位；中枢恢复不限制')
+}
+
+{
+  // 3) reconcile dead-branch resume grants the dispatch default to legacy rows
+  //    (empty capability) and keeps explicit profiles unchanged.
+  const { runReconciliation } = await import('../src/reconcile.ts')
+  const seen = []
+  const ws = 'F:\\ws-reconcile-cap'
+  const store = fakeStore({
+    dispatches: [
+      ['dsp-legacy', { branchSessionId: 'branch-legacy', task: '旧派发', hubSessionId: 'hub-x', topicSetId: 'ts-rc', status: 'dispatched', startSeq: 0, capability: '', createdAt: 1, updatedAt: 1 }],
+      ['dsp-explicit', { branchSessionId: 'branch-explicit', task: '显式', hubSessionId: 'hub-x', topicSetId: 'ts-rc', status: 'dispatched', startSeq: 0, capability: 'minimal', createdAt: 1, updatedAt: 1 }],
+    ],
+    topicsets: [['ts-rc', { workspaceKey: ws, title: '恢复', summary: '', keywords: [], status: 'active', members: [], createdAt: 1, updatedAt: 1 }]],
+  })
+  const resumeSeen = []
+  const ctx = {
+    get: (name) => undefined,
+    agents: {
+      get: () => undefined,
+      resume: async (opts) => {
+        resumeSeen.push(opts)
+        return { agent: { id: opts.resumeSessionId, session: { id: opts.resumeSessionId, header: { cwd: ws }, append: () => {} }, model: { current: () => ({ provider: 'p', model: 'm' }) }, followup: () => {} }, dispose: async () => {} }
+      },
+    },
+    sessionPersistence: {
+      open: async () => ({
+        read: async () => ({ events: [] }),
+        close: async () => {},
+      }),
+    },
+    sessions: { get: () => undefined },
+  }
+  runReconciliation({
+    ctx,
+    store,
+    logger: { warn: () => {}, info: () => {} },
+    observe: { enabled: false, maxTokensPolicy: 'deliver-partial' },
+    capabilityFor: (record) => {
+      const resolved = { profile: record.capability || 'read-write', deny: [], label: '', description: '' }
+      seen.push(resolved.profile)
+      return resolved
+    },
+  })
+  // reconcile runs detached; wait for the resume loop to settle
+  for (let i = 0; i < 200 && resumeSeen.length < 2; i += 1) await new Promise((r) => setTimeout(r, 10))
+  assert.equal(resumeSeen.length, 2, 'both dead branches were resumed')
+  assert.ok(seen.includes('read-write'), 'a legacy empty capability resolves to the dispatch default read-write')
+  assert.ok(seen.includes('minimal'), 'an explicit capability profile is preserved')
+  ok('DSH0.3-2g reconcile 默认档位：旧派发空 capability → read-write；显式档位保持不变')
+}
+
+// ---- DSH 0.3.0-rc.2 round 2 (3): legacy office_* names, engines upper bound, host-session evidence ----
+{
+  // a) old office_* names removed from the capability deny lists and hub execution list
+  const ahs = await import('../src/capabilities.ts')
+  const hp = await import('../src/hub-policy.ts')
+  const denyNames = Object.values(ahs.CAPABILITY_PROFILES).flatMap((p) => [...p.deny])
+  for (const name of ['office_render', 'office_convert', 'office_recalculate']) {
+    assert.ok(!denyNames.includes(name), 'capability profiles no longer list ' + name)
+    assert.ok(!hp.HUB_EXECUTION_TOOLS.includes(name), 'hub execution list no longer lists ' + name)
+  }
+  for (const name of ['document_render', 'document_convert', 'document_recalculate']) {
+    assert.ok(hp.HUB_EXECUTION_TOOLS.includes(name), 'hub execution list keeps ' + name)
+  }
+  assert.ok(ahs.CAPABILITY_PROFILES.minimal.deny.includes('document_render'), 'minimal still denies document_render')
+  assert.ok(ahs.CAPABILITY_PROFILES.read.deny.includes('document_convert') && ahs.CAPABILITY_PROFILES.read.deny.includes('document_recalculate'), 'read still denies document convert/recalculate')
+  // b) engines.dsh closes the 0.4 prerelease leak
+  const pkg = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'))
+  assert.equal(pkg.engines.dsh, '>=0.2.0 <0.4.0-0', 'engines.dsh upper bound is -0 (excludes 0.4.0 alpha/rc)')
+  for (const f of ['README.md', 'INSTALL.md', 'docs/architecture.md', 'docs/release.md']) {
+    const doc = readFileSync(new URL('../' + f, import.meta.url), 'utf8')
+    assert.ok(doc.includes('>=0.2.0 <0.4.0-0'), f + ' quotes the -0 upper bound')
+    assert.ok(!doc.includes('>=0.2.0 <0.4.0`') && !doc.includes('>=0.2.0 <0.4.0（'), f + ' has no stale open upper bound')
+  }
+  ok('DSH0.3-2h 旧名/engines：office_* 从能力与中枢执行清单移除（document_* 保留）；engines.dsh=<0.4.0-0 且文档一致')
+}
+
+{
+  // c) hub-policy host-session catalog correctness: team_task_* must say dsh-base global line, not preset
+  const hp = await import('../src/hub-policy.ts')
+  const names = [...hp.HOST_SESSION_TOOLS]
+  for (const n of ['team_task_create', 'team_task_list', 'team_task_get', 'team_task_update']) {
+    assert.ok(names.includes(n), n + ' stays in HOST_SESSION_TOOLS')
+  }
+  // The catalog description comes from HOST_SESSION_TOOL_EVIDENCE through the panel view;
+  // read the description via the exported fallback catalog builder.
+  assert.equal(typeof hp.buildFallbackHubCatalog, 'function', 'buildFallbackHubCatalog exported')
+  // the host-session synthetic source is where the evidence descriptions live
+  const synthetic = hp.buildHubCatalog({
+    tools: [],
+    allowTools: [],
+    prefixes: [],
+    now: 1,
+  })
+  const synthItems = synthetic.groups.flatMap((g) => g.items)
+  const team = synthItems.find((i) => i.name === 'team_task_create')
+  assert.ok(team && typeof team.description === 'string', 'team_task_create carries a description via the synthetic host-session source')
+  assert.ok(team.description.includes('dsh-base 全局行'), 'team_task_* evidence names the dsh-base global line: ' + team.description)
+  assert.ok(!team.description.includes('由 preset 挂载'), 'team_task_* evidence no longer claims preset mount')
+  ok('DSH0.3-2i 证据文案：team_task_* 说明为 dsh-base 全局行挂载，不再声称 preset 挂载')
 }
 
 console.log(String.fromCharCode(10) + passed + ' checks passed')
