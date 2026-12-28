@@ -35,6 +35,35 @@ export function liveSessionOf(ctx: unknown, sessionId: string): LiveSessionView 
   }
 }
 
+/** Structural slice of a durable session-log persistence handle (DSH 0.2 / 0.3 / 0.4). */
+export interface SessionPersistenceHandleLike {
+  header?: { cwd?: string }
+  read(offset?: number, length?: number): Promise<{ events: SessionEventLike[] }>
+  close(): Promise<void>
+}
+
+/** Structural slice of `ctx.sessionPersistence` across host baselines. */
+export interface SessionPersistenceLike {
+  open(id: string, access: 'read' | 'write'): Promise<SessionPersistenceHandleLike>
+}
+
+/**
+ * Read `ctx.sessionPersistence` structurally. Works under every host baseline:
+ * DSH 0.4+ pulls `@deepseek-ai/dsh-session-persistence`'s `SessionPersistence`
+ * (branded `SessionId`) into `Context`, while the vendored 0.2.2 baseline does
+ * not declare it at all.
+ */
+export function sessionPersistenceOf(ctx: unknown): SessionPersistenceLike | undefined {
+  try {
+    const host = ctx as { get?: (key: string) => unknown; sessionPersistence?: SessionPersistenceLike } | undefined
+    const persistence = (typeof host?.get === 'function' ? host.get('sessionPersistence') : undefined) as SessionPersistenceLike | undefined
+      ?? host?.sessionPersistence
+    return typeof persistence?.open === 'function' ? persistence : undefined
+  } catch {
+    return undefined
+  }
+}
+
 /** Structural slice of the prompt-section registry (both host baselines). */
 export interface PromptSectionRegistryLike {
   section(section: {
@@ -66,14 +95,10 @@ declare module '@deepseek-ai/cordis' {
     // this module no longer re-declares it: the 0.3 typecheck resolves the host
     // type, and on the 0.2.2 baseline the few direct reads (dispatch/resume/
     // maintenance) are guarded individually.
-    /** Durable session-log persistence seam. */
-    sessionPersistence: {
-      open(id: string, access: 'read' | 'write'): Promise<{
-        header?: { cwd?: string }
-        read(offset?: number, length?: number): Promise<{ events: SessionEventLike[] }>
-        close(): Promise<void>
-      }>
-    }
+    // `sessionPersistence` is declared by @deepseek-ai/dsh-session-persistence
+    // in real host type baselines (pulled in by @deepseek-ai/dsh-workspace from
+    // DSH 0.4.0-rc.1); declaring a structural subset here triggers TS2717.
+    // Call sites read it structurally through `sessionPersistenceOf(ctx)`.
     /**
      * Log-backed session titles (`@deepseek-ai/dsh-session-title`). Host-internal
      * and OPTIONAL: read it with `ctx.get('sessionTitle')` so a profile without the
@@ -116,11 +141,10 @@ declare module '@deepseek-ai/cordis' {
         signal?: AbortSignal
       }): Promise<{ answers: Array<{ id: string; selected: string[]; custom?: string }> }>
     }
-    /** Workspace registry (project grouping; branch visibility). */
-    workspaceRegistry: {
-      resolveByPath(path: string): Promise<{ attachSession(sessionId: string): Promise<void> } | undefined>
-      create(path: string, title?: string): Promise<{ attachSession(sessionId: string): Promise<void> }>
-    }
+    // `workspaceRegistry` is declared by @deepseek-ai/dsh-workspace in host
+    // type baselines; declaring a structural subset here triggers TS2717 when
+    // host workspace types are pulled into the program (DSH 0.4+). `workspace.ts`
+    // reads it structurally through `ctx.get('workspaceRegistry')`.
     /**
      * Host HTTP server — the Web GUI's own carrier (dsh-host-webserver).
      * Optional: absent in headless/CLI profiles, so read it with ctx.get().
@@ -131,6 +155,7 @@ declare module '@deepseek-ai/cordis' {
       register(route: {
         kind: 'exact' | 'prefix'
         path: string
+        auth?: 'anonymous' | 'required' | 'deny'
         handler: (req: import('node:http').IncomingMessage, res: import('node:http').ServerResponse) => void | Promise<void>
       }): () => void
     }

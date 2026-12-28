@@ -19,6 +19,7 @@ import {
   Button, EmptyState, branchAgo, branchStatusKey, capabilityDetail, clickableRowProps, fmtPct, fmtTime, kindLabel, splitTags, tagChips, titleBytes,
 } from './panel/primitives.ts'
 import { runSingleFlight } from './panel/mutation-lock.ts'
+import { resolveSelectedWorkspaceKey, resolveWorkspaceSelection, workspaceIdentityOf } from './panel/row-helpers.ts'
 import { renderHubTab } from './panel/hub-tab.ts'
 import { renderSetsTab, renderTopicDetail } from './panel/sets-tab.ts'
 import { renderBranchDetail } from './panel/branch-detail.ts'
@@ -181,6 +182,8 @@ export function SupermemoryPanelPage(props: PanelPageProps): ReactElement {
   const [catalog, setCatalog] = useState<ModelCatalogView | undefined>()
   const [permissions, setPermissions] = useState<PermissionCatalogView | undefined>()
   const [workspacePath, setWorkspacePath] = useState('')
+  // DSH 0.4+: Workspace identity is workspaceId, not its (possibly shared) path.
+  const [workspaceId, setWorkspaceId] = useState('')
   const [launchPreset, setLaunchPreset] = useState('')
   const [launchModel, setLaunchModel] = useState('')
   const [launchPermission, setLaunchPermission] = useState('')
@@ -225,36 +228,76 @@ export function SupermemoryPanelPage(props: PanelPageProps): ReactElement {
     }
     return ''
   })
-  const cwd = useMemo(
-    () => workspacePath || sessionCwd || workspaces[0]?.path || '',
-    [workspacePath, sessionCwd, workspaces],
+  const selectedWorkspace = useMemo(
+    () => workspaces.find((workspace) => workspaceIdentityOf(workspace) === workspaceId),
+    [workspaces, workspaceId],
   )
+  const cwd = useMemo(
+    () => selectedWorkspace?.path || workspacePath || sessionCwd || workspaces[0]?.path || '',
+    [selectedWorkspace, workspacePath, sessionCwd, workspaces],
+  )
+  const launchWorkspaceId = workspaceId || (selectedWorkspace ? workspaceIdentityOf(selectedWorkspace) : '')
 
   useEffect(() => {
-    if (workspacePath) {
-      if (workspaces.length === 0 || workspaces.some((workspace) => workspace.path === workspacePath)) return
+    if (workspaceId) {
+      const current = workspaces.find((workspace) => workspaceIdentityOf(workspace) === workspaceId)
+      if (current) {
+        if (current.path !== workspacePath) setWorkspacePath(current.path)
+        return
+      }
     }
-    let remembered = ''
+    if (workspacePath) {
+      const current = workspaces.find((workspace) => workspace.path === workspacePath)
+      if (current) {
+        const id = workspaceIdentityOf(current)
+        if (id !== workspaceId) setWorkspaceId(id)
+        return
+      }
+      if (workspaces.length === 0) return
+    }
+    let rememberedId = ''
+    let rememberedPath = ''
     try {
-      remembered = localStorage.getItem('sm-panel-ws') || ''
+      rememberedId = localStorage.getItem('sm-panel-ws-id') || ''
+      rememberedPath = localStorage.getItem('sm-panel-ws') || ''
     } catch { /* private mode */ }
-    const known = (path: string): boolean => workspaces.length === 0 || workspaces.some((workspace) => workspace.path === path)
-    const next = remembered && known(remembered) ? remembered : (sessionCwd || workspaces[0]?.path || '')
-    if (next) setWorkspacePath(next)
-  }, [sessionCwd, workspacePath, workspaces])
+    const next = resolveWorkspaceSelection(workspaces, {
+      sessionId,
+      sessionCwd,
+      rememberedId,
+      rememberedPath,
+    })
+    if (next.workspaceId !== workspaceId) setWorkspaceId(next.workspaceId)
+    if (next.path && next.path !== workspacePath) setWorkspacePath(next.path)
+  }, [sessionId, sessionCwd, workspaceId, workspacePath, workspaces])
 
-  const [lastSessionCwd, setLastSessionCwd] = useState('')
+  const [lastSessionId, setLastSessionId] = useState('')
   useEffect(() => {
-    if (!sessionCwd) return
-    if (lastSessionCwd && lastSessionCwd !== sessionCwd) setWorkspacePath(sessionCwd)
-    if (sessionCwd !== lastSessionCwd) setLastSessionCwd(sessionCwd)
-  }, [sessionCwd, lastSessionCwd])
+    if (!sessionId || sessionId === lastSessionId) return
+    if (workspaces.length === 0) return
+    const owner = workspaces.find((workspace) =>
+      Array.isArray(workspace.sessionIds) && workspace.sessionIds.includes(sessionId))
+    if (owner) {
+      setWorkspaceId(workspaceIdentityOf(owner))
+      setWorkspacePath(owner.path)
+    } else if (sessionCwd) {
+      setWorkspaceId('')
+      setWorkspacePath(sessionCwd)
+    }
+    setLastSessionId(sessionId)
+  }, [sessionId, sessionCwd, workspaces, lastSessionId])
 
-  const changeWorkspace = useCallback((path: string): void => {
-    if (!path || path === workspacePath) return
-    setWorkspacePath(path)
+  const changeWorkspace = useCallback((identity: string): void => {
+    const item = workspaces.find((workspace) => workspaceIdentityOf(workspace) === identity)
+      ?? workspaces.find((workspace) => workspace.path === identity)
+    const nextPath = item?.path ?? identity
+    const nextId = item ? workspaceIdentityOf(item) : ''
+    if (!nextPath || (nextPath === workspacePath && nextId === workspaceId)) return
+    setWorkspaceId(nextId)
+    setWorkspacePath(nextPath)
     try {
-      localStorage.setItem('sm-panel-ws', path)
+      localStorage.setItem('sm-panel-ws', nextPath)
+      if (nextId) localStorage.setItem('sm-panel-ws-id', nextId)
     } catch { /* private mode */ }
     setHub(undefined)
     setHubs([])
@@ -302,7 +345,7 @@ export function SupermemoryPanelPage(props: PanelPageProps): ReactElement {
     setBranchDetail(undefined)
     setResumeModel('')
     setView({ kind: 'hub' })
-  }, [workspacePath])
+  }, [workspaceId, workspacePath, workspaces])
 
   const changeMemoryLayout = useCallback((next: MemoryLayout): void => {
     setMemoryLayout(next)
@@ -819,7 +862,7 @@ export function SupermemoryPanelPage(props: PanelPageProps): ReactElement {
     setError(undefined)
     setNotice(undefined)
     try {
-      const result = await api.createHubSession(launchCwd, {}, '')
+      const result = await api.createHubSession(launchCwd, launchWorkspaceId ? { workspaceId: launchWorkspaceId } : {}, '')
       if (result.status === 'ok' && result.id) {
         setView({ kind: 'hub' })
         setReceipt({ id: result.id, message: result.message, kind: 'hub' })
@@ -833,7 +876,7 @@ export function SupermemoryPanelPage(props: PanelPageProps): ReactElement {
     } finally {
       setLaunching(false)
     }
-  }, [api, launchCwd, refreshHub, t])
+  }, [api, launchCwd, launchWorkspaceId, refreshHub, t])
 
   const startLaunch = async (mode: 'chat' | 'bare' = 'chat'): Promise<void> => {
     if (!launchCwd) { setError(t('launch.needWorkspace')); return }
@@ -843,7 +886,7 @@ export function SupermemoryPanelPage(props: PanelPageProps): ReactElement {
     setError(undefined)
     setNotice(undefined)
     try {
-      const options: SessionOptions = {}
+      const options: SessionOptions = launchWorkspaceId ? { workspaceId: launchWorkspaceId } : {}
       if (launchPreset) options.agentPreset = launchPreset
       if (launchModel) {
         const slash = launchModel.indexOf('/')
@@ -986,6 +1029,14 @@ export function SupermemoryPanelPage(props: PanelPageProps): ReactElement {
     )
   }
 
+  const wsOptions: Array<{ key: string; path: string; label: string }> = workspaces.map((workspace) => ({
+    key: workspaceIdentityOf(workspace),
+    path: workspace.path,
+    label: workspace.title || workspace.path,
+  }))
+  if (cwd && !wsOptions.some((option) => option.path === cwd)) wsOptions.unshift({ key: cwd, path: cwd, label: cwd })
+  const selectedWorkspaceKey = resolveSelectedWorkspaceKey(wsOptions, workspaceId, cwd)
+
   const currentHubRow = activeHubId ? hubs.find((row) => row.sessionId === activeHubId) : undefined
   const hubView: ReactNode = renderHubTab({
     t,
@@ -993,6 +1044,7 @@ export function SupermemoryPanelPage(props: PanelPageProps): ReactElement {
     isSelectedFromRail: view.kind === 'hub' && Boolean(view.id && view.id !== sessionId),
     workspaces,
     launchCwd,
+    launchWorkspaceKey: selectedWorkspaceKey,
     changeWorkspace,
     presets,
     catalog,
@@ -1906,12 +1958,6 @@ export function SupermemoryPanelPage(props: PanelPageProps): ReactElement {
     ),
   )
 
-  const wsOptions: Array<{ path: string; label: string }> = workspaces.map((workspace) => ({
-    path: workspace.path,
-    label: workspace.title || workspace.path,
-  }))
-  if (cwd && !wsOptions.some((option) => option.path === cwd)) wsOptions.unshift({ path: cwd, label: cwd })
-
   const memoryModal: ReactNode = renderMemoryModal({
     t,
     draft: editingMemory,
@@ -1942,10 +1988,10 @@ export function SupermemoryPanelPage(props: PanelPageProps): ReactElement {
         ? h('label', { key: 'ws', className: 'sm-ws' },
             h('span', { key: 'label', className: 'sm-opt-label' }, t('workspace.label')),
             h('select', {
-              key: 'select', className: 'sm-ws-select', value: cwd,
+              key: 'select', className: 'sm-ws-select', value: selectedWorkspaceKey,
               title: cwd,
               onChange: (event: { target: { value: string } }) => changeWorkspace(event.target.value),
-            }, wsOptions.map((option) => h('option', { key: option.path, value: option.path }, option.label))),
+            }, wsOptions.map((option) => h('option', { key: option.key, value: option.key, title: option.path }, option.label))),
           )
         : hub ? h('span', { key: 'sub', className: 'sm-head-sub' }, hub.workspaceKey) : null,
       h('div', { key: 'pills', className: 'sm-pills' },

@@ -1014,17 +1014,69 @@ for (const descriptor of mountedDescriptors) {
   assert.equal(noLayoutTab.def.inject().selectPanel('branches'), false, 'selectPanel returns false when layout is absent')
   assert.equal(takePendingPanelNav(), undefined, 'failed selectPanel never leaves a stale pendingNav intent')
 
-  const { resolveWorkspaceCwdFromSnapshot } = await import('../src/client/panel/row-helpers.ts')
+  const {
+    recentWorkspaceOf,
+    resolveSelectedWorkspaceKey,
+    resolveWorkspaceCwdFromSnapshot,
+    resolveWorkspaceSelection,
+    workspaceIdentityOf,
+  } = await import('../src/client/panel/row-helpers.ts')
   const multiWs = {
     items: [
-      { id: 'ws-a', path: '/ws/a', sessionIds: ['hub-a'] },
-      { id: 'ws-b', path: '/ws/b', sessionIds: ['hub-b'] },
+      { id: 'ws-a', path: '/ws/a', sessionIds: ['hub-a'], createdAt: '2026-01-01T00:00:00Z' },
+      { id: 'ws-b', path: '/ws/b', sessionIds: ['hub-b'], createdAt: '2026-01-02T00:00:00Z' },
     ],
   }
   assert.equal(resolveWorkspaceCwdFromSnapshot('hub-b', multiWs), '/ws/b', 'matches exact workspace owning hub-b')
-  assert.equal(resolveWorkspaceCwdFromSnapshot('hub-unknown', multiWs), '', 'never guesses items[0] across multiple workspaces when owner is unknown')
-  assert.equal(resolveWorkspaceCwdFromSnapshot('hub-unknown', { ...multiWs, activeId: 'ws-b' }), '/ws/b', 'uses active workspace id when provided')
+  assert.equal(resolveWorkspaceCwdFromSnapshot('hub-unknown', multiWs), '', 'never guesses items[0] across multiple workspaces when owner is unknown (DSH 0.4 has no activeId)')
   assert.equal(resolveWorkspaceCwdFromSnapshot('hub-unknown', { items: [{ id: 'ws-only', path: '/ws/only' }] }), '/ws/only', 'falls back to sole workspace when items.length === 1')
+
+  // DSH 0.4: WorkspaceSnapshot has NO activeId/currentId; recentWorkspaceOf mirrors
+  // DSH's own UiWorkspaceService.recentWorkspace (session updatedAt -> workspace createdAt).
+  assert.deepEqual(
+    recentWorkspaceOf(multiWs.items, { 'hub-a': { updatedAt: 5000 }, 'hub-b': { updatedAt: 9000 } }),
+    { workspaceId: 'ws-b', path: '/ws/b' },
+    'recentWorkspaceOf picks workspace with most recently updated session',
+  )
+  assert.deepEqual(
+    recentWorkspaceOf(multiWs.items, {}),
+    { workspaceId: 'ws-b', path: '/ws/b' },
+    'recentWorkspaceOf falls back to workspace createdAt when no sessions are loaded',
+  )
+  assert.equal(
+    recentWorkspaceOf([{ workspaceId: 'ws-1', path: '/ws/1' }, { workspaceId: 'ws-2', path: '/ws/2' }], {}),
+    undefined,
+    'recentWorkspaceOf returns undefined when no timestamps exist',
+  )
+
+  // DSH 0.4: WorkspaceView rows carry workspaceId, and two Workspaces may share
+  // one main directory. Selection must follow identity/session ownership, not path.
+  const sharedDirWs = {
+    items: [
+      { workspaceId: 'ws-a', path: '/ws/shared', sessionIds: ['hub-a'] },
+      { workspaceId: 'ws-b', path: '/ws/shared', sessionIds: ['hub-b'] },
+    ],
+  }
+  assert.equal(workspaceIdentityOf(sharedDirWs.items[0]), 'ws-a', '0.4 workspaceId is the stable identity')
+  assert.equal(workspaceIdentityOf({ id: 'legacy-a', path: '/ws/legacy' }), 'legacy-a', 'legacy id remains supported')
+  assert.equal(resolveWorkspaceCwdFromSnapshot('hub-b', sharedDirWs), '/ws/shared', 'shared-directory session still resolves its path')
+  assert.deepEqual(resolveWorkspaceSelection(sharedDirWs.items, { sessionId: 'hub-a' }), { workspaceId: 'ws-a', path: '/ws/shared' }, 'session ownership selects the exact shared-directory workspace')
+  assert.deepEqual(resolveWorkspaceSelection(sharedDirWs.items, { sessionId: 'hub-b' }), { workspaceId: 'ws-b', path: '/ws/shared' }, 'second shared-directory workspace is distinguishable')
+  assert.deepEqual(resolveWorkspaceSelection(sharedDirWs.items, { rememberedId: 'ws-b' }), { workspaceId: 'ws-b', path: '/ws/shared' }, 'remembered workspaceId survives duplicate paths')
+  assert.deepEqual(resolveWorkspaceSelection(sharedDirWs.items, { currentId: 'ws-b' }), { workspaceId: 'ws-b', path: '/ws/shared' }, 'explicit current workspaceId wins over first-row fallback')
+  assert.deepEqual(resolveWorkspaceSelection(sharedDirWs.items, { currentPath: '/ws/shared' }), { workspaceId: 'ws-a', path: '/ws/shared' }, 'legacy path-only state still resolves')
+  assert.deepEqual(resolveWorkspaceSelection([], { sessionCwd: '/ws/only' }), { workspaceId: '', path: '/ws/only' }, 'no workspace rows keeps the session cwd fallback')
+
+  // Regression #6: <select> value resolves to the matching option's identity key
+  // on first render (workspaceId === '') and for legacy rows where id !== path.
+  const dsh04Options = [
+    { key: 'ws-a', path: '/ws/a' },
+    { key: 'ws-b', path: '/ws/b' },
+  ]
+  assert.equal(resolveSelectedWorkspaceKey(dsh04Options, '', '/ws/b'), 'ws-b', 'first render with empty workspaceId resolves to option identity key, not raw path')
+  assert.equal(resolveSelectedWorkspaceKey(dsh04Options, 'ws-a', '/ws/b'), 'ws-a', 'explicit workspaceId wins over path')
+  assert.equal(resolveSelectedWorkspaceKey([{ key: 'legacy-id-1', path: '/ws/legacy' }], '', '/ws/legacy'), 'legacy-id-1', 'legacy id !== path matches option key')
+  assert.equal(resolveSelectedWorkspaceKey(dsh04Options, '', '/ws/unlisted'), '/ws/unlisted', 'unlisted cwd falls back to cwd matching the prepended option')
 
   // Regression #1: empty cwd in multi-workspace mode resets loading and emits a workspace notice.
   const { loadBranchDetailGuarded, createQuickBranchActions } = await import('../src/client/panel/mutation-lock.ts')
@@ -1237,6 +1289,276 @@ for (const descriptor of mountedDescriptors) {
     assert.notEqual(sigBase, sigRenamed, 'topic-set rename changes snapshot signature and triggers detail refresh')
     assert.notEqual(sigBase, sigNewQuestion, 'new open question changes snapshot signature and triggers detail refresh')
     assert.notEqual(sigNewQuestion, sigUpdatedQuestion, 'newer question timestamp changes snapshot signature')
+  }
+
+  // ---- Regression for 3 fixes (hide-on-disable / new-session tab / default model) ----
+  {
+    const { isPluginActive, setPluginActive, subscribePluginActive } = await import('../src/client/plugin-state.ts')
+    const { launchNewHubSession } = await import('../src/client/open-dispatch.ts')
+
+    // Fix 1a: pure plugin-state module notifies subscribers on active/disabled transitions.
+    const transitions = []
+    const offState = subscribePluginActive((next) => transitions.push(next))
+    setPluginActive(false)
+    setPluginActive(false) // idempotent
+    setPluginActive(true)
+    offState()
+    assert.deepEqual(transitions, [false, true], 'plugin-state notifies subscribers cleanly on transitions')
+    assert.equal(isPluginActive(), true)
+
+    // Fix 1b: built bundle with host plugin disabled at boot (ping returns ok:false) mounts ZERO UI slots!
+    const disabledSlots = []
+    let disabledRemoteUnmounted = false
+    await moduleExports.apply({
+      effect: (fn) => { const off = fn(); return typeof off === 'function' ? off : () => {} },
+      locale: { register: () => () => {}, bind: () => (k) => k },
+      get: (key) => {
+        if (key === 'remote') return { $mount: async () => () => { disabledRemoteUnmounted = true } }
+        if (key === 'remote.supermemoryPanel') {
+          return { ping: async () => ({ ok: false, error: { message: 'service unavailable' } }) }
+        }
+        if (key === 'uiWorkspace') return { openSession: () => {}, startSession: () => {} }
+        return undefined
+      },
+      slots: {
+        inject: (_name, cb) => { cb(); return () => {} },
+        register: (def) => { disabledSlots.push(def); return () => {} },
+        entries: () => builtinChatNodes,
+      },
+    })
+    assert.equal(disabledSlots.length, 0, 'built bundle: disabled host plugin mounts zero client UI slots (sidebar / badges / panel / overlay)')
+    assert.equal(disabledRemoteUnmounted, false, 'disabled boot keeps remote mounted for re-enable watchdog until fiber disposes')
+
+    // Fix 1c: built bundle tears down EVERY slot and unmounts remote on client fiber dispose.
+    const builtCleanups = []
+    const builtDisposedSlots = []
+    let builtRemoteUnmounted = false
+    await moduleExports.apply({
+      effect: (fn) => { const off = fn(); if (typeof off === 'function') builtCleanups.push(off); return off },
+      locale: { register: () => () => {}, bind: () => (k) => k },
+      get: (key) => {
+        if (key === 'remote') return { $mount: async () => () => { builtRemoteUnmounted = true } }
+        if (key === 'remote.supermemoryPanel') return remoteNamespace
+        if (key === 'uiWorkspace') return { openSession: () => {}, startSession: () => {} }
+        return undefined
+      },
+      slots: {
+        inject: (slotName, cb) => {
+          const inner = cb()
+          return () => { if (typeof inner === 'function') inner(); builtDisposedSlots.push(slotName) }
+        },
+        register: () => () => {},
+        entries: () => builtinChatNodes,
+      },
+    })
+    for (const off of builtCleanups.reverse()) off()
+    assert.equal(builtRemoteUnmounted, true, 'built bundle: disposing client fiber unmounts remote')
+    for (const required of ['sidebar.panellist', 'main', 'shell.overlay', 'sidebar.session.row.trailing', 'conversation.chat.node']) {
+      assert.ok(builtDisposedSlots.includes(required), 'built bundle tears down slot on disable/dispose: ' + required)
+    }
+
+    // Fix 1d: live runtime watchdog in built bundle (host active -> disabled at runtime):
+    //         when ping starts failing, every sidebar launcher and 「中枢」 badge slot is automatically disposed!
+    const timedLoaded = []
+    const timedSandbox = {
+      console: { error: () => {}, log: () => {}, warn: () => {} },
+      setTimeout,
+      clearTimeout,
+      window: { __ModuleLoader__: { load: (reg) => { timedLoaded.push(reg) } } },
+    }
+    timedSandbox.globalThis = timedSandbox
+    vm.createContext(timedSandbox)
+    vm.runInContext(source, timedSandbox)
+    const timedExports = timedLoaded[0].factory(fakeRequire)
+    let hostAlive = true
+    const rtDisposed = []
+    const rtCleanups = []
+    let badgeApi
+    await timedExports.apply({
+      effect: (fn) => { const off = fn(); if (typeof off === 'function') rtCleanups.push(off); return off },
+      locale: { register: () => () => {}, bind: () => (k) => k },
+      get: (key) => {
+        if (key === 'remote') return { $mount: async () => () => {} }
+        if (key === 'remote.supermemoryPanel') {
+          return new Proxy({}, {
+            get: (_t, prop) => async () => {
+              if (!hostAlive) return { ok: false, error: { message: 'plugin disabled' } }
+              if (prop === 'ping') return { ok: true, value: { enabled: true } }
+              return { ok: true, value: { kind: 'hub' } }
+            },
+          })
+        }
+        if (key === 'uiWorkspace') return { openSession: () => {}, startSession: () => {} }
+        return undefined
+      },
+      slots: {
+        inject: (slotName, cb) => {
+          const inner = cb()
+          return () => { if (typeof inner === 'function') inner(); rtDisposed.push(slotName) }
+        },
+        register: (def) => {
+          if (def.name === 'sidebar.session.row.trailing') badgeApi = def.inject().api
+          return () => {}
+        },
+        entries: () => builtinChatNodes,
+      },
+    })
+    assert.ok(badgeApi, 'active host mounts sidebar badge slot')
+    // Now simulate disabling the plugin on the host; any RPC failure schedules the fast probe (200ms + 500ms confirmation).
+    hostAlive = false
+    await badgeApi.sessionBadge('session-1').catch(() => {})
+    const deadline = Date.now() + 2500
+    while (rtDisposed.length === 0 && Date.now() < deadline) {
+      await new Promise((resolve) => setTimeout(resolve, 50))
+    }
+    for (const required of ['sidebar.panellist', 'main', 'shell.overlay', 'sidebar.session.row.trailing', 'conversation.chat.node']) {
+      assert.ok(rtDisposed.includes(required), 'runtime host disable automatically hides slot: ' + required)
+    }
+    for (const off of rtCleanups.reverse()) off()
+
+    // Fix 2: clicking 「新会话」 creates a hub session and opens the NEW conversation tab directly
+    // via api.openSession(id), NEVER jumping into the SuperMemory panel on success.
+    const openedSessions = []
+    let panelSelectedCount = 0
+    let startSessionCount = 0
+    const createdArgs = []
+    const createdBadges = []
+    const okLaunch = await launchNewHubSession({
+      api: {
+        createHubSession: async (cwd, options, firstMessage) => {
+          createdArgs.push({ cwd, options, firstMessage })
+          return { status: 'ok', message: '已创建中枢会话。', id: 'session-new-tab-1' }
+        },
+        openSession: (id) => { openedSessions.push(id) },
+        startSession: () => { startSessionCount += 1 },
+      },
+      workspace: '/ws/demo',
+      workspaceId: 'ws-demo-id',
+      selectPanel: () => { panelSelectedCount += 1; return true },
+      onCreated: (id) => { createdBadges.push(id) },
+    })
+    assert.equal(okLaunch.opened, 'session', 'successful new-session opens the new conversation tab')
+    assert.equal(okLaunch.sessionId, 'session-new-tab-1')
+    assert.deepEqual(openedSessions, ['session-new-tab-1'], 'api.openSession receives the created session id')
+    assert.deepEqual(createdBadges, ['session-new-tab-1'], 'newly created hub invalidates its sidebar badge')
+    assert.equal(panelSelectedCount, 0, 'clicking 新会话 must NOT jump into the SuperMemory panel on success')
+    assert.equal(startSessionCount, 0)
+    assert.deepEqual(createdArgs, [{ cwd: '/ws/demo', options: { workspaceId: 'ws-demo-id' }, firstMessage: '' }])
+
+    // On creation failure, falls back to revealing the panel so the user sees the error message.
+    const errLaunch = await launchNewHubSession({
+      api: {
+        createHubSession: async () => ({ status: 'error', message: '未配置模型' }),
+        openSession: (id) => { openedSessions.push(id) },
+        startSession: () => { startSessionCount += 1 },
+      },
+      workspace: '/ws/demo',
+      selectPanel: () => { panelSelectedCount += 1; return true },
+    })
+    assert.equal(errLaunch.opened, 'panel', 'creation failure falls back to panel to surface error receipt')
+    assert.equal(panelSelectedCount, 1)
+    assert.equal(openedSessions.length, 1, 'failed creation never opens a bogus session id')
+
+    // Fix 2b: anchored global New-session label matcher MUST match global buttons (including shortcut suffixes)
+    // and MUST NEVER hijack sidebar session rows, `⋯` menus of 「… · 新会话」, 「在新对话中分支」, or per-workspace `+`!
+    const { isNewSessionControl, isPerWorkspaceNewSessionAction } = await import('../src/client/open-dispatch.ts')
+    for (const positive of ['新建会话', '新会话', '新会话\nCtrl\n+\nN', 'New Session', 'New session', 'New Session ⌘ N', '新建对话']) {
+      assert.equal(isNewSessionControl(positive), true, 'global new-session label matches: ' + JSON.stringify(positive))
+    }
+    for (const negative of [
+      '会话“10-SuperMemory · 新会话”的操作',
+      '10-SuperMemory · 新会话',
+      '在新对话中分支',
+      '在“10-SuperMemory”中新建会话',
+      'New session in 10-SuperMemory',
+      '来自 10-SuperMemory · 新会话 的执行请求',
+    ]) {
+      assert.equal(isNewSessionControl(negative), false, 'non-global control must NOT be hijacked: ' + JSON.stringify(negative))
+    }
+    assert.equal(isPerWorkspaceNewSessionAction('在“10-SuperMemory”中新建会话'), true)
+    assert.equal(isPerWorkspaceNewSessionAction('New session in 10-SuperMemory'), true)
+    assert.equal(isPerWorkspaceNewSessionAction('新建会话'), false)
+
+    // Regression #4, #5 & #7: real DSH 0.4 host shape (colon service key `remote:supermemoryPanel`,
+    // WorkspaceSnapshot without activeId/currentId, and missing uiWorkspace fallback).
+    const dsh04Created = []
+    const dsh04Namespace = {
+      ping: async () => ({ ok: true, value: { enabled: true } }),
+      createHubSession: async (cwd, options, firstMessage) => {
+        dsh04Created.push({ cwd, options, firstMessage })
+        return { ok: true, value: { status: 'ok', message: '已创建中枢会话。', id: 'hub-dsh04-1' } }
+      },
+    }
+    const dsh04Regs = []
+    const dsh04Cleanups = []
+    let dsh04PanelSelected = 0
+    const dsh04CtxNoUi = {
+      locale: { register: () => () => {} },
+      effect: (fn) => { const d = fn(); if (typeof d === 'function') dsh04Cleanups.push(d) },
+      get: (key) => {
+        // Real DSH 0.4 Cordis colon key ONLY (no legacy `remote.supermemoryPanel`).
+        if (key === 'remote:supermemoryPanel') return dsh04Namespace
+        if (key === 'remote') return { $mount: async () => () => {} }
+        // Intentionally omit `uiWorkspace` to test regression #5.
+        if (key === 'layout') return { selectPanel: () => { dsh04PanelSelected += 1 } }
+        if (key === 'workspaces') {
+          return {
+            list: {
+              getSnapshot: () => ({
+                // Real DSH 0.4 WorkspaceSnapshot: NO activeId / currentId.
+                items: [
+                  { workspaceId: 'ws-04-old', path: '/ws/shared', sessionIds: ['s-old'], createdAt: '2026-01-01T00:00:00Z' },
+                  { workspaceId: 'ws-04-recent', path: '/ws/shared', sessionIds: ['s-recent'], createdAt: '2026-01-02T00:00:00Z' },
+                ],
+                archivedSessionIds: [],
+                pinnedSessionIds: [],
+                state: 'idle',
+                phase: 'ready',
+                error: null,
+              }),
+            },
+          }
+        }
+        if (key === 'sessions') {
+          return {
+            list: {
+              getSnapshot: () => ({
+                // Welcome view: NO mainView-retained session; recency decides workspace.
+                byId: {
+                  's-old': { id: 's-old', retainedBy: {}, updatedAt: 1000 },
+                  's-recent': { id: 's-recent', retainedBy: {}, updatedAt: 9000 },
+                },
+              }),
+            },
+          }
+        }
+        return undefined
+      },
+      slots: {
+        inject: (_name, fn) => { const r = fn(); return () => { if (typeof r === 'function') r() } },
+        register: (def, component) => { dsh04Regs.push({ def, component }); return () => {} },
+      },
+    }
+    await moduleExports.apply(dsh04CtxNoUi)
+    const overlay04 = dsh04Regs.find((r) => r.def?.name === 'shell.overlay')
+    assert.ok(overlay04, 'DSH 0.4 colon service key remote:supermemoryPanel mounts shell.overlay')
+    const injected04 = overlay04.def.inject()
+    assert.equal(injected04.cwd(), '/ws/shared', 'DSH 0.4 resolveWorkspaceTarget resolves path via recentWorkspace')
+    assert.equal(injected04.workspaceId(), 'ws-04-recent', 'DSH 0.4 resolveWorkspaceTarget picks most recently active shared-directory workspace without activeId')
+    assert.equal(injected04.api.openSession('hub-dsh04-1'), false, 'openSession returns false when uiWorkspace is absent instead of silent no-op')
+    const { takePendingHubReceipt } = await import('../src/client/open-dispatch.ts')
+    const noUiLaunch = await launchNewHubSession({
+      api: injected04.api,
+      workspace: injected04.cwd(),
+      workspaceId: injected04.workspaceId(),
+      selectPanel: injected04.selectPanel,
+    })
+    assert.equal(noUiLaunch.opened, 'panel', 'when uiWorkspace is absent, launchNewHubSession falls back to panel instead of falsely returning opened=session')
+    assert.equal(dsh04PanelSelected, 1, 'selectPanel was invoked as fallback')
+    const receipt04 = takePendingHubReceipt()
+    assert.equal(receipt04?.id, 'hub-dsh04-1', 'fallback publishes hub receipt so user sees the created session')
+    assert.deepEqual(dsh04Created, [{ cwd: '/ws/shared', options: { workspaceId: 'ws-04-recent' }, firstMessage: '' }], 'createHubSession receives exact DSH 0.4 workspaceId over remote:supermemoryPanel')
+    for (const off of dsh04Cleanups.reverse()) off()
   }
 }
 

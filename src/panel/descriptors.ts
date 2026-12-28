@@ -108,6 +108,7 @@ export const PANEL_DESCRIPTORS = Object.freeze([
   descriptor('sendSessionMessage', 'MutationResult', [param('sessionId', 'SessionId'), param('text', 'Text')]),
   descriptor('suggestMemoryShape', 'MemoryShape', [param('text', 'Text')]),
   descriptor('sessionBadge', 'SessionBadge', [param('sessionId', 'SessionId')]),
+  descriptor('ping', 'PingResult', []),
 ])
 
 interface PanelContribution {
@@ -208,7 +209,7 @@ export function attachPanelRegistration(ctx: Context): () => void {
     for (const timer of timers) clearTimeout(timer)
     timers.clear()
     for (const disposer of disposers) {
-      try { (disposer as () => void)() } catch { /* the owning fiber disposes the same effect */ }
+      try { void Promise.resolve((disposer as () => unknown)()).catch(() => {}) } catch { /* the owning fiber disposes the same effect */ }
     }
     disposers.length = 0
   }

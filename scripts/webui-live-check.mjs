@@ -41,7 +41,9 @@ const check = (label, cond, detail) => {
 
   let st = await get('/api/state?ws=' + encodeURIComponent(ws))
   const m = st.memories.find((x) => x.id === id)
-  check('memory visible in state', !!m && m.status === 'active' && Array.isArray(m.keywords) && m.keywords.length === 2,
+  // The console merges explicit tags with body-derived tags by design; assert
+  // the caller's tags survived instead of pinning the total tag count.
+  check('memory visible in state', !!m && m.status === 'active' && Array.isArray(m.keywords) && m.keywords.includes('webui') && m.keywords.includes('test'),
     m ? m.status + ' ' + JSON.stringify(m.keywords) : 'missing')
 
   const upd = await post('/api/memory/update', { ws, id, text: '[webui-live-test] 改过的文本' })

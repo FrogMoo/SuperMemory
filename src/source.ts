@@ -36,7 +36,7 @@ export type InjectionSource<K extends InjectionKind = InjectionKind> =
  */
 type InjectionSourceMap = { readonly [K in InjectionLabel]: { readonly kind: K } & ContextFormed }
 
-declare module '@deepseek-ai/dsh-llm' {
+declare module '@deepseek-ai/dsh-llm/types' {
   interface MessageSourceMap extends InjectionSourceMap {}
   interface MessageSourceMap {
     supermemory: { kind: 'supermemory'; deliveryId?: string } & ContextFormed

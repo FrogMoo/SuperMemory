@@ -15,10 +15,11 @@
  * only the client bundle is replaced here, the host checkout is never edited.
  * @module supermemory/client/chat-card
  */
-import { createElement as h, useState } from 'react'
+import { createElement as h, useEffect, useState } from 'react'
 import type { Context } from '@deepseek-ai/cordis'
 import { cardMetaOf, cardSourceLabel, type ChatCardMeta } from '../chat-card.ts'
 import { NS } from './locales.ts'
+import { isPluginActive, subscribePluginActive } from './plugin-state.ts'
 
 /**
  * The keyed cells this card can own (host node kinds). A hub relay can land as
@@ -204,9 +205,11 @@ function SupermemoryCard(props: { meta: ChatCardMeta; node: CardNode | undefined
  */
 function createCardComponent(key: CardCell, ours: string) {
   return function SupermemoryChatNodeCard(props: Record<string, unknown>) {
+    const [active, setActive] = useState(() => isPluginActive())
+    useEffect(() => subscribePluginActive(setActive), [])
     const env = props.smCardEnv as ChatCardEnv | undefined
     const node = props.node as CardNode | undefined
-    const meta = cardMetaOf(node?.data?.source)
+    const meta = active ? cardMetaOf(node?.data?.source) : undefined
     if (!meta) {
       const Original = env?.findOriginal(key, ours)
       if (Original !== undefined) return h(Original as never, delegationProps(props, env))
@@ -291,17 +294,20 @@ function ensureCss(): void {
  * every ordinary user message. That degradation is logged (never silent).
  * @param ctx - browser root context.
  */
-export function attachChatCards(ctx: Context): void {
+export function attachChatCards(ctx: Context): () => void {
   if (typeof ctx.slots.entries !== 'function') {
     console.warn('supermemory: conversation.chat.node entries() unavailable; hub/branch chat card not mounted')
-    return
+    return () => {}
   }
   ensureCss()
-  ctx.effect(() => ctx.slots.inject('conversation.chat.node', () => {
+  const dispose = ctx.slots.inject('conversation.chat.node', () => {
     const cells: CardCell[] = ['user', 'steering', 'turn-trigger', 'context']
     const disposers = cells.map((cell) => registerCell(ctx, cell))
     return () => {
-      for (const dispose of disposers) dispose()
+      for (const off of disposers) {
+        try { off() } catch { /* isolated disposer */ }
+      }
     }
-  }), 'supermemory: chat card')
+  })
+  return typeof dispose === 'function' ? dispose : () => {}
 }

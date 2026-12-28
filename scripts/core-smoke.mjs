@@ -1716,8 +1716,8 @@ ok('R58-1 发布策略：默认 source-only（无资产上传）+ --with-assets 
   assert.equal(probeSrc.includes('console.log(`OK'), true, 'R63-3: definitions still report OK lines')
   const pkg = JSON.parse(readFileSync('package.json', 'utf8'))
   const dshRange = String(pkg.engines?.dsh ?? '')
-  assert.ok(dshRange.includes('>=0.2') && /<0\.4/.test(dshRange),
-    'R63-3: engines.dsh covers the 0.2 fallback and the supported 0.3 include path: ' + dshRange)
+  assert.ok(dshRange.includes('>=0.2') && /<0\.5/.test(dshRange),
+    'R63-3: engines.dsh covers 0.2/0.3/0.4 with prerelease-safe upper bound: ' + dshRange)
   assert.equal(/exemption/i.test(dshRange), false, 'R63-3: the declared range needs no compatibility exemption')
   const syntax = spawnSync(process.execPath, ['--check', 'scripts/tool-schema-probe.mjs'], { encoding: 'utf8' })
   assert.equal(syntax.status, 0, 'R63-3: the probe passes a syntax check: ' + String(syntax.stderr ?? '').slice(0, 200))

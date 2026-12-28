@@ -102,3 +102,116 @@ export function takePendingPanelNav(): PanelNavTarget | undefined {
 export function clearPendingPanelNav(): void {
   pendingNav = undefined
 }
+
+/** Minimal panel API slice required by the global New-session action. */
+export interface LaunchNewHubSessionApi {
+  createHubSession(
+    cwd: string,
+    options?: Record<string, unknown>,
+    firstMessage?: string,
+  ): Promise<{ status: string; message: string; id?: string }>
+  /** Returns false when the shell cannot navigate (e.g. `uiWorkspace` unavailable). */
+  openSession?(sessionId: string): boolean | void
+  startSession?(): void
+}
+
+/**
+ * Create a new hub session and open its conversation tab directly (instead of
+ * jumping into the SuperMemory panel). Falls back to revealing the panel only
+ * when creation fails (so the actionable error receipt is visible) or when the
+ * shell does not expose `openSession` / `openSession` reports failure.
+ */
+export async function launchNewHubSession(input: {
+  api: LaunchNewHubSessionApi
+  workspace: string
+  workspaceId?: string
+  selectPanel?: () => boolean
+  onCreated?: (sessionId: string) => void
+}): Promise<{ opened: 'session' | 'panel' | 'fallback'; sessionId?: string }> {
+  const { api, workspace, workspaceId, selectPanel, onCreated } = input
+  const options = workspaceId ? { workspaceId } : {}
+  try {
+    const result = await api.createHubSession(workspace, options, '')
+    if (result && result.status === 'ok' && result.id) {
+      onCreated?.(result.id)
+      if (typeof api.openSession === 'function') {
+        let opened = false
+        try {
+          opened = api.openSession(result.id) !== false
+        } catch {
+          opened = false
+        }
+        if (opened) {
+          return { opened: 'session', sessionId: result.id }
+        }
+      }
+      publishHubReceipt({ id: result.id, message: result.message, kind: 'hub' })
+      if (typeof selectPanel === 'function' && selectPanel() === true) {
+        return { opened: 'panel', sessionId: result.id }
+      }
+      return { opened: 'fallback', sessionId: result.id }
+    }
+    publishHubReceipt({
+      id: '',
+      message: result?.message || '创建中枢会话失败',
+      kind: 'hub',
+    })
+    if (typeof selectPanel === 'function' && selectPanel() === true) {
+      return { opened: 'panel' }
+    }
+    api.startSession?.()
+    return { opened: 'fallback' }
+  } catch (error) {
+    publishHubReceipt({
+      id: '',
+      message: '创建中枢会话失败：' + String(error instanceof Error ? error.message : error),
+      kind: 'hub',
+    })
+    if (typeof selectPanel === 'function' && selectPanel() === true) {
+      return { opened: 'panel' }
+    }
+    api.startSession?.()
+    return { opened: 'fallback' }
+  }
+}
+
+/**
+ * Exact accessible names of the shell's GLOBAL New-session controls (sidebar
+ * collapsed icon button + sidebar new-session row), in zh and en plus common
+ * variants. Anchored on purpose so session titles containing 「新会话」
+ * (e.g. `10-SuperMemory · 新会话`), their `⋯` menus (`会话“10-SuperMemory · 新会话”的操作`),
+ * and conversation fork buttons (`在新对话中分支`) can NEVER match.
+ */
+const NEW_SESSION_CONTROL = /^(?:(?:新建|新的?)\s*会话|新建对话|新对话|new\s+(?:session|chat|conversation))$/i
+
+/** Trailing keyboard shortcut hint appended inside the sidebar New-session row (e.g. `新会话 Ctrl + N`, `New Session ⌘ N`). */
+const TRAILING_SHORTCUT = /(?:\s+(?:ctrl|cmd|command|meta|alt|option|shift|⌘|⌃|⌥|⇧)(?:\s*\+\s*|\s+)[a-z0-9]+)+$/i
+
+/**
+ * A workspace ROW's own action ("在“X”中新建会话" / "New session in X"): that
+ * control belongs to one workspace the overlay cannot see, so it keeps the
+ * shell's own behaviour — intercepting it here would create the session in the
+ * MAIN-VIEW workspace instead of the clicked one.
+ */
+const PER_WORKSPACE_ACTION = /^(?:在.*中\s*(?:新建|新的?)\s*(?:会话|对话)|new\s+(?:session|chat|conversation)\s+in\b)/i
+
+/** Normalize one candidate label (trim, collapse whitespace, strip shortcut badge). */
+export function normalizeNewSessionLabel(value: string): string {
+  const collapsed = value.replace(/\s+/g, ' ').trim()
+  if (!collapsed) return ''
+  return collapsed.replace(TRAILING_SHORTCUT, '').trim()
+}
+
+/** Whether a label explicitly refers to a per-workspace `+` New-session action. */
+export function isPerWorkspaceNewSessionAction(value: string): boolean {
+  const normalized = normalizeNewSessionLabel(value)
+  return Boolean(normalized) && PER_WORKSPACE_ACTION.test(normalized)
+}
+
+/** Whether an accessible name/value describes the shell's global New-session control. */
+export function isNewSessionControl(value: string): boolean {
+  const normalized = normalizeNewSessionLabel(value)
+  if (!normalized) return false
+  if (PER_WORKSPACE_ACTION.test(normalized)) return false
+  return NEW_SESSION_CONTROL.test(normalized)
+}

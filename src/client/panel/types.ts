@@ -302,6 +302,8 @@ export interface SessionOptions {
   agentPreset?: string
   model?: { provider: string; model: string; reasoningEffort?: string }
   permission?: string
+  /** DSH 0.4+: exact target Workspace for the new session (disambiguates shared main directories). */
+  workspaceId?: string
 }
 
 export interface HubState {
@@ -594,7 +596,7 @@ export interface PanelApi {
   sendSessionMessage(sessionId: string, text: string): Promise<MutationResult>
   suggestMemoryShape(text: string): Promise<MemoryShape>
   invalidateBadges(sessionId?: string): void
-  openSession(sessionId: string): void
+  openSession(sessionId: string): boolean
   /**
    * Unified native DSH conversation opener for branch sessions (shared by the
    * SuperMemory main panel's 「浏览完整内容」 and the right sidebar): opens the
@@ -611,7 +613,7 @@ export interface PanelApi {
 }
 
 export interface PanelPageProps {
-  useWorkspaces: <S>(selector: (state: { items: Array<{ id: string; path: string; title?: string }> }) => S) => S
+  useWorkspaces: <S>(selector: (state: { items: Array<{ workspaceId?: string; id?: string; path: string; title?: string; sessionIds?: readonly string[] }> }) => S) => S
   useSessions: <S>(selector: (state: { byId: Record<string, { id: string; retainedBy?: { mainView?: number } }> }) => S) => S
   t: TranslateFn
   api: PanelApi

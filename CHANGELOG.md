@@ -2,6 +2,47 @@
 
 本仓库采用[语义化版本](https://semver.org/lang/zh-CN/)。首个正式 Release 之前的所有开发轮次（R1–R31，2026-11-16 → 2026-11-23）合并计入 `v1.0.0`。
 
+## [1.10.0] - 2026-12-28
+
+发布轮（minor）：**DSH 0.4.0-alpha.1 / 0.4.0-rc.1 兼容适配**，同时修复会话永久删除时的句柄释放与运行态清理、插件禁用后的客户端 UI 残留、原生新会话的默认模型与标签页打开行为。**包名、15 个模型可见工具、`sm_cap_*` 命名、存储域 `supermemory` v2 与 domain version 均不变，无 schema 迁移、无数据迁移。** 上一发布 `v1.9.0`（commit `6f846ab`）保持不变。
+
+### DSH 0.4 兼容适配
+
+- **`engines.dsh` 扩展**：`>=0.2.0 <0.5.0-0`（支持 0.2.x / 0.3.x / 0.4.x，含 `0.4.0-alpha.1` / `0.4.0-rc.1`；上界 `-0` 排除 0.5.0 预发布），仍保留对 0.2/0.3 的兼容路径。
+- **分支 fork**（`src/dispatch.ts`）：DSH 0.4+ 改为 `parent.session.readonlyView().fork(childId, { at: openTurnStartSeq - 1, meta })` + `ctx.agents.createFromData()`（不再向 `ctx.agents.create()` 传已移除的 `seed` / `inheritedEventCount` / `isSeeded`）；空闲父分支（`openTurnStartSeq === null` 且已有已结束回合）以 `session.seq` 或 `persistedEventCount` 作为边界；`cut <= 0` 时跳过并告警，不调用负数 seq；`createFromData` 传 `mode: 'create'`（0.3 兼容，0.4 忽略）；0.2 宿主保留原持久化日志播种回退路径。
+- **Workspace 身份**（`src/workspace.ts`、`src/panel/sessions.ts`、`src/client/*`）：DSH 0.4 的多个 Workspace 可共享同一主目录，路径不再是唯一身份；分支归属按 `explicit workspaceId` → `resolveBySession(parentSessionId)` → `resolveByPath` 顺序判定，显式 ID 找不到或父工作区 attach 失败时不再回退到路径猜测；`unarchiveLegacyBranches` 扫描 `findByMainDirectory()` 的全部 Workspace；面板工作区选择/记忆持久化按 `workspaceId`（兼容旧 `id`/路径），`resolveWorkspaceSelection` / `resolveSelectedWorkspaceKey` / `recentWorkspaceOf` 镜像 DSH 0.4 `WorkspaceSnapshot`（无 `activeId`）。
+- **Web 管理台路由**（`src/webui.ts`）：DSH 0.4 `WebServer` 的 route 默认 `auth: 'required'`，插件自己的 `/supermemory?k=` / `x-sm-key` 门禁会被宿主提前拒绝；改为以 `auth: 'anonymous'` 注册，仍由插件自己的每启动令牌 gate 校验。
+- **结构化的宿主服务读取**（`src/services.ts`、`src/observe.ts`、`src/reconcile.ts`、`src/resume.ts`、`src/maintenance.ts`、`src/dispatch.ts`）：新增 `sessionPersistenceOf(ctx)` / `SessionPersistenceHandleLike` 结构读取，避免 DSH 0.4 类型基线中的 `SessionPersistence` / `workspaceRegistry` 声明与插件模块扩展冲突（TS2717）；移除 `workspaceRegistry` / `sessionPersistence` 的重复本地声明。
+- **类型基线**（`src/source.ts`、`tsconfig.json`）：`@deepseek-ai/dsh-llm` 的模块扩展改挂 `@deepseek-ai/dsh-llm/types`，tsconfig 增加对应 paths 映射，兼容 0.2.2 与 0.4 的 `MessageSourceMap` 位置。
+- **工具目录与能力档位**（`src/hub-policy.ts`、`src/capabilities.ts`）：`cordis_inspect` 取代 `cordis_inspect_list` / `cordis_inspect_query`；`workflow`、`ralph` 退役；`HUB_EXECUTION_TOOLS` 增加 `session_send_message`、`load_workspace_dependencies`；`minimal` / `read` / `read-write` 拒绝 `plugin_manager`，`read` 另拒 `session_send_message`、`load_workspace_dependencies`，`minimal` 补齐 `cordis_inspect` 与只读会话历史五工具；`inferHubToolSource` 仅把经核实的只读 `session_*` 会话历史族归入「会话历史（只读）」，写类 `session_send_message` 归宿主内置/未归属并标风险。
+
+### 会话生命周期与清理（DSH 0.4.0-rc.1）
+
+- **句柄追踪与释放**（新增 `src/owned-handles.ts`、`src/session-cleanup.ts`）：插件创建/恢复的中枢、话题集会话与面板聊天句柄统一登记，`workspace/session-stop` 先取消运行中 Agent 并 dispose，确保宿主可以获取持久化写锁完成永久删除；`agent/disposed` 安全移除已释放的句柄引用。
+- **永久删除级联清理**：监听 `workspace/session-deleted`（兼容 `{ sessionIds }` 与 `{ sessionId }` 载荷），清理 `hubs`、`sessionTitles`、`routing`、`hotcache`、`topicsets.members`、`dispatches`、`outbox`、`questions`、`signals` 与待修复标题标记；**保留** `memories`、`episodes`、`requirements`、能力与话题集定义等持久知识。删除中枢但分支仍存活时保留分支派发台账、解除 `hubSessionId` 关联；已解绑分支不再写入永不投递的 outbox，`releasableBranches` 不受孤儿 outbox 阻塞。
+- **失败/中断分支的部分成果**（`src/schema.ts`、`src/observe.ts`、`src/panel/sessions.ts`）：`dispatches.partialSummary`（optional）在分支失败或中断时持久化有界已完成输出，即使没有 outbox / episode 行，分支详情也能显示「已完成部分」；`getBranchDetail` 优先读取该字段并回退到原 outbox/episode 来源。
+- **跟进分支不级联删除**（`src/panel/sessions.ts`）：`followupTopicSet` 新建分支保持 `origin: 'side'`，但不再设置 `parentSession`，避免被 DSH 0.4 的 `collectDeletionSet` 随旧根会话永久删除；分支归属优先使用父会话所在 Workspace。
+
+### 客户端与默认模型
+
+- **插件启停联动**（新增 `src/client/plugin-state.ts`、`src/client/index.ts`、`src/panel/descriptors.ts`）：宿主新增轻量 `ping` 面板方法；浏览器端按宿主连通性（3s 活跃 / 5s 非活跃探测 + 传输失败快速重探）整体挂载/卸载所有客户端 UI 面（侧栏入口、面板、会话徽标、新会话拦截、聊天卡片、右侧栏标签与页头按钮）；禁用期间清零徽标缓存、隐藏各组件；重新启用后自动恢复；客户端 fiber 释放时卸载 remote 与全部 slot/service 句柄。
+- **全局「新建会话」**（`src/client/open-dispatch.ts`、`src/client/new-session.tsx`）：仅拦截全局新建会话控件（锚定可访问名并剥离快捷键提示，跳过工作区/会话列表与会话视图内部、各 Workspace 的「在…中新建会话」及聊天卡片）；创建中枢后直接 `openSession(id)` 打开新对话标签页，失败时回退到 SuperMemory 面板并展示回执；防重复点击并让新中枢徽标失效缓存。
+- **原生新会话的默认模型**（`src/model-resolve.ts`、`src/index.ts`、`src/panel/sessions.ts`）：`attachDefaultModelOnCreate` 监听 `agent/created`（`source: 'startup'`），对非分支/非 side 的顶层对话标签页应用 SuperMemory 工作区默认模型，已有 `model/selection` 记录或显式选择不同于宿主默认的模型保持不动；插件自己创建中的会话通过 `markPluginCreatedSession` 跳过，`ensureAgentModel` 新增 `force` 供新建会话显式落选择。
+- **新会话入口与 UI 细节**：`openSession` 现在返回布尔值，缺失 `uiWorkspace` 时返回 `false` 触发面板回退；面板工作区选择器回显精确 `workspaceId`；新会话/工作区持久化读写 `sm-panel-ws-id`（兼容旧 `sm-panel-ws`）；`src/client/chat-card.tsx`、`session-badge.tsx`、`right-sidebar.tsx` 在插件非活跃时返回空并取消无效请求。
+
+### 测试与文档
+
+- `scripts/mechanism-smoke.mjs`：新增 DSH 0.4.0-alpha.1 兼容回归（fork/`createFromData`/`auth: 'anonymous'`/Workspace 身份/工具目录）与 DSH 0.4.0-rc.1 审计修复回归（session-stop 释放句柄、session-deleted 清理并保留持久知识、解绑 outbox、部分成果保存、`followupTopicSet` 不级联、空闲/运行中父分支 fork）等。
+- `scripts/client-sim-smoke.mjs`：新增真实 DSH 0.4 宿主形态（`remote:supermemoryPanel`、无 `activeId` 的 `WorkspaceSnapshot`、共享目录 `workspaceId`）与客户端启停、新会话打开标签页、默认模型应用/保留、插件状态订阅等回归。
+- `scripts/core-smoke.mjs` / `scripts/webui-live-check.mjs`：同步 `engines.dsh` 与新的宿主形态断言。
+- 文档：README / INSTALL / `docs/architecture.md` / `docs/release.md` 同步 1.10.0、`engines.dsh >=0.2.0 <0.5.0-0` 与升级说明；`docs/release.md` 明确 0.4.x 包含在兼容口径内。
+
+### 发布方式
+
+- 单条发布提交 + 附注 tag `v1.10.0`；`pnpm git:sync` 双推（GitHub 首位 + Gitee）的 `main` 与 tag 一致。
+- GitHub：**source-only** Release（`assets` 为空，不上传自建 zip/tgz）。
+- npm：`npm stage publish --access public` 后由账号持有人以 2FA/OTP 执行 `npm stage approve <id>`；OTP 不落盘、不回显。
+
 ## [1.9.0] - 2026-12-16
 
 发布轮（minor）：DSH **0.3.0-rc.2** 适配收尾——上一轮 10 项审查问题全部修复，并在真实验证（插件重载 + 多次完整重启、能力档位限制、`installModelSelection`、restore 探针）中再发现并修复 2 个缺陷；新增 DSH 0.3.0-rc.2 类型基线（`tsconfig.dsh03.json` + `_dsh_src/` vendored 类型包）。**包名、15 个模型可见工具、`sm_cap_*` 命名、存储域 `supermemory` v2 与 domain version 均不变，无 schema 迁移、无数据迁移。** 上一发布 `v1.8.0`（commit `156c2db`）保持不变。

@@ -20,12 +20,21 @@ import { workspaceKeyOf, type Store } from './store.ts'
 export const LEGACY_BRANCH_UNARCHIVE_MARKER = 'legacy-branch-unarchive'
 export const LEGACY_BRANCH_UNARCHIVE_VERSION = 1
 
-/** Structural view of the workspace registry service (DSH 0.2 + 0.3). */
+/** Structural view of one workspace entity (DSH 0.2 / 0.3 / 0.4). */
+interface WorkspaceEntityLike {
+  attachSession(sessionId: string): Promise<void>
+  sessionIds?: readonly string[] | ReadonlySet<string>
+}
+
+/** Structural view of the workspace registry service (DSH 0.2 / 0.3 / 0.4). */
 interface WorkspaceRegistryLike {
-  resolveByPath(path: string): Promise<{
-    attachSession(sessionId: string): Promise<void>
-    sessionIds?: readonly string[] | ReadonlySet<string>
-  } | undefined>
+  resolveByPath(path: string): Promise<WorkspaceEntityLike | undefined>
+  /** DSH 0.4+: exact Workspace lookup by id (the only unambiguous identity when main directories are shared). */
+  get?(workspaceId: string): WorkspaceEntityLike | undefined
+  /** DSH 0.4+: resolves the exact workspace accounting `sessionId` (disambiguates shared main directories). */
+  resolveBySession?(sessionId: string): WorkspaceEntityLike | undefined
+  /** DSH 0.4+: every workspace whose default environment starts in `path`. */
+  findByMainDirectory?(path: string): Promise<readonly WorkspaceEntityLike[]>
   create(path: string, title?: string): Promise<{ attachSession(sessionId: string): Promise<void> }>
   archivedSessionIds?: readonly string[]
   unarchiveSession?(sessionId: string): Promise<void>
@@ -56,11 +65,37 @@ export async function attachBranchToWorkspace(
   branchSessionId: string,
   cwd: string,
   logger: { warn: (msg: string) => void; info: (msg: string) => void },
+  parentSessionId?: string,
+  workspaceId?: string,
 ): Promise<void> {
   const registry = registryOf(ctx)
   if (!registry) {
     logger.warn('supermemory: workspaceRegistry unavailable; branch stays ungrouped')
     return
+  }
+  // DSH 0.4+: several Workspaces may share one main directory, so a path is not
+  // an identity. When the caller knows the target Workspace (the panel carries
+  // the selected workspaceId), attach to that exact record and never guess.
+  const explicitId = String(workspaceId ?? '').trim()
+  if (explicitId && typeof registry.get === 'function') {
+    const target = registry.get(explicitId)
+    if (!target) throw new Error(`workspace ${explicitId} not found`)
+    await target.attachSession(branchSessionId)
+    return
+  }
+  // DSH 0.4+: multiple Workspaces may share one main directory; prefer the exact
+  // Workspace that accounts the parent/hub session before falling back to path lookup.
+  if (parentSessionId && typeof registry.resolveBySession === 'function') {
+    let parentWorkspace: WorkspaceEntityLike | undefined
+    try {
+      parentWorkspace = registry.resolveBySession(parentSessionId)
+    } catch { /* fall through to path resolution */ }
+    if (parentWorkspace) {
+      // Do not swallow an attach failure here: falling back to resolveByPath
+      // could silently file the branch under a different shared-directory Workspace.
+      await parentWorkspace.attachSession(branchSessionId)
+      return
+    }
   }
   let path: string
   try {
@@ -84,15 +119,21 @@ async function collectWorkspaceOwnedBranchIds(
   store: UnarchiveLegacyOptions['store'],
 ): Promise<Set<string>> {
   const owned = new Set<string>()
-  if (cwd && typeof registry.resolveByPath === 'function') {
+  if (cwd) {
     let resolvedPath = cwd
     try { resolvedPath = realpathSync(cwd) } catch { /* keep raw cwd */ }
     try {
-      const ws = await registry.resolveByPath(resolvedPath)
-      const sessionIds = ws?.sessionIds
-      if (sessionIds) {
-        for (const id of sessionIds) {
-          if (typeof id === 'string' && isPluginBranchId(id)) owned.add(id)
+      const workspaces = typeof registry.findByMainDirectory === 'function'
+        ? await registry.findByMainDirectory(resolvedPath)
+        : (typeof registry.resolveByPath === 'function'
+          ? [await registry.resolveByPath(resolvedPath)].filter((w): w is WorkspaceEntityLike => Boolean(w))
+          : [])
+      for (const ws of workspaces) {
+        const sessionIds = ws?.sessionIds
+        if (sessionIds) {
+          for (const id of sessionIds) {
+            if (typeof id === 'string' && isPluginBranchId(id)) owned.add(id)
+          }
         }
       }
     } catch { /* best-effort workspace lookup */ }

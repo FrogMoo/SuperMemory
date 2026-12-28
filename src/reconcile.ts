@@ -12,6 +12,7 @@
 import type { Context } from '@deepseek-ai/cordis'
 import type { SessionEventLike, UserMessageLike } from './events.ts'
 import { loadHostModule } from './host.ts'
+import { sessionPersistenceOf } from './services.ts'
 import type { Store } from './store.ts'
 import { branchHandles, compositionSetup, hubComposition, parseMemberModel } from './dispatch.ts'
 import { DEFAULT_CAPABILITY, resolveCapabilities } from './capabilities.ts'
@@ -42,12 +43,8 @@ export interface ReconcileDeps {
 }
 
 async function coldRead(ctx: Context, sessionId: string, afterSeq: number): Promise<SessionEventLike[]> {
-  const persistence = ctx.sessionPersistence as unknown as {
-    open(id: string, access: 'read'): Promise<{
-      read(offset?: number, length?: number): Promise<{ events: SessionEventLike[] }>
-      close(): Promise<void>
-    }>
-  }
+  const persistence = sessionPersistenceOf(ctx)
+  if (!persistence) throw new Error('sessionPersistence unavailable')
   const handle = await persistence.open(sessionId, 'read')
   try {
     const { events } = await handle.read(afterSeq + 1)
@@ -79,6 +76,11 @@ async function failureDelivery(
   reason: string,
 ): Promise<void> {
   const { ctx, store, logger } = deps
+  const hubSessionId = String(record.hubSessionId ?? '').trim()
+  if (!hubSessionId) {
+    logger.info('supermemory: failure delivery skipped for ' + dispatchId + ' — destination hub was deleted/detached')
+    return
+  }
   const deliveryId = 'dlv-' + dispatchId
   if (store.outbox.get(deliveryId)) return
   const questionBlock = renderQuestionsBlock(openQuestionsOfDispatch(store, dispatchId))

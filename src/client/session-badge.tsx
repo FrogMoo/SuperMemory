@@ -41,6 +41,7 @@ import {
   NEGATIVE_BADGE_TTL_MS, applyBadgeRead, isDurableBadge, nextRetryDelay,
   peekBadgeEntry, shouldRevalidate, subscribeBadge, takeBadgeDirty, writeBadgeEntry,
 } from './badge-cache.ts'
+import { isPluginActive, subscribePluginActive } from './plugin-state.ts'
 export { invalidateBadge } from './badge-cache.ts'
 
 /** Props of the sidebar branch badge (shell-provided sessionId + locale t). */
@@ -107,17 +108,21 @@ export function SupermemorySessionBadge(props: SupermemorySessionBadgeProps): Re
   // row switches session ids, so a reused row never inherits a retry budget).
   const retryRef = useRef<{ sessionId: string; failures: number }>({ sessionId, failures: 0 })
 
-  // Re-render when this row is invalidated (targeted or global). No state is
-  // cleared here: the cached badge keeps rendering.
+  // Re-render when this row is invalidated (targeted or global) OR when the host
+  // plugin toggles active/disabled. No badge state is cleared on invalidation.
   useEffect(() => {
-    const listener = (target?: string): void => {
+    const offBadge = subscribeBadge((target?: string): void => {
       if (!target || target === sessionId) bump()
-    }
-    return subscribeBadge(listener)
+    })
+    const offActive = subscribePluginActive((): void => { bump() })
+    return () => { offBadge(); offActive() }
   }, [sessionId, bump])
+
+  const active = isPluginActive()
 
   // Re-read / re-arm: runs on mount, on sessionId change, and on every bump.
   useEffect(() => {
+    if (!active) return
     let cancelled = false
     let timer: ReturnType<typeof setTimeout> | undefined
     const arm = (delay: number): void => {
@@ -170,7 +175,11 @@ export function SupermemorySessionBadge(props: SupermemorySessionBadgeProps): Re
       fail()
     }
     return () => { cancelled = true; if (timer !== undefined) clearTimeout(timer) }
-  }, [api, sessionId, bump])
+  }, [active, api, sessionId, bump])
+
+  // When the host plugin is disabled, hide the badge immediately even if the
+  // shell has not yet unmounted the slot row.
+  if (!active) return null
 
   // Derived during render: switching sessionId reads the NEW id's cache entry,
   // so a reused row cannot inherit the previous session's badge.

@@ -15,6 +15,7 @@
       "@deepseek-ai/cordis": ["./_dsh_src/deepseek-ai-cordis-4.1.0/package/lib/types/index.d.ts"],
       "@deepseek-ai/dsh-agent": ["./_dsh_src/deepseek-ai-dsh-agent-0.2.2-rc.3/package/lib/types/index.d.ts"],
       "@deepseek-ai/dsh-llm": ["./_dsh_src/deepseek-ai-dsh-llm-0.2.2-rc.3/package/lib/types/index.d.ts"],
+      "@deepseek-ai/dsh-llm/types": ["./_dsh_src/deepseek-ai-dsh-llm-0.2.2-rc.3/package/lib/types/types.d.ts"],
       "@deepseek-ai/dsh-storage-domain": ["./_dsh_src/deepseek-ai-dsh-storage-domain-0.2.2-rc.3/package/lib/types/index.d.ts"],
       "@deepseek-ai/dsh-tools": ["./_dsh_src/deepseek-ai-dsh-tools-0.2.2-rc.3/package/lib/types/index.d.ts"],
       "@deepseek-ai/dsh-user-questions": ["./_dsh_src/deepseek-ai-dsh-user-questions-0.2.2-rc.3/package/lib/types/index.d.ts"],

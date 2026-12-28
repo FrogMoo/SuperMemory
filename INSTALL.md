@@ -11,7 +11,7 @@
 
 | 项 | 要求 |
 |---|---|
-| DSH Desktop | `>=0.2.0 <0.4.0-0`（支持 0.2.x / 0.3.x；上界 `-0` 排除 0.4.0 的 alpha/rc；已初始化过 profile：至少完整打开过一次 DSH Desktop） |
+| DSH Desktop | `>=0.2.0 <0.5.0-0`（支持 0.2.x / 0.3.x / 0.4.x 含 0.4.0-alpha.1；上界 `-0` 排除 0.5.0 的 alpha/rc；已初始化过 profile：至少完整打开过一次 DSH Desktop） |
 | Node.js | 22+（DSH 自带运行时亦可）；源码开发跑 `pnpm smoke` / `smoke:webui` 时需同时在 `PATH` 中提供 `npm`（供 `npm pack --dry-run` 校验打包清单） |
 | pnpm | 随 Node 安装或独立安装（`npm i -g pnpm`） |
 | 网络 | 挂载步骤默认**不需要**外网（本地构建的发布包已内置生产依赖）；本地构建首次 `pnpm install` 需能访问 npm registry 或使用已有 pnpm 缓存 |
@@ -21,7 +21,7 @@
 打开「侧边栏 → 插件 → 安装插件」，在「包名或地址」填以下**之一**：
 
 0. **npm 包名（scoped 名自 1.4.0 起；npm 首发 1.4.1）**：`@frogmoo/dsh-supermemory`
-   （或带版本 `@frogmoo/dsh-supermemory@^1.9.0`，npm 当前最新发布）。这是**唯一**会让插件页出现
+   （或带版本 `@frogmoo/dsh-supermemory@^1.10.0`，npm 当前最新发布）。这是**唯一**会让插件页出现
    「版本 → 重新检查 / 可更新到 x」的来源：DSH 0.2.2 只对 registry 来源做版本检查，
    Git / 本地目录 / tgz 来源都没有检查更新入口。
    > ⚠️ **npm 包名 `@frogmoo/dsh-supermemory` 与 GitHub 仓库名 `FrogMoo/SuperMemory`
@@ -125,14 +125,25 @@ node scripts/install-into-dsh.mjs
 - **本地包安装**：拉取/下载新源码 → `pnpm install && pnpm build && pnpm package-release` → 解压新 zip 到**新目录** → 重跑 `node scripts/install-into-dsh.mjs`（脚本会把 profile 里的 link 指向新目录）→ 重启 DSH。旧目录确认无人引用后可删除。
 - Release 页面只提供源码归档，不提供可直接安装的新版本 zip/tgz。
 
-### 升级到 1.9.0 后要做什么（本轮发布）
+### 升级到 1.10.0 后要做什么（本轮发布）
+
+1. **安装来源**：优先在插件面板按包名 `@frogmoo/dsh-supermemory`（registry）安装或更新；也可用 Git 仓库地址安装 main，或本地 `pnpm build && pnpm package-release` 后用 `.tgz` 安装。
+2. **完全退出并重启 DSH Desktop**（客户端 bundle 只在启动时构建，必须重启）。
+3. **DSH 0.4 兼容**：`engines.dsh` 扩为 `>=0.2.0 <0.5.0-0`（支持 0.2.x / 0.3.x / 0.4.x，含 0.4.0-alpha.1 / 0.4.0-rc.1）；`fork` 在 0.4 走 `readonlyView().fork()` + `createFromData()`，0.2/0.3 保留原回退路径；Web 管理台路由在 0.4 宿主 `WebServer` 上以 `auth: 'anonymous'` 注册（仍由插件自己的 `?k=` 令牌门禁保护）。
+4. **共享目录工作区**：面板选择、会话创建、分支归属按 DSH 0.4 的 `workspaceId`（而非路径）区分同一主目录下的多个 Workspace；`resolveBySession` / `findByMainDirectory` 优先于路径猜测。
+5. **会话生命周期**：DSH 0.4.0-rc.1 永久删除会话时，`workspace/session-stop` 会先取消并释放插件持有的分支/中枢句柄，`workspace/session-deleted` 清理运行态关联行（中枢、会话标题、路由、热缓存、话题集成员、派发表、outbox、提问、信号与待补标题标记），**保留**持久记忆、episode、需求、能力与话题集定义；删除中枢但保留分支时保留分支台账并解除 `hubSessionId` 关联，不再写入永不投递的 pending outbox。
+6. **新会话与插件启停**：全局「新建会话」控件创建中枢后直接打开新对话标签页（不再跳入 SuperMemory 面板）；宿主禁用插件时所有客户端 UI 面（侧栏入口、徽标、主面板、新会话拦截、聊天卡片、右侧栏）自动卸载并隐藏，重新启用后自动挂载。
+7. **默认模型**：SuperMemory 设置里的工作区默认模型也会应用到 DSH 原生新建的顶层对话标签页（已有显式选择或不同于宿主默认的路由保持不动）。
+8. **凭据与数据类型**：包名、15 个模型可见工具、`sm_cap_*` 命名、存储域 `supermemory` v2 与 domain version 均不变；本版仅新增 optional 字段 `dispatches.partialSummary`（失败/中断分支的已完成部分摘要），**无 schema 迁移、无数据迁移**，旧记录照常读取。
+
+### 升级到 1.9.0 后要做什么（DSH 0.3 适配）
 
 1. **安装来源**：优先在插件面板按包名 `@frogmoo/dsh-supermemory`（registry）安装或更新；也可用 Git 仓库地址安装 main，或本地 `pnpm build && pnpm package-release` 后用 `.tgz` 安装。
 2. **完全退出并重启 DSH Desktop**（客户端 bundle 只在启动时构建，必须重启）。
 3. **DSH 0.3.0-rc.2 兼容修复**：`sm_cap_*` 能力执行面在 DSH 0.3.x 下按 `tools.include` 作用域注册（每个 Agent 只看到自己工作区的能力，中枢仍看不到 `sm_cap_*`）；`tools.restrict()` 的档位限制在 PTC 根下也能正确收紧（新增 `pwsh`、`document_*`、`str_replace_editor`、`team_task_*`、`goal` 等工具名）。
 4. **分支能力保留**：分支被重启恢复、面板冷会话恢复或按能力档位复用后，会重新施加它派发时记录的能力档位（只读分支不会在重启后变成不受限）；无记录档位的旧分支保持原行为。
 5. **预设与模型**：插件创建/恢复的会话会挂载默认预设并安装宿主模型选择监听（`installModelSelection`），未知/损坏的 `agentPreset` 在写入前校验并回退到默认预设；能力档位 `minimal` / `read-write` 同步适配 0.3 的工具名变化。
-6. **无数据迁移**：存储域仍是 `supermemory` v2（19 张表），schema 与 `engines.dsh` 行为不变（`>=0.2.0 <0.4.0-0`）。
+6. **无数据迁移**：存储域仍是 `supermemory` v2（19 张表），schema 保持兼容，`engines.dsh` 已扩展至 `>=0.2.0 <0.5.0-0`（支持 DSH 0.4.0-alpha.1）。
 
 ### 升级到 1.8.0 后要做什么（面板 UX / 分支详情 / DSH 0.3 能力）
 

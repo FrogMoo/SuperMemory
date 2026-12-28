@@ -100,5 +100,6 @@ export const PANEL_REMOTE = Object.freeze({
     method('acceptProposal', [param('cwd'), param('id')]),
     method('declineProposal', [param('cwd'), param('id')]),
     method('sessionBadge', [param('sessionId')]),
+    method('ping', []),
   ]),
 })

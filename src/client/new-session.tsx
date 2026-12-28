@@ -34,21 +34,19 @@
  * matches the pattern whenever the source session is named 「新会话」.
  * @module supermemory/client/new-session
  */
-import { useEffect, type ReactElement } from 'react'
-import { publishHubReceipt } from './open-dispatch.ts'
+import { useEffect, useRef, type ReactElement } from 'react'
+import { invalidateBadge } from './badge-cache.ts'
+import {
+  isNewSessionControl,
+  isPerWorkspaceNewSessionAction,
+  launchNewHubSession,
+  type LaunchNewHubSessionApi,
+} from './open-dispatch.ts'
+import { isPluginActive } from './plugin-state.ts'
+export { isNewSessionControl, launchNewHubSession } from './open-dispatch.ts'
 
 /** The slice of the panel api the entry needs (host `createHubSession`). */
-export interface NewSessionApi {
-  createHubSession(
-    cwd: string,
-    options?: Record<string, unknown>,
-    firstMessage?: string,
-  ): Promise<{ status: string; message: string; id?: string }>
-  /** Open a created session in the shell (fallback when the panel cannot open). */
-  openSession?(sessionId: string): void
-  /** Start the shell's own plain new session (last-resort fallback). */
-  startSession?(): void
-}
+export type NewSessionApi = LaunchNewHubSessionApi
 
 export interface NewSessionChoiceProps {
   /** Locale-bound translator injected by the shell slot owner (no text is rendered here). */
@@ -57,6 +55,8 @@ export interface NewSessionChoiceProps {
   api?: NewSessionApi
   /** Current workspace path (main-view session cwd, else the first workspace). */
   cwd?: () => string
+  /** DSH 0.4+: exact Workspace identity for the current workspace (disambiguates shared directories). */
+  workspaceId?: () => string
   /**
    * Open the SuperMemory panel in the shell's main column. Returns false when
    * the host layout service is unavailable, so the caller can fall back to
@@ -65,99 +65,65 @@ export interface NewSessionChoiceProps {
   selectPanel?: () => boolean
 }
 
-/**
- * The shell's New-session control, in the shipped zh and en dictionaries plus
- * the plausible variants (the sidebar uses 新建会话 / New session, a workspace
- * row uses 在“…”中新建会话).
- */
-const NEW_SESSION_CONTROL = /(新建|新的?)\s*会话|新建对话|新对话|new\s+(session|chat|conversation)/i
-
-/** Whether an accessible name/value describes the shell's New-session control. */
-function isNewSessionControl(value: string): boolean {
-  if (!value) return false
-  if (PER_WORKSPACE_ACTION.test(value.trim())) return false
-  return NEW_SESSION_CONTROL.test(value)
-}
-
-/**
- * A workspace ROW's own action ("在“X”中新建会话" / New session in "X"): that
- * control belongs to one workspace the overlay cannot see, so it keeps the
- * shell's own behaviour — intercepting it here would create the session in the
- * MAIN-VIEW workspace instead of the clicked one. Only the global 新建会话
- * control (sidebar header / new-session row / brand) is ours.
- */
-const PER_WORKSPACE_ACTION = /^在.*中\s*(新建|新的?)\s*(会话|对话)/
-
 /** The New-session entry: an interceptor that renders nothing. */
 export function NewSessionChoice(props: NewSessionChoiceProps): ReactElement | null {
   const api = props.api
   const cwd = props.cwd
+  const workspaceId = props.workspaceId
   const selectPanel = props.selectPanel
+  const creatingRef = useRef(false)
   // Capture-phase interception of the shell's New-session control. Capture runs
   // before any bubble handler, so a matched click never creates the shell's
-  // plain session behind the panel we are about to open.
+  // plain session alongside the hub session we create and open.
   useEffect(() => {
     if (typeof document === 'undefined') return
     const onCapture = (event: MouseEvent): void => {
+      if (!isPluginActive()) return
       const target = event.target
       if (!(target instanceof Element)) return
       // Our own panel must never re-trigger the entry: its 「＋ 新中枢会话」
       // button and every in-panel control already act locally.
       if (target.closest('[data-sm-panel]') !== null) return
-      // R43 ①: a SuperMemory chat card lives in the shell's CONVERSATION area,
-      // not inside the panel, so the guard above never covered it. Its head is
-      // a <button> whose accessible name is 「来自 <来源会话> 的执行请求 …」 —
-      // and a hub that still carries the neutral 「新会话」 name (or a task
-      // that merely mentions 新建会话) makes that name match the New-session
-      // pattern below, so collapsing/expanding the card CREATED a hub session
-      // and opened the panel: the user's 「点卡片跳到新建」. The card marks its
-      // own surface (data-supermemory-card); skipping it keeps the card's own
-      // click handling intact.
+      // R43 ①: skip SuperMemory chat cards in the conversation area.
       if (target.closest('[data-supermemory-card]') !== null) return
+      // Never hijack clicks inside the workspace/session list (session rows
+      // named 「… · 新会话」, their `⋯` action menus, or per-workspace `+`
+      // buttons) or inside the conversation view (e.g. 「在新对话中分支」).
+      if (target.closest('[data-slot="sidebar.workspaces"], [data-slot^="conversation."]') !== null) return
       const control = target.closest('button, [role="button"], a')
       if (control === null) return
-      const name = [
+      const candidates = [
         control.getAttribute('aria-label'),
         control.getAttribute('title'),
         control.textContent,
-      ].filter((value): value is string => typeof value === 'string').join(' ')
-      if (!isNewSessionControl(name)) return
+      ].filter((value): value is string => typeof value === 'string' && value.trim().length > 0)
+      if (candidates.length === 0) return
+      // If any explicit label identifies a per-workspace action, bail out even
+      // if visible textContent says 「新会话」.
+      if (candidates.some((value) => isPerWorkspaceNewSessionAction(value))) return
+      if (!candidates.some((value) => isNewSessionControl(value))) return
       // No api or no workspace: leave the click alone, the shell's own
       // new-session flow (with its workspace picker) is the honest fallback.
       if (typeof api?.createHubSession !== 'function') return
       const workspace = typeof cwd === 'function' ? String(cwd() ?? '') : ''
       if (!workspace) return
+      const targetWorkspaceId = typeof workspaceId === 'function' ? String(workspaceId() ?? '').trim() : ''
       event.preventDefault()
       event.stopPropagation()
-      // Open the panel FIRST so the receipt has somewhere to render; a false
-      // return (older shell without the layout service) is not fatal — the
-      // created session is opened directly below.
-      const panelOpened = typeof selectPanel === 'function' && selectPanel() === true
-      void api.createHubSession(workspace, {}, '')
-        .then((result) => {
-          if (result && result.status === 'ok' && result.id) {
-            publishHubReceipt({ id: result.id, message: result.message, kind: 'hub' })
-            if (!panelOpened) api.openSession?.(result.id)
-            return
-          }
-          publishHubReceipt({
-            id: '',
-            message: result?.message || '创建中枢会话失败',
-            kind: 'hub',
-          })
-          if (!panelOpened) api.startSession?.()
-        })
-        .catch((error) => {
-          publishHubReceipt({
-            id: '',
-            message: '创建中枢会话失败：' + String(error instanceof Error ? error.message : error),
-            kind: 'hub',
-          })
-          if (!panelOpened) api.startSession?.()
-        })
+      if (creatingRef.current) return
+      creatingRef.current = true
+      void launchNewHubSession({
+        api,
+        workspace,
+        ...(targetWorkspaceId ? { workspaceId: targetWorkspaceId } : {}),
+        selectPanel,
+        onCreated: (id) => { invalidateBadge(id) },
+      }).finally(() => {
+        creatingRef.current = false
+      })
     }
     document.addEventListener('click', onCapture, true)
     return () => document.removeEventListener('click', onCapture, true)
-  }, [api, cwd, selectPanel])
+  }, [api, cwd, workspaceId, selectPanel])
   return null
 }

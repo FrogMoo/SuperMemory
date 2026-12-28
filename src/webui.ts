@@ -175,7 +175,10 @@ export function attachWebui(ctx: Context, store: Store | undefined, config: Webu
     carrier = {
       kind: 'host-webServer',
       port: () => webServer.port,
-      register: (handler) => webServer.register({ kind: 'prefix', path: PREFIX, handler }),
+      // SuperMemory enforces its own per-start ?k= / x-sm-key gate; DSH 0.4+
+      // defaults WebRoute.auth to 'required', which would reject system-browser
+      // opens of /supermemory?k=... before the plugin router runs.
+      register: (handler) => webServer.register({ kind: 'prefix', path: PREFIX, auth: 'anonymous', handler }),
     }
   } else {
     const server = createServer((req, res) => { void router(req, res).catch(() => {}) })

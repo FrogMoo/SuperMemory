@@ -8,7 +8,7 @@ import type { UserMessage, createUserMessage as CreateUserMessage } from '@deeps
 import { capabilityRows, isShellUnit } from '../capability.ts'
 import { resolveCapabilities } from '../capabilities.ts'
 import { branchCapabilityProfile, latestBranchMeta } from '../branch-meta.ts'
-import { branchHandles, compositionSetup, parseMemberModel } from '../dispatch.ts'
+import { branchHandles, compositionSetup, createAgentWithSideOrigin, parseMemberModel } from '../dispatch.ts'
 import { loadHostModule } from '../host.ts'
 import {
   BRANCH_CARD_EXCERPT_CHARS,
@@ -34,6 +34,7 @@ import type { ModelSelection } from '../model.ts'
 import {
   agentCwdOf,
   ensureAgentModel,
+  markPluginCreatedSession,
   noModelMessage,
   resolveModelForSession,
   type EnsureAgentModelResult,
@@ -63,6 +64,7 @@ import {
   updateTopicSetSummary as updateTopicSetSummaryStore,
 } from '../topicsets.ts'
 import { attachBranchToWorkspace } from '../workspace.ts'
+import { trackOwnedHandle } from '../owned-handles.ts'
 import {
   panelTitleLogger,
   type BranchDetailView,
@@ -104,8 +106,6 @@ interface SessionHandle {
   agent: { followup(message: UserMessage): unknown }
   dispose?: () => void
 }
-
-const resumedChatHandles = new Map<string, { agent: { followup(message: UserMessage): unknown } }>()
 
 let createMessage: typeof CreateUserMessage | undefined
 async function messageFactory(): Promise<typeof CreateUserMessage> {
@@ -989,7 +989,7 @@ export function getBranchDetail(deps: PanelServiceDeps, cwd: string, branchSessi
     const cutOff = isCutOffDispatch(failRow)
     const retryable = typeof failRow.errorRetryable === 'boolean' ? failRow.errorRetryable : cutOff
     const needsModelChange = deterministic
-    let partial = partialFromOutbox(deps.store, failDispatchId)
+    let partial = String(failRow.partialSummary ?? '').trim() || partialFromOutbox(deps.store, failDispatchId)
     if (!partial) {
       let bestEnd = -1
       for (const [, ep] of deps.store.episodes.entries()) {
@@ -1305,7 +1305,7 @@ export async function sendSessionMessage(deps: PanelServiceDeps, sessionId: stri
           resumedCapability ? resolveCapabilities(resumedCapability) : undefined,
         ),
       })
-      resumedChatHandles.set(id, handle)
+      trackOwnedHandle(id, handle)
       agent = handle.agent
       resumed = true
     } catch (error) {
@@ -1484,6 +1484,7 @@ async function createSessionWithOptions(
     if (options.model.reasoningEffort) agentOptions.reasoningEffort = options.model.reasoningEffort
   }
   let handle: SessionHandle
+  const unmarkCreated = markPluginCreatedSession(sessionId)
   try {
     handle = await ctx.agents.create({
       sessionId: sessionId as never,
@@ -1497,6 +1498,8 @@ async function createSessionWithOptions(
     }) as unknown as SessionHandle
   } catch (error) {
     return { error: `创建会话失败：${String(error).slice(0, 200)}` }
+  } finally {
+    unmarkCreated()
   }
   applyPermission(ctx, sessionId, options.permission)
   return { sessionId, handle }
@@ -1512,7 +1515,12 @@ function guardCreatedModel(
 ): EnsureAgentModelResult {
   const result = ensureAgentModel(
     { ctx: deps.ctx, store: deps.store },
-    { agent: handle?.agent, kind, workspaceKey, ...(selection ? { explicit: selection } : {}) },
+    {
+      agent: handle?.agent,
+      kind,
+      workspaceKey,
+      ...(selection ? { explicit: selection, force: true } : {}),
+    },
   )
   if (!result.ok) {
     console.warn('supermemory: ' + sessionId + ' has no usable model: ' + String(result.message))
@@ -1564,6 +1572,7 @@ export async function createTopicSetSession(
   const created = await createSessionWithOptions(ctx, cwd, { ...options, model: resolved.selection })
   if ('error' in created) return { status: 'error', message: created.error }
   const sessionId = created.sessionId
+  trackOwnedHandle(sessionId, created.handle)
   const guarded = guardCreatedModel(deps, created.sessionId, created.handle, 'hub', workspaceKey, resolved.selection)
   try {
     const named = await ensureMemberTitle(deps.store, ids[0], { sessionId, kind: 'root' }, titles.join('、'), '')
@@ -1586,7 +1595,7 @@ export async function createTopicSetSession(
       source: 'topicset-root',
     })
     try {
-      await attachBranchToWorkspace(ctx, sessionId, cwd, { warn: () => {}, info: () => {} })
+      await attachBranchToWorkspace(ctx, sessionId, cwd, { warn: () => {}, info: () => {} }, undefined, options.workspaceId)
     } catch { /* workspace attach is best-effort */ }
     if (!guarded.ok) {
       return {
@@ -1619,6 +1628,7 @@ export async function createHubSession(
   if (!resolved.selection) return { status: 'error', message: noModelMessage('hub', '创建中枢会话') }
   const created = await createSessionWithOptions(deps.ctx, cwd, { ...options, model: resolved.selection })
   if ('error' in created) return { status: 'error', message: created.error }
+  trackOwnedHandle(created.sessionId, created.handle)
   const guarded = guardCreatedModel(deps, created.sessionId, created.handle, 'hub', workspaceKey, resolved.selection)
   let title = ''
   if (deps.ctx) {
@@ -1630,7 +1640,7 @@ export async function createHubSession(
       source: 'panel',
     })
     try {
-      await attachBranchToWorkspace(deps.ctx, created.sessionId, cwd, { warn: () => {}, info: () => {} })
+      await attachBranchToWorkspace(deps.ctx, created.sessionId, cwd, { warn: () => {}, info: () => {} }, undefined, options.workspaceId)
     } catch { /* workspace attach is best-effort */ }
     title = result.title
   }
@@ -1703,17 +1713,27 @@ export async function followupTopicSet(
     if (!route.selection) return { status: 'error', message: noModelMessage('branch', '创建分支会话') }
     sessionId = newId('branch')
     const defaultPreset = await validatedAgentPresetId(ctx, undefined)
+    const ownerSessionId = topicSet.members.find((member) => member.kind === 'root')?.sessionId
+      ?? topicSet.members[0]?.sessionId
     try {
-      const handle = await ctx.agents.create({
+      // Keep `origin: 'side'` so branches stay out of the native left sidebar
+      // (§1.5), but NEVER set `parentSession` on a fresh root branch: DSH 0.4
+      // cascades deletion from `parentSession` into `origin: 'side'` children.
+      // Workspace ownership is passed directly to `attachBranchToWorkspace`.
+      const handle = await createAgentWithSideOrigin(ctx, {
         sessionId: sessionId as never,
-        meta: { cwd, ...(defaultPreset ? { agentPreset: defaultPreset } : {}) },
+        meta: {
+          cwd,
+          origin: 'side' as const,
+          ...(defaultPreset ? { agentPreset: defaultPreset } : {}),
+        } as never,
         setup: compositionSetup(
           ctx,
           defaultPreset ? { presetId: defaultPreset } : {},
           { warn: (msg) => console.warn(msg) },
         ),
         agentOptions: { ...route.selection } as never,
-      })
+      }, { warn: (msg) => console.warn(msg) }, 'branch')
       branchHandles.set(sessionId, { agent: handle.agent, dispose: () => handle.dispose() })
     } catch (error) {
       return { status: 'error', message: `创建分支失败：${String(error).slice(0, 200)}` }
@@ -1726,7 +1746,9 @@ export async function followupTopicSet(
       source: 'panel',
     })
     try {
-      await attachBranchToWorkspace(ctx, sessionId, cwd, { warn: () => {}, info: () => {} })
+      // A fresh panel branch belongs to the Workspace that already accounts the
+      // topic set's hub/root session; prefer that exact membership over a path guess.
+      await attachBranchToWorkspace(ctx, sessionId, cwd, { warn: () => {}, info: () => {} }, ownerSessionId)
     } catch { /* best-effort */ }
   }
   try {

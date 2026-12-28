@@ -235,6 +235,11 @@ export class SupermemoryPanelService {
     return sessionPanel.sessionBadge(this.deps, sessionId)
   }
 
+  /** Lightweight host-liveness probe for the browser client half. */
+  ping(): { enabled: true } {
+    return { enabled: true }
+  }
+
   // ---- Memories & collections ----
   listMemories(cwd: string, query?: string, limit?: number): MemoryView[] {
     return memoryPanel.listMemories(this.deps, cwd, query, limit)

@@ -372,4 +372,26 @@ route.driftThreshold= 0.2               # 只被 legacy 读取，单位=归一�
 
 - 单条发布提交 + 附注 tag `v1.9.0`；`pnpm git:sync` 双推（GitHub + Gitee）；GitHub source-only Release（`assets` 为空）；npm：`npm stage publish` / 用户 OTP + `npm stage approve`（OTP 不落盘）——最终 SHA / stage id / 审批状态以本轮发布汇报为准。
 
+---
 
+## 77. v1.10.0 发布轮：DSH 0.4.0-alpha.1 / 0.4.0-rc.1 兼容适配（2026-12-28）
+
+> 结论先行：DSH 0.4 双基线（alpha.1 / rc.1）兼容适配、会话永久删除生命周期清理、插件启停客户端联动、原生新会话默认模型全部落地；`lib/` 重建为 14 个 Host chunk + `lib/client.js`，全量闸门 exit 0；随 `v1.10.0` 单条发布提交入库。
+
+### 77.1 改动
+
+- 宿主 0.4 兼容：`engines.dsh >=0.2.0 <0.5.0-0`；fork 走 `readonlyView().fork()` + `createFromData()`（0.2/0.3 保留回退）；`WebServer` 路由 `auth: 'anonymous'` + 插件自身 `?k=` 令牌门禁；`sessionPersistenceOf` 结构化读取，移除与宿主 0.4 类型基线冲突的模块声明；`@deepseek-ai/dsh-llm/types` paths；工具目录更新（`cordis_inspect`、`session_send_message`、`load_workspace_dependencies`、`plugin_manager` 档位）。
+- 工作区身份：共享主目录的多个 Workspace 按 `workspaceId` 区分；分支归属 `explicit workspaceId > resolveBySession(parent) > resolveByPath`；面板/新会话入口/右侧栏镜像 0.4 `WorkspaceSnapshot` 与 `recentWorkspace`。
+- 生命周期：新增 `src/owned-handles.ts`、`src/session-cleanup.ts`（`workspace/session-stop` 取消并释放句柄、`workspace/session-deleted` 清理运行态并保留持久知识、删除中枢保活分支台账）；`dispatches.partialSummary`（optional）保存失败/中断分支的已完成部分；`followupTopicSet` 不再设 `parentSession` 防级联删除；解绑分支不产生永久 pending outbox。
+- 客户端：新增 `src/client/plugin-state.ts`；宿主 `ping` 探测驱动所有 UI 面动态启停；全局新建会话直接打开标签页并支持回退；原生新会话默认模型接 `agent/created` 与 `markPluginCreatedSession`。
+- 测试：`mechanism-smoke` 新增 DSH 0.4 alpha.1/rc.1 系列回归；`client-sim-smoke` 新增真实 0.4 宿主形态、启停、新会话、默认模型回归；`core-smoke` / `webui-live-check` 同步。
+- 文档：`package.json` 1.10.0，CHANGELOG `[1.10.0]`，README / INSTALL / `docs/architecture.md` / `docs/release.md` 同步；`docs/supermemory-promo.html` 是本地演示页（未跟踪、仍标 v1.9.0），不纳入本次源码发布。
+
+### 77.2 闸门（2026-12-28 实测）
+
+- `pnpm typecheck` exit 0；`pnpm typecheck:03` exit 0；`pnpm build` exit 0（14 Host chunk + `lib/client.js`，wrap 362,331 bytes）；`pnpm smoke` exit 0（17 套串行）；`pnpm smoke:badge` exit 0（7 组）。
+- `npm pack --dry-run --json` 在发布前校验（结果以本轮发布汇报为准）。
+
+### 77.3 发布链
+
+- 单条发布提交 + 附注 tag `v1.10.0`；`pnpm git:sync` 双推（GitHub 首位 + Gitee）；GitHub source-only Release（`assets` 为空）；npm 走 `npm stage publish --access public`，审批由账号持有人以 2FA/OTP 完成（OTP 不落盘）。最终 SHA / stage id / 审批状态以本轮发布汇报为准。

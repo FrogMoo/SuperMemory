@@ -59,7 +59,7 @@ GitHub 对每个已发布 Release 自动提供两个源码归档（由 tag 指�
   `tsconfig.dsh03.json`，路径映射到 `_dsh_src` 里 vendored 的 DSH 0.3.0-rc.2
   （含 cordis 4.2.0）`.d.ts` 类型基线，确保源码对 0.3 真实类型通过。两份基线都参与的闸门：
   `pnpm typecheck && pnpm typecheck:03 && pnpm build && pnpm smoke && pnpm smoke:badge`。
-  `engines.dsh` 声明 `>=0.2.0 <0.4.0-0`（上界 `-0` 排除 0.4.0 alpha/rc），发布时不为
+  `engines.dsh` 声明 `>=0.2.0 <0.5.0-0`（支持 0.2.x / 0.3.x / 0.4.x；上界 `-0` 排除 0.5.0 alpha/rc），发布时不为
   任何运行版本申请兼容豁免。
 
 5. 确认 v1.3.5 及以前的 tag / Release / 资产没有被改动。

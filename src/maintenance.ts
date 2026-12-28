@@ -26,7 +26,7 @@ import {
 import { createMemoryVersioned } from './memory-versions.ts'
 // R30/D3: the drift-suspension threshold is shared with the routing layer.
 import { STICKY_DRIFT_SUSPEND_TURNS } from './topicsets.ts'
-import { liveSessionOf } from './services.ts'
+import { liveSessionOf, sessionPersistenceOf, type SessionPersistenceHandleLike } from './services.ts'
 
 
 export interface MaintenanceConfig {
@@ -223,9 +223,11 @@ export function attachMaintenance(
 
   /** Cold-read one session's durable log through the persistence seam. */
   async function coldRead(sessionId: string, afterSeq: number, untilSeq: number): Promise<ColdResult | undefined> {
-    let handle: Awaited<ReturnType<typeof ctx.sessionPersistence.open>> | undefined
+    const persistence = sessionPersistenceOf(ctx)
+    if (!persistence) return undefined
+    let handle: SessionPersistenceHandleLike | undefined
     try {
-      handle = await ctx.sessionPersistence.open(sessionId, 'read')
+      handle = await persistence.open(sessionId, 'read')
       const { events } = await handle.read(afterSeq + 1)
       const users: BufferedUser[] = []
       const turnEndSeqs: number[] = []
@@ -408,8 +410,10 @@ async function countSequenceSignal(
   const args: Array<Record<string, unknown>> = []
   const successes: boolean[] = []
   const callIndex = new Map<string, number>()
+  const persistence = sessionPersistenceOf(ctx)
+  if (!persistence) return
   try {
-    const handle = await ctx.sessionPersistence.open(sessionId, 'read')
+    const handle = await persistence.open(sessionId, 'read')
     try {
       const { events } = await handle.read(afterSeq + 1)
       for (const event of events) {

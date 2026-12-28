@@ -19,9 +19,12 @@ import { SupermemoryPanelPage } from './panel-page.tsx'
 import type { BranchDetailView, HubBranchView, HubPolicyView, HubSessionView, MemoryCollectionView, MemoryDetailView, MemoryShape, MemoryView, ModelDefaultsView, ModelReasoningView, MutationResult, PanelApi, RunningBranchesSnapshot, SessionBadge, SessionChatView, SkillView, TopicSetView } from './panel-page.tsx'
 import { NewSessionChoice } from './new-session.tsx'
 import { SupermemorySessionBadge, invalidateBadge } from './session-badge.tsx'
+import { resetBadgeCache } from './badge-cache.ts'
+import { setPluginActive } from './plugin-state.ts'
 import { attachChatCards } from './chat-card.tsx'
 import { attachRightSidebar, nativeSidebarChatAddress } from './right-sidebar.tsx'
 import { clearPendingPanelNav, publishPanelNav, type PanelNavTarget } from './open-dispatch.ts'
+import { recentWorkspaceOf, workspaceIdentityOf, type WorkspaceSnapshotItem } from './panel/row-helpers.ts'
 
 export const name = 'dsh-supermemory-client'
 
@@ -40,6 +43,18 @@ function unwrap<T>(result: RemoteResult<T>): T {
   throw new Error(failure?.message ?? 'remote call failed')
 }
 
+type RemoteNamespace = Record<string, ((...args: unknown[]) => Promise<RemoteResult<unknown>>)>
+
+function readPanelNamespace(ctx: Context): RemoteNamespace | undefined {
+  try {
+    // Cordis 4.2.2+ normalizes associated service names to `:` (`remote:supermemoryPanel`);
+    // fall back to the legacy `.` spelling for older Cordis hosts and test mocks.
+    return (ctx.get('remote:supermemoryPanel') ?? ctx.get('remote.supermemoryPanel')) as RemoteNamespace | undefined
+  } catch {
+    return undefined
+  }
+}
+
 /**
  * Build the panel API the components use: every host-panel call goes through
  * the mounted remote namespace; navigation goes through uiWorkspace.
@@ -47,18 +62,22 @@ function unwrap<T>(result: RemoteResult<T>): T {
 function buildApi(
   ctx: Context,
   openNativeBranch: (branchSessionId: string) => void,
+  onTransportFailure?: () => void,
 ): PanelApi | undefined {
-  let namespace: Record<string, ((...args: unknown[]) => Promise<RemoteResult<unknown>>)> | undefined
-  try {
-    namespace = ctx.get('remote.supermemoryPanel') as typeof namespace
-  } catch {
-    namespace = undefined
-  }
-  if (!namespace) return undefined
+  const initialNamespace = readPanelNamespace(ctx)
+  if (!initialNamespace) return undefined
   const call = async <T>(method: string, ...args: unknown[]): Promise<T> => {
-    const fn = namespace![method]
+    const namespace = readPanelNamespace(ctx) ?? initialNamespace
+    const fn = namespace[method]
     if (typeof fn !== 'function') throw new Error(`supermemoryPanel.${method} unavailable`)
-    return unwrap(await fn(...args) as RemoteResult<T>)
+    try {
+      const result = await fn(...args) as RemoteResult<T>
+      if (!result || result.ok !== true) onTransportFailure?.()
+      return unwrap(result)
+    } catch (error) {
+      onTransportFailure?.()
+      throw error
+    }
   }
   return {
     loadHub: (cwd, sessionId) => call('hubState', cwd, sessionId),
@@ -123,8 +142,18 @@ function buildApi(
     listPermissions: () => call('listPermissions'),
     sessionBadge: (sessionId) => call<SessionBadge>('sessionBadge', sessionId),
     // The shell owns both navigations; a missing service must not throw inside
-    // a click handler (ctx.get is typed as possibly-undefined).
-    openSession: (sessionId) => { ctx.get('uiWorkspace')?.openSession(sessionId as never) },
+    // a click handler (ctx.get is typed as possibly-undefined), and returns
+    // false so callers like `launchNewHubSession` can fall back cleanly.
+    openSession: (sessionId) => {
+      try {
+        const ui = ctx.get('uiWorkspace')
+        if (typeof ui?.openSession !== 'function') return false
+        ui.openSession(sessionId as never)
+        return true
+      } catch {
+        return false
+      }
+    },
     openNativeBranch,
     startSession: () => { ctx.get('uiWorkspace')?.startSession() },
     loadTopicSets: (cwd) => call('listTopicSets', cwd) as Promise<TopicSetView[]>,
@@ -136,49 +165,101 @@ function buildApi(
  *
  * The MAIN-VIEW session's own cwd wins: with more than one workspace open,
  * `workspaces.items[0].path` points the session (and every later write) at the
- * wrong project. Both services are optional seams: an older shell simply
- * yields '' and the New-session entry then leaves the click to the shell
- * instead of creating a session in an unknown workspace.
+ * wrong project. When no main-view session is active (e.g. welcome view or
+ * panel visible), we mirror DSH 0.4's `recentWorkspace` (most recently updated
+ * session / workspace) and the panel's remembered workspace selection instead
+ * of reading non-existent snapshot fields.
  */
-function resolveCwd(ctx: Context, targetSessionId?: string): string {
+function resolveWorkspaceTarget(ctx: Context, targetSessionId?: string): { cwd: string; workspaceId: string } {
+  let cwd = ''
+  let sessionId = targetSessionId || ''
+  const panelVisible = !targetSessionId
+    && typeof document !== 'undefined'
+    && typeof document.querySelector === 'function'
+    && document.querySelector('[data-sm-panel]') !== null
+  let sessionsById: Record<string, { id?: unknown; retainedBy?: { mainView?: number }; cwd?: unknown; header?: { cwd?: unknown }; updatedAt?: unknown }> = {}
   try {
     const sessions = ctx.get('sessions') as
-      | { list?: { getSnapshot?: () => { byId?: Record<string, { retainedBy?: { mainView?: number }; cwd?: unknown; header?: { cwd?: unknown } }> } } }
+      | { list?: { getSnapshot?: () => { byId?: typeof sessionsById } } }
       | undefined
-    const byId = sessions?.list?.getSnapshot?.()?.byId ?? {}
-    if (targetSessionId) {
-      const direct = byId[targetSessionId]
-      const directCwd = direct?.cwd ?? direct?.header?.cwd
-      if (typeof directCwd === 'string' && directCwd) return directCwd
-    }
-    for (const session of Object.values(byId)) {
-      if ((session?.retainedBy?.mainView ?? 0) <= 0) continue
-      const cwd = session.cwd ?? session.header?.cwd
-      if (typeof cwd === 'string' && cwd) return cwd
+    sessionsById = sessions?.list?.getSnapshot?.()?.byId ?? {}
+    if (!panelVisible) {
+      if (targetSessionId) {
+        const direct = sessionsById[targetSessionId]
+        const directCwd = direct?.cwd ?? direct?.header?.cwd
+        if (typeof directCwd === 'string' && directCwd) cwd = directCwd
+      }
+      if (!cwd) {
+        for (const [id, session] of Object.entries(sessionsById)) {
+          if ((session?.retainedBy?.mainView ?? 0) <= 0) continue
+          if (!sessionId) sessionId = String(session.id ?? id)
+          const found = session.cwd ?? session.header?.cwd
+          if (typeof found === 'string' && found) {
+            cwd = found
+            break
+          }
+        }
+      }
     }
   } catch {
     // The service is absent on older shells; fall through to the workspace list.
   }
   try {
     const workspaces = ctx.get('workspaces') as
-      | { list?: { getSnapshot?: () => { items?: Array<{ path?: unknown; sessionIds?: readonly string[] }> } } }
+      | { list?: { getSnapshot?: () => { items?: readonly WorkspaceSnapshotItem[] } } }
       | undefined
-    const items = workspaces?.list?.getSnapshot?.()?.items ?? []
-    if (targetSessionId) {
-      const matched = items.find((item) => Array.isArray(item?.sessionIds) && item.sessionIds.includes(targetSessionId))
-      if (typeof matched?.path === 'string' && matched.path) return matched.path
+    const snap = workspaces?.list?.getSnapshot?.()
+    const items = snap?.items ?? []
+    if (sessionId) {
+      const matched = items.find((item) => Array.isArray(item?.sessionIds) && item.sessionIds.includes(sessionId))
+      if (matched) {
+        return {
+          cwd: cwd || (typeof matched.path === 'string' ? matched.path : ''),
+          workspaceId: workspaceIdentityOf(matched),
+        }
+      }
       // Do not guess another workspace's path when multiple workspaces are open
       // and the target session's workspace could not be identified.
-      if (items.length === 1 && typeof items[0]?.path === 'string' && items[0].path) return items[0].path
-      return ''
+      if (items.length === 1 && typeof items[0]?.path === 'string' && items[0].path) {
+        return { cwd: cwd || items[0].path, workspaceId: workspaceIdentityOf(items[0]) }
+      }
+      return { cwd, workspaceId: '' }
     }
+    const readRemembered = (): { cwd: string; workspaceId: string } | undefined => {
+      try {
+        if (typeof localStorage === 'undefined') return undefined
+        const rememberedId = (localStorage.getItem('sm-panel-ws-id') || '').trim()
+        const rememberedPath = (localStorage.getItem('sm-panel-ws') || '').trim()
+        const remembered = (rememberedId ? items.find((item) => workspaceIdentityOf(item) === rememberedId) : undefined)
+          ?? (rememberedPath ? items.find((item) => item.path === rememberedPath) : undefined)
+        if (remembered && typeof remembered.path === 'string' && remembered.path) {
+          return { cwd: remembered.path, workspaceId: workspaceIdentityOf(remembered) }
+        }
+      } catch { /* private mode / non-browser */ }
+      return undefined
+    }
+    if (panelVisible) {
+      const remembered = readRemembered()
+      if (remembered) return remembered
+    }
+    // No main-view session (e.g. welcome view): mirror DSH 0.4's
+    // `recentWorkspace(items, sessions.byId)`, then fall back to the panel's
+    // remembered workspace selection before `items[0]`.
+    const recent = recentWorkspaceOf(items, sessionsById)
+    if (recent) return { cwd: recent.path, workspaceId: recent.workspaceId }
+    const remembered = readRemembered()
+    if (remembered) return remembered
     for (const item of items) {
-      if (typeof item?.path === 'string' && item.path) return item.path
+      if (typeof item?.path === 'string' && item.path) return { cwd: item.path, workspaceId: workspaceIdentityOf(item) }
     }
   } catch {
     // The service is absent on older shells; '' makes the entry defer to the shell.
   }
-  return ''
+  return { cwd, workspaceId: '' }
+}
+
+function resolveCwd(ctx: Context, targetSessionId?: string): string {
+  return resolveWorkspaceTarget(ctx, targetSessionId).cwd
 }
 
 /**
@@ -225,27 +306,43 @@ function selectSuperPanel(ctx: Context, injectedLayout?: LayoutLike, targetTab?:
   }
 }
 
+function disposeHandle(handle: unknown): void {
+  if (typeof handle === 'function') {
+    try { void Promise.resolve((handle as () => unknown)()).catch(() => {}) } catch { /* isolated disposer */ }
+  } else if (handle && typeof (handle as { dispose?: () => unknown }).dispose === 'function') {
+    try { void Promise.resolve((handle as { dispose: () => unknown }).dispose()).catch(() => {}) } catch { /* isolated disposer */ }
+  }
+}
+
+const ACTIVE_PROBE_MS = 3000
+const INACTIVE_PROBE_MS = 5000
+const CONFIRM_FAILURE_MS = 500
+const FAST_PROBE_MS = 200
+const FAILURE_THRESHOLD = 2
+
 /**
  * Register the SuperMemory surfaces. Every registration is defensive: a
  * failure in one contribution must not take down the others (or the boot).
+ *
+ * Host-liveness sync: DSH builds the client bundle graph once at startup, so
+ * disabling the host plugin (via Plugin Manager or `config.enabled = false`)
+ * unregisters the host `supermemoryPanel` service without necessarily stopping
+ * this browser fiber. A lightweight `ping` watchdog dynamically unmounts ALL
+ * client UI surfaces (sidebar launcher, 「中枢/分支/话题集」 badges, main panel,
+ * new-session interceptor, chat cards, right sidebar + header button) when the
+ * host plugin is off, and cleanly remounts them if re-enabled.
  * @param ctx - browser root context.
  */
 export async function apply(ctx: Context): Promise<void> {
   ctx.effect(() => ctx.locale.register(NS, { zh, en }), 'supermemory: dictionaries')
 
-  // R32 需求③: install the hub↔branch chat card BEFORE the panel API check —
-  // the conversation card must not depend on the panel remote being mountable.
+  // Mount the panel remote (host descriptors registered in src/panel.ts) and
+  // retain its disposer so client fiber disposal cleanly unmounts it.
+  let unmountRemote: (() => unknown) | undefined
   try {
-    attachChatCards(ctx)
-  } catch (error) {
-    console.error('supermemory: chat card registration failed', error)
-  }
-
-  // Mount the panel remote (host descriptors registered in src/panel.ts).
-  try {
-    const remote = ctx.get('remote') as { $mount: (contribution: unknown) => Promise<() => void> } | undefined
+    const remote = ctx.get('remote') as { $mount: (contribution: unknown) => Promise<() => unknown> } | undefined
     if (remote && typeof remote.$mount === 'function') {
-      await remote.$mount(PANEL_REMOTE)
+      unmountRemote = await remote.$mount(PANEL_REMOTE)
     }
   } catch (error) {
     console.error('supermemory: panel remote mount failed', error)
@@ -279,9 +376,13 @@ export async function apply(ctx: Context): Promise<void> {
     ctx.get('uiWorkspace')?.openSession(id as never)
   }
 
-  const api = buildApi(ctx, openNativeBranch)
+  let scheduleFastProbe: (() => void) | undefined
+  const api = buildApi(ctx, openNativeBranch, () => { scheduleFastProbe?.() })
   if (!api) {
     console.error('supermemory: panel remote unavailable; the panel stays empty')
+    setPluginActive(false)
+    resetBadgeCache()
+    disposeHandle(unmountRemote)
     return
   }
   const t: Translator = (key, params) => {
@@ -289,110 +390,92 @@ export async function apply(ctx: Context): Promise<void> {
     return bound(key, params as never)
   }
 
-  // Every contribution registers independently: a single failed slot (an id
-  // renamed by the shell, a duplicate registration) must degrade ONE surface,
-  // never the whole client half — that would take the sidebar entry, the panel
-  // page and the New-session layer down together.
-  const contribute = (label: string, attach: () => void): void => {
-    try {
-      attach()
-    } catch (error) {
-      console.error(`supermemory: ${label} registration failed`, error)
-    }
-  }
-
-  // Capture optional `layout` service via Cordis injection: in Cordis 4,
-  // reflected services not listed in root `inject` only bind inside an
-  // injected scope (fixing dead clicks on `selectPanel`).
+  // Capture optional `layout` / `sidebarRight` services via Cordis injection:
+  // in Cordis 4, reflected services not listed in root `inject` only bind inside
+  // an injected scope (fixing dead clicks on `selectPanel`).
   let layoutService: LayoutLike | undefined
+  const serviceHandles: unknown[] = []
   const injectable = ctx as unknown as {
     inject?: (deps: readonly string[], callback: (scope: Context) => void) => unknown
   }
   if (typeof injectable.inject === 'function') {
-    contribute('layout binding', () => {
-      injectable.inject!(['layout'], (scope) => {
+    try {
+      serviceHandles.push(injectable.inject(['layout'], (scope) => {
         const found = ((scope as unknown as { layout?: LayoutLike }).layout ?? scope.get('layout')) as LayoutLike | undefined
         layoutService = found
         scope.effect(() => () => {
           if (layoutService === found) layoutService = undefined
         }, 'supermemory: layout ref')
-      })
-    })
-    contribute('sidebarRight binding', () => {
-      injectable.inject!(['sidebarRight'], (scope) => {
+      }))
+    } catch (error) {
+      console.error('supermemory: layout binding registration failed', error)
+    }
+    try {
+      serviceHandles.push(injectable.inject(['sidebarRight'], (scope) => {
         const found = ((scope as unknown as { sidebarRight?: SidebarRightLike }).sidebarRight ?? scope.get('sidebarRight')) as SidebarRightLike | undefined
         sidebarRightService = found
         scope.effect(() => () => {
           if (sidebarRightService === found) sidebarRightService = undefined
         }, 'supermemory: sidebarRight ref')
-      })
-    })
+      }))
+    } catch (error) {
+      console.error('supermemory: sidebarRight binding registration failed', error)
+    }
   }
 
-  // 1. the left-sidebar launcher, beside the plugin/automation panel rows.
-  contribute('panel launcher', () => {
-    ctx.effect(() => ctx.slots.inject('sidebar.panellist', () => ctx.slots.register({
+  /**
+   * Mount every client UI surface independently and return a single disposer
+   * that cleanly tears them all down when the host plugin is disabled.
+   */
+  const mountSurfaces = (): (() => void) => {
+    const disposers: Array<() => void> = []
+    const contribute = (label: string, attach: () => unknown): void => {
+      try {
+        const handle = attach()
+        if (handle !== undefined) disposers.push(() => disposeHandle(handle))
+      } catch (error) {
+        console.error(`supermemory: ${label} registration failed`, error)
+      }
+    }
+
+    // 0. hub↔branch collapsible chat cards in conversation view.
+    contribute('chat card', () => attachChatCards(ctx))
+
+    // 1. the left-sidebar launcher, beside the plugin/automation panel rows.
+    contribute('panel launcher', () => ctx.slots.inject('sidebar.panellist', () => ctx.slots.register({
       name: 'sidebar.panellist',
       id: PANEL_ID,
       order: 25,
       locale: NS,
       label: () => t('panel'),
-    }, SupermemoryIcon as never)), 'supermemory: panel launcher')
-  })
+    }, SupermemoryIcon as never)))
 
-  // 2. the main-column panel page (hub session by default).
-  contribute('panel page', () => {
-    ctx.effect(() => ctx.slots.inject('main', () => ctx.slots.register({
+    // 2. the main-column panel page (hub session by default).
+    contribute('panel page', () => ctx.slots.inject('main', () => ctx.slots.register({
       name: 'main',
       key: PANEL_ID,
       locale: NS,
       inject: () => ({ api }),
-    }, SupermemoryPanelPage as never)), 'supermemory: panel page')
-  })
+    }, SupermemoryPanelPage as never)))
 
-  // 3. the New-session entry (需求①：点击「新会话」立即创建中枢会话): the click
-  // CREATES the hub session through the panel api with host defaults and hands
-  // the receipt to the panel — no dialog and no intermediate choice step.
-  // Mounted in shell.overlay, NOT in a sidebar row slot: this shell exposes no
-  // "new session action" slot to replace (the sidebar's own 新建会话 row renders
-  // sidebar.session.action, which would ADD a control rather than replace it),
-  // so the component installs a capture-phase document listener and matches the
-  // control by accessible name. Worst cases (label renamed upstream, no api, or
-  // no resolvable workspace) leave the click untouched, so the shell's default
-  // new-session flow still runs.
-  contribute('new-session entry', () => {
-    ctx.effect(() => ctx.slots.inject('shell.overlay', () => ctx.slots.register({
+    // 3. the New-session entry: intercepts the global 新会话 control, creates a
+    //    hub session with workspace defaults, and opens the new conversation
+    //    tab directly via `api.openSession(id)` (no jump to the SuperMemory panel).
+    contribute('new-session entry', () => ctx.slots.inject('shell.overlay', () => ctx.slots.register({
       name: 'shell.overlay',
       id: 'supermemory-new-session',
       order: 30,
       locale: NS,
       inject: () => ({
-        // 需求①: the click creates the hub session itself (host defaults), then
-        // hands the receipt to the panel; `cwd` resolves the current workspace
-        // and `selectPanel` reveals the panel so the receipt is visible.
         api,
         cwd: () => resolveCwd(ctx),
+        workspaceId: () => resolveWorkspaceTarget(ctx).workspaceId,
         selectPanel: () => selectSuperPanel(ctx, layoutService),
       }),
-    }, NewSessionChoice as never)), 'supermemory: new-session entry')
-  })
+    }, NewSessionChoice as never)))
 
-  // 4. the sidebar session-row badge (问题③, R31 需求②): a 「分支」/「话题集」/
-  //    「中枢」 mark on the sessions this plugin knows about, so hub sessions,
-  //    the branches they dispatched to and topic-set hubs stay distinguishable
-  //    in the left sidebar.
-  //    R31 需求② moved the slot from `leading` to `trailing`: the host gates
-  //    the leading cell by `!row.archived && !row.blank && (showStatus ?
-  //    <SessionStatusDots/> : renderSlot(...))`, so a RUNNING row lost the
-  //    badge to its own status dot (the 「运行中隐藏」 report). The trailing
-  //    cell is gated by `!row.blank` only — it renders while running and in
-  //    approval states, and no other package registers that slot (verified in
-  //    the host app.asar, Rows.tsx trailing cell: time label, slot, pin mark).
-  //    Known limitation (same as before, not a regression): a blank row — no
-  //    first message yet — renders neither cell, so a brand-new empty hub
-  //    session shows no badge until it has a message.
-  contribute('session badge', () => {
-    ctx.effect(() => {
+    // 4. the sidebar session-row badge (「分支」/「话题集」/「中枢」).
+    contribute('session badge', () => {
       const dispose = ctx.slots.inject('sidebar.session.row.trailing', () => ctx.slots.register({
         name: 'sidebar.session.row.trailing',
         id: 'supermemory-branch',
@@ -400,22 +483,177 @@ export async function apply(ctx: Context): Promise<void> {
         locale: NS,
         inject: () => ({ api }),
       }, SupermemorySessionBadge as never))
-      // Re-validate cached badges on plugin mount/re-enable so legacy branch
-      // rows recover their 「分支」 badge immediately without a full reload.
+      // Re-validate cached badges on plugin mount/re-enable so rows recover
+      // their badges immediately without a full reload.
       invalidateBadge()
       return dispose
-    }, 'supermemory: session badge')
-  })
+    })
 
-  // 5. DSH 0.3 right-sidebar page + session-header utility button for hub
-  //    branch overview + native DSH right-sidebar conversation opening
-  //    (gracefully no-ops on DSH 0.2 without sidebarRight).
-  contribute('right sidebar running branches', () => {
-    attachRightSidebar(ctx, {
+    // 5. DSH 0.3 right-sidebar page + session-header utility button.
+    contribute('right sidebar running branches', () => attachRightSidebar(ctx, {
       api,
       t,
       resolveCwd: (sessionId) => resolveCwd(ctx, sessionId),
       selectPanel: (targetTab) => selectSuperPanel(ctx, layoutService, targetTab),
-    })
-  })
+    }))
+
+    let cleaned = false
+    return () => {
+      if (cleaned) return
+      cleaned = true
+      for (let i = disposers.length - 1; i >= 0; i -= 1) {
+        try { disposers[i]() } catch { /* isolated disposer */ }
+      }
+      disposers.length = 0
+    }
+  }
+
+  /** Probe whether the host SuperMemory plugin is currently active. */
+  const probeHost = async (): Promise<boolean> => {
+    const namespace = readPanelNamespace(ctx)
+    const ping = namespace?.ping
+    if (typeof ping !== 'function') return false
+    try {
+      const result = await ping() as RemoteResult<{ enabled?: unknown }> | undefined
+      if (!result || result.ok !== true) return false
+      const value = result.value as { enabled?: unknown } | undefined
+      return value?.enabled !== false
+    } catch {
+      return false
+    }
+  }
+
+  let disposed = false
+  let mountedDisposer: (() => void) | undefined
+  let consecutiveFailures = 0
+  let probeTimer: ReturnType<typeof setTimeout> | undefined
+  let probing = false
+  let pendingFastProbe = false
+
+  const clearProbeTimer = (): void => {
+    if (probeTimer !== undefined) {
+      if (typeof clearTimeout === 'function') clearTimeout(probeTimer)
+      probeTimer = undefined
+    }
+  }
+
+  const activate = (): void => {
+    if (disposed || mountedDisposer) return
+    setPluginActive(true)
+    mountedDisposer = mountSurfaces()
+  }
+
+  const deactivate = (): void => {
+    setPluginActive(false)
+    resetBadgeCache()
+    const current = mountedDisposer
+    mountedDisposer = undefined
+    if (current) {
+      try { current() } catch { /* isolated disposer */ }
+    }
+  }
+
+  const scheduleProbe = (delayMs: number): void => {
+    if (disposed || typeof setTimeout !== 'function') return
+    clearProbeTimer()
+    probeTimer = setTimeout(() => {
+      probeTimer = undefined
+      void runProbe()
+    }, Math.max(1, delayMs))
+    // Never keep a Node.js headless smoke process alive because of the watchdog.
+    const unrefable = probeTimer as unknown as { unref?: () => void }
+    if (typeof unrefable.unref === 'function') unrefable.unref()
+  }
+
+  const runProbe = async (): Promise<void> => {
+    if (disposed) return
+    if (probing) {
+      pendingFastProbe = true
+      return
+    }
+    if (typeof document !== 'undefined' && document.hidden) {
+      scheduleProbe(mountedDisposer ? ACTIVE_PROBE_MS : INACTIVE_PROBE_MS)
+      return
+    }
+    probing = true
+    try {
+      const alive = await probeHost()
+      if (disposed) return
+      if (alive) {
+        consecutiveFailures = 0
+        activate()
+        scheduleProbe(ACTIVE_PROBE_MS)
+      } else if (mountedDisposer) {
+        consecutiveFailures += 1
+        if (consecutiveFailures >= FAILURE_THRESHOLD) {
+          deactivate()
+          scheduleProbe(INACTIVE_PROBE_MS)
+        } else {
+          scheduleProbe(CONFIRM_FAILURE_MS)
+        }
+      } else {
+        scheduleProbe(INACTIVE_PROBE_MS)
+      }
+    } finally {
+      probing = false
+      if (!disposed && pendingFastProbe) {
+        pendingFastProbe = false
+        scheduleProbe(FAST_PROBE_MS)
+      }
+    }
+  }
+
+  scheduleFastProbe = () => {
+    if (disposed || !mountedDisposer) return
+    if (probing) {
+      pendingFastProbe = true
+      return
+    }
+    scheduleProbe(FAST_PROBE_MS)
+  }
+
+  const onWake = (): void => {
+    if (disposed) return
+    if (typeof document !== 'undefined' && document.hidden) return
+    scheduleProbe(FAST_PROBE_MS)
+  }
+
+  if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+    window.addEventListener('focus', onWake)
+  }
+  if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+    document.addEventListener('visibilitychange', onWake)
+  }
+
+  ctx.effect(() => () => {
+    disposed = true
+    scheduleFastProbe = undefined
+    clearProbeTimer()
+    if (typeof window !== 'undefined' && typeof window.removeEventListener === 'function') {
+      window.removeEventListener('focus', onWake)
+    }
+    if (typeof document !== 'undefined' && typeof document.removeEventListener === 'function') {
+      document.removeEventListener('visibilitychange', onWake)
+    }
+    deactivate()
+    for (let i = serviceHandles.length - 1; i >= 0; i -= 1) {
+      disposeHandle(serviceHandles[i])
+    }
+    serviceHandles.length = 0
+    disposeHandle(unmountRemote)
+    unmountRemote = undefined
+  }, 'supermemory: client lifecycle')
+
+  // Initial host-liveness check: when the host plugin is active, mount every
+  // surface immediately before apply() resolves; when already disabled, stay
+  // hidden and keep watching so re-enabling restores the UI automatically.
+  const initialAlive = await probeHost()
+  if (disposed) return
+  if (initialAlive) {
+    activate()
+    scheduleProbe(ACTIVE_PROBE_MS)
+  } else {
+    deactivate()
+    scheduleProbe(INACTIVE_PROBE_MS)
+  }
 }

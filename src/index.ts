@@ -25,6 +25,7 @@ import { renderBranchRestoreSummary, restoreBranchSessions } from './branch-rest
 import { migrateTruncatedTitles } from './title-migration.ts'
 import { migrateHubSessionTitles } from './hub-title-migration.ts'
 import { attachSessionTitles, startupSessionTitles } from './session-title/index.ts'
+import { attachSessionDeletion } from './session-cleanup.ts'
 import { knownWorkspaceKeys, migrateHubSessionRecords } from './hub-records-migration.ts'
 import { applyMemoryOrganize } from './memory-organize.ts'
 import { PLUGIN_REPO_ROOT } from './builtin-capabilities.ts'
@@ -43,6 +44,7 @@ import { ROLE_GUARD_VERSION, roleGuardDecision } from './role-guard.ts'
 import { mergeLockedHubPolicies } from './hub-policy.ts'
 // R62: boot-time lazy repair of live plugin-owned hubs that lost their model.
 import { repairPluginHubModels } from './hub-model-repair.ts'
+import { attachDefaultModelOnCreate } from './model-resolve.ts'
 import { promptRegistryOf } from './services.ts'
 import './source.ts'
 
@@ -659,6 +661,8 @@ export async function apply(ctx: Context, config: Config) {
     // publication stack (that is how the R43 hook lost every rename).
     const titleDeps = { ctx, store, logger }
     ctx.effect(() => attachSessionTitles(titleDeps), 'supermemory: session-titles')
+    ctx.effect(() => attachSessionDeletion(ctx, store, logger), 'supermemory: session-deletion')
+    ctx.effect(() => attachDefaultModelOnCreate(ctx, store, logger), 'supermemory: default-model-on-create')
     // R59 Phase 1b: migrate the existing corpus once (new 'session-titles' v1
     // marker: adopt topic-bearing host titles, repair neutral hosts from the
     // mirror, cold ids into pending), then reconcile named/deferred rows. Both

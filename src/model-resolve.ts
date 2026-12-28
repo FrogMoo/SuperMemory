@@ -242,6 +242,11 @@ export function resolveModelForSession(deps: ModelResolveDeps, input: ModelResol
 /** Input of {@link ensureAgentModel}: the resolution facts plus the agent. */
 export interface EnsureAgentModelInput extends ModelResolveInput {
   agent: unknown
+  /**
+   * When true (brand-new plugin-created session), apply the resolved selection
+   * even if the host factory pre-populated a different live fallback route.
+   */
+  force?: boolean
 }
 
 /** Outcome of the guard. `ok:false` means the caller must NOT start a turn. */
@@ -309,7 +314,9 @@ export function ensureAgentModel(deps: ModelResolveDeps, input: EnsureAgentModel
         return { ok: true, action: 'kept', selection: current, source: 'existing' }
       }
     }
-    return { ok: true, action: 'kept', selection: current, source: 'existing' }
+    if (!input.force || !resolution.selection) {
+      return { ok: true, action: 'kept', selection: current, source: 'existing' }
+    }
   }
   if (!resolution.selection) {
     return { ok: false, action: 'none', source: 'none', message: noModelMessage(input.kind) }
@@ -346,4 +353,109 @@ export function ensureAgentModel(deps: ModelResolveDeps, input: EnsureAgentModel
     source: resolution.source,
     message: '会话模型已补全为 ' + describeSelection(after) + '（来源：' + origin + '）。',
   }
+}
+
+/**
+ * Sessions currently being created by SuperMemory itself (which already ran
+ * `resolveModelForSession` with explicit/topic-set precedence and will persist
+ * via `guardCreatedModel`). The `agent/created` hook skips these so it never
+ * overwrites an explicit composer model choice with the workspace default.
+ */
+const pluginCreatedSessions = new Set<string>()
+
+/** Mark one session id while `createSessionWithOptions` is in flight. */
+export function markPluginCreatedSession(sessionId: string): () => void {
+  const id = String(sessionId ?? '').trim()
+  if (!id) return () => {}
+  pluginCreatedSessions.add(id)
+  return () => { pluginCreatedSessions.delete(id) }
+}
+
+function hasRecordedModelSelection(agent: unknown): boolean {
+  try {
+    const session = (agent as {
+      session?: { snapshotEvents?: () => ReadonlyArray<{ type?: unknown }> }
+    } | undefined)?.session
+    if (typeof session?.snapshotEvents !== 'function') return false
+    const events = session.snapshotEvents()
+    if (!Array.isArray(events)) return false
+    return events.some((event) => event?.type === 'model/selection')
+  } catch {
+    return false
+  }
+}
+
+function isTopLevelUserTab(agent: unknown, sessionId: string): boolean {
+  if (!sessionId) return false
+  if (sessionId.startsWith('branch-') || sessionId.startsWith('fork-')) return false
+  const header = (agent as {
+    session?: {
+      header?: {
+        origin?: unknown
+        delegationDepth?: unknown
+        parentSession?: unknown
+      }
+    }
+  } | undefined)?.session?.header
+  if (header?.origin === 'subagent' || header?.origin === 'side') return false
+  if (typeof header?.delegationDepth === 'number' && header.delegationDepth > 0) return false
+  if (header?.parentSession !== undefined && header?.parentSession !== null) return false
+  return true
+}
+
+/**
+ * Apply the workspace's configured SuperMemory hub default model to newly
+ * created DSH conversation tabs (`agent/created` with `source === 'startup'`).
+ *
+ * Without this hook, tabs created natively by DSH (per-workspace "+", new-tab
+ * button, `startSession()`, `/new`) only inherit the host default model and
+ * ignore SuperMemory Settings → Default models. Explicit per-tab selections
+ * (already recorded `model/selection` events, or a live route that differs
+ * from the host default) are preserved untouched.
+ */
+export function attachDefaultModelOnCreate(
+  ctx: Context | undefined,
+  store: Store | undefined,
+  logger?: { info?(msg: string): void; warn?(msg: string): void },
+): () => void {
+  const host = ctx as unknown as {
+    on?: (event: string, listener: (payload: { agent?: unknown; source?: unknown }) => void) => (() => void) | void
+  } | undefined
+  if (!host || typeof host.on !== 'function' || !store) return () => {}
+  const off = host.on('agent/created', (payload) => {
+    try {
+      if (payload?.source !== 'startup') return
+      const agent = payload.agent
+      const sessionId = String(
+        (agent as { id?: unknown; session?: { id?: unknown } } | undefined)?.id
+        ?? (agent as { session?: { id?: unknown } } | undefined)?.session?.id
+        ?? '',
+      ).trim()
+      if (!isTopLevelUserTab(agent, sessionId)) return
+      if (pluginCreatedSessions.has(sessionId)) return
+      const cwd = agentCwdOf(agent)
+      if (!cwd) return
+      const workspaceKey = workspaceKeyOf(cwd)
+      const configured = asSelection(defaultModelFor(store, workspaceKey, 'hub'))
+      if (!configured) return
+      const model = agentModelOf(agent)
+      if (!model || typeof model.select !== 'function') return
+      if (hasRecordedModelSelection(agent)) return
+      const current = readAgentSelection(agent)
+      const hostDefault = hostDefaultSelection(ctx)
+      if (
+        current
+        && (!hostDefault || !sameModelSelection(current, hostDefault))
+        && !sameModelSelection(current, configured)
+      ) {
+        // Caller explicitly chose a non-default model for this new tab: keep it.
+        return
+      }
+      model.select(configured)
+      logger?.info?.('supermemory: new session ' + sessionId + ' default model ← ' + describeSelection(configured) + '（工作区默认）')
+    } catch (error) {
+      logger?.warn?.('supermemory: apply default model on new session failed: ' + String(error).slice(0, 160))
+    }
+  })
+  return typeof off === 'function' ? off : () => {}
 }

@@ -9,7 +9,7 @@ import type { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import type { UserMessage, createUserMessage as CreateUserMessage } from '@deepseek-ai/dsh-llm'
 import { loadHostModule } from './host.ts'
-import { liveSessionOf } from './services.ts'
+import { liveSessionOf, sessionPersistenceOf } from './services.ts'
 import type { Dispatch, TopicSet } from './schema.ts'
 import type { Store } from './store.ts'
 import { newId, workspaceKeyOf } from './store.ts'
@@ -1151,7 +1151,7 @@ async function dispatchOne(
     }
   }
   try {
-    await attachBranchToWorkspace(ctx, branchSessionId, cwd, logger)
+    await attachBranchToWorkspace(ctx, branchSessionId, cwd, logger, hubSessionId)
   } catch (error) {
     logger.warn(`supermemory: workspace attach failed for ${branchSessionId}: ${String(error).slice(0, 160)}`)
   }
@@ -1772,6 +1772,20 @@ export async function createAgentWithSideOrigin(
   }
 }
 
+/** Structural slice of DSH 0.3+/0.4+ ReadonlySessionData.fork(). */
+interface ForkableSessionView {
+  fork?(childId: string, options: { at: number; meta?: Record<string, unknown> }): Promise<unknown>
+  persistedEventCount?: number
+}
+
+/** Structural slice of DSH 0.3+/0.4+ AgentRegistry.createFromData(). */
+interface AgentsWithCreateFromData {
+  createFromData?(
+    data: unknown,
+    options: Record<string, unknown>,
+  ): Promise<Awaited<ReturnType<Context['agents']['create']>>>
+}
+
 /** Fork a seeded child from the parent's last completed-turn prefix (§1.3). */
 export async function forkFromParent(
   ctx: Context,
@@ -1790,36 +1804,93 @@ export async function forkFromParent(
       openTurnStartSeq: number | null
       lastTurn: number
     }
-    if (boundary.openTurnStartSeq === null || boundary.openTurnStartSeq === undefined) {
-      logger.warn(`supermemory: fork skipped — parent ${parentSessionId} has no closed-turn boundary`)
+    const sessionWithView = parent.session as unknown as {
+      seq?: unknown
+      readonlyView?: () => ForkableSessionView
+    }
+    const view = typeof sessionWithView?.readonlyView === 'function' ? sessionWithView.readonlyView() : undefined
+
+    // DSH turnBoundary semantics (dsh-agent): `openTurnStartSeq` is set to the
+    // `turn/start` seq while a turn is open and reset to `null` on `turn/end`.
+    //   - Mid-turn (`openTurnStartSeq !== null`): fork strictly before the open
+    //     turn (`0 .. openTurnStartSeq - 1`).
+    //   - Idle (`openTurnStartSeq === null`): when at least one turn has ended
+    //     (`lastTurn > 0`), every committed event (`0 .. session.seq - 1`) is a
+    //     completed-turn prefix.
+    let cut: number | undefined
+    if (typeof boundary.openTurnStartSeq === 'number' && Number.isFinite(boundary.openTurnStartSeq)) {
+      cut = boundary.openTurnStartSeq
+    } else if (typeof boundary.lastTurn === 'number' && boundary.lastTurn > 0) {
+      if (typeof sessionWithView?.seq === 'number' && Number.isFinite(sessionWithView.seq)) {
+        cut = sessionWithView.seq
+      } else if (typeof view?.persistedEventCount === 'number' && Number.isFinite(view.persistedEventCount)) {
+        cut = view.persistedEventCount
+      }
+    } else {
+      logger.warn(`supermemory: fork skipped — parent ${parentSessionId} has no completed turns`)
       return undefined
     }
-    const cut = boundary.openTurnStartSeq
-    const persistence = ctx.sessionPersistence as unknown as {
-      open(id: string, access: 'read'): Promise<{
-        read(offset?: number, length?: number): Promise<{ events: unknown[] }>
-        close(): Promise<void>
-      }>
+    if (cut !== undefined && cut <= 0) {
+      logger.warn(`supermemory: fork skipped — parent ${parentSessionId} has no completed events before seq ${cut}`)
+      return undefined
     }
-    const handle = await persistence.open(parentSessionId, 'read')
-    const { events } = await handle.read(0, cut)
-    await handle.close()
     const sessionId = newId('fork')
+    const setup = compositionSetup(ctx, composition, logger, capabilities)
     const forkMeta = {
       cwd,
       origin: 'side' as const,
-      isSeeded: true,
       parentSession: parentSessionId as never,
       ...(composition.presetId ? { agentPreset: composition.presetId } : {}),
     }
-    const created = await createAgentWithSideOrigin(ctx, {
-      sessionId: sessionId as never,
-      seed: events as never,
-      inheritedEventCount: cut as never,
-      meta: forkMeta as never,
-      setup: compositionSetup(ctx, composition, logger, capabilities),
-      ...(route ? { agentOptions: { ...route } as never } : {}),
-    }, logger, 'fork')
+
+    // DSH 0.4+ removed seeded inputs (`seed` / `inheritedEventCount` / `meta.isSeeded`)
+    // from `ctx.agents.create()` (throws `AGENT_INVALID_OPTIONS`) and requires
+    // `parent.session.readonlyView().fork()` + `ctx.agents.createFromData()`.
+    // DSH 0.3 also supports this exact flow (with `mode: 'create'`, which 0.4 ignores).
+    const createFromData = (ctx.agents as unknown as AgentsWithCreateFromData).createFromData
+
+    let created: Awaited<ReturnType<typeof ctx.agents.create>>
+    if (typeof view?.fork === 'function' && typeof createFromData === 'function') {
+      if (cut === undefined || cut <= 0) {
+        logger.warn(`supermemory: fork skipped — parent ${parentSessionId} has no closed-turn boundary`)
+        return undefined
+      }
+      const forkAt = cut - 1
+      let childData: unknown
+      try {
+        childData = await view.fork(sessionId, { at: forkAt, meta: forkMeta })
+      } catch (error) {
+        if (!isUnsupportedOriginError(error)) throw error
+        logger.warn(`supermemory: host rejected meta.origin for fork ${sessionId}; retrying without origin (${String(error).slice(0, 160)})`)
+        const { origin: _dropped, ...restMeta } = forkMeta
+        childData = await view.fork(sessionId, { at: forkAt, meta: restMeta })
+      }
+      created = await createFromData.call(ctx.agents, childData, {
+        mode: 'create',
+        setup,
+        ...(route ? { agentOptions: { ...route } } : {}),
+      })
+    } else {
+      // Legacy fallback for DSH 0.2 hosts without `readonlyView().fork` + `createFromData`.
+      const persistence = sessionPersistenceOf(ctx)
+      if (!persistence) throw new Error('sessionPersistence unavailable')
+      const handle = await persistence.open(parentSessionId, 'read')
+      const { events } = cut !== undefined ? await handle.read(0, cut) : await handle.read(0)
+      await handle.close()
+      const inheritedCount = cut ?? events.length
+      if (inheritedCount <= 0) {
+        logger.warn(`supermemory: fork skipped — parent ${parentSessionId} has no completed events to seed`)
+        return undefined
+      }
+      created = await createAgentWithSideOrigin(ctx, {
+        sessionId: sessionId as never,
+        seed: events as never,
+        inheritedEventCount: inheritedCount as never,
+        meta: { ...forkMeta, isSeeded: true } as never,
+        setup,
+        ...(route ? { agentOptions: { ...route } as never } : {}),
+      } as Parameters<typeof ctx.agents.create>[0], logger, 'fork')
+    }
     // R62: keep a route the seed already recorded; otherwise persist the resolved
     // one. No route at all → the caller falls back to a fresh branch, which then
     // refuses with the actionable message (never a bare agent).
@@ -1850,13 +1921,18 @@ export function releasableBranches(store: Store, now: number, idleReleaseMs: num
   const out: string[] = []
   // dispatchId → branchSessionId, for the D5 outbox check
   const dispatchBranch = new Map<string, string>()
+  const dispatchHasHub = new Set<string>()
   for (const [dispatchId, record] of store.dispatches.entries()) {
     if (record.branchSessionId) dispatchBranch.set(dispatchId, record.branchSessionId)
+    if (typeof record.hubSessionId === 'string' && record.hubSessionId.trim().length > 0) {
+      dispatchHasHub.add(dispatchId)
+    }
   }
   const blocked = new Set<string>()
   for (const [deliveryId, item] of store.outbox.entries()) {
     if (item.status !== 'pending' && item.status !== 'relayed') continue
-    const branch = item.dispatchId ? dispatchBranch.get(item.dispatchId) : undefined
+    if (!item.dispatchId || !dispatchHasHub.has(item.dispatchId)) continue
+    const branch = dispatchBranch.get(item.dispatchId)
     if (branch) blocked.add(branch)
     void deliveryId
   }

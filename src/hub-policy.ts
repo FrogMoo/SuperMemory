@@ -174,7 +174,8 @@ export const HUB_EXECUTION_TOOLS: readonly string[] = Object.freeze([
   'document_recalculate',
   'subagent',
   'subagent_fork',
-  'workflow',
+  'session_send_message',
+  'load_workspace_dependencies',
 ])
 
 /** One persisted policy row (table `hub_policies`). */
@@ -459,6 +460,7 @@ export const HOST_SESSION_TOOLS: readonly string[] = Object.freeze([
   'run_code',
   // agent 级注册：会话的 agent.ctx / preset 注册，全局 unscoped 视图看不到
   'plugin_manager',
+  'cordis_inspect',
   'ask_user_question',
   'send_message',
   'wait_agent',
@@ -496,7 +498,8 @@ export const HOST_SESSION_TOOLS: readonly string[] = Object.freeze([
  */
 const HOST_SESSION_TOOL_EVIDENCE: Readonly<Record<string, string>> = Object.freeze({
   run_code: '宿主保留名：PTC 程序传输由运行时直接提供，ToolsService.register 拒绝注册同名工具，全局 definitions() 永远不含它。',
-  plugin_manager: 'agent 级注册：@deepseek-ai/dsh-plugin-manager/tools 在会话的 agent.ctx 注册；标准预设启用，ptc 预设默认关闭。',
+  plugin_manager: 'agent 级注册：@deepseek-ai/dsh-plugin-manager/tools 在会话的 agent.ctx 注册；标准/ptc 预设默认启用。',
+  cordis_inspect: 'agent 级注册：@deepseek-ai/dsh-tool-cordis 由 preset 挂载（DSH 0.4 起合并为只读运行时 API 探测工具）。',
   ask_user_question: 'agent 级注册：@deepseek-ai/dsh-tool-ask-user 由各 agent preset 挂载（标准/ptc 均启用）。',
   send_message: 'agent 级注册：@deepseek-ai/dsh-tool-subagent-control 由 preset 挂载，负责分支消息。',
   wait_agent: 'agent 级注册：@deepseek-ai/dsh-tool-subagent-control 由 preset 挂载，负责等待子代理输入。',
@@ -696,11 +699,12 @@ export function inferHubToolSource(name: string, declared?: string): HubCatalogS
   if (toolName.startsWith('schedule_')) {
     return { id: HUB_CATALOG_GROUPS.schedule, label: '调度', kind: 'schedule', inferred: true, hint: '按 schedule_* 前缀推断（宿主调度插件）' }
   }
-  // R60: the session-history family sits BEFORE the fallback on purpose — these
-  // five tools are globally registered by the host, so without this rule they
-  // would land in 宿主内置/未归属 and read like an unattributed bug.
-  if (toolName.startsWith('session_')) {
-    return { id: HUB_CATALOG_GROUPS.session, label: '会话历史（只读）', kind: 'session', inferred: true, hint: '按 session_* 前缀推断（宿主 dsh-tool-session-query：只读，按调用 agent 做工作区授权）' }
+  // R60 + DSH 0.4: only the verified read-only session-history family
+  // (`@deepseek-ai/dsh-tool-session-query`) belongs in `会话历史（只读）`;
+  // mutating `session_*` control tools such as `session_send_message`
+  // (`@deepseek-ai/dsh-tool-session-control`) stay in `宿主内置 / 未归属` with risk.
+  if (isSessionHistoryTool(toolName)) {
+    return { id: HUB_CATALOG_GROUPS.session, label: '会话历史（只读）', kind: 'session', inferred: true, hint: '按 dsh-tool-session-query 只读会话历史工具识别（按调用 agent 做工作区授权）' }
   }
   return { id: HUB_CATALOG_GROUPS.host, label: '宿主内置 / 未归属', kind: 'host', inferred: true, hint: '未命中已知来源规则：归入宿主内置或未归属（未知名同样默认拒绝）' }
 }
@@ -1149,8 +1153,7 @@ export const BUILTIN_HUB_CATALOG: readonly HubBuiltinGroup[] = Object.freeze([
       item('update_goal'),
       item('create_goal'),
       item('get_goal'),
-      item('cordis_inspect_list'),
-      item('cordis_inspect_query'),
+      item('cordis_inspect'),
       item('web_search'),
       item('web_fetch'),
       ...HUB_EXECUTION_TOOLS.map((name) => item(name, { risk: true })),
@@ -1160,7 +1163,6 @@ export const BUILTIN_HUB_CATALOG: readonly HubBuiltinGroup[] = Object.freeze([
       item('terminal_close', { risk: true }),
       item('terminal_signal', { risk: true }),
       item('job_kill', { risk: true }),
-      item('ralph', { risk: true }),
       item('spawn_teammate', { risk: true }),
     ],
   },

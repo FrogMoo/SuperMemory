@@ -316,6 +316,8 @@ export interface SessionOptions {
   agentPreset?: string
   model?: { provider: string; model: string; reasoningEffort?: string }
   permission?: string
+  /** DSH 0.4+: exact target Workspace for the new session (disambiguates shared main directories). */
+  workspaceId?: string
 }
 
 export type SessionBadge =

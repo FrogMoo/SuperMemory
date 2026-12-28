@@ -24,6 +24,7 @@
 import type { Context } from '@deepseek-ai/cordis'
 import { createElement as h, useCallback, useEffect, useMemo, useRef, useState, type ReactElement } from 'react'
 import { NS } from './locales.ts'
+import { isPluginActive, subscribePluginActive } from './plugin-state.ts'
 import { SupermemoryIcon } from './icon.tsx'
 import type { PanelNavTarget } from './open-dispatch.ts'
 import { renderBranchDetail } from './panel/branch-detail.ts'
@@ -182,7 +183,7 @@ type UseSessionsHook = <S>(selector: (state: {
 type UseWorkspacesHook = <S>(selector: (state: {
   activeId?: string
   currentId?: string
-  items?: Array<{ id?: string; path?: unknown; title?: string; sessionIds?: readonly string[] }>
+  items?: Array<{ workspaceId?: string; id?: string; path?: unknown; title?: string; sessionIds?: readonly string[] }>
 }) => S) => S
 
 function useResolvedContext(props: {
@@ -432,10 +433,13 @@ export interface RunningBranchesHeaderButtonProps {
   t: TranslateFn
 }
 
-export function RunningBranchesHeaderButton(props: RunningBranchesHeaderButtonProps): ReactElement {
+export function RunningBranchesHeaderButton(props: RunningBranchesHeaderButtonProps): ReactElement | null {
   useEffect(() => { installRightSidebarCss() }, [])
+  const [active, setActive] = useState(() => isPluginActive())
+  useEffect(() => subscribePluginActive(setActive), [])
   const { hubSessionId, cwd } = useResolvedContext(props)
-  const { snapshot } = useRunningBranches(props.api, cwd, hubSessionId)
+  const { snapshot } = useRunningBranches(props.api, active ? cwd : '', active ? hubSessionId : '')
+  if (!active) return null
 
   const hubCount = snapshot?.hubRunning.length ?? 0
   const wsCount = snapshot?.workspaceRunning.length ?? 0
@@ -495,11 +499,13 @@ function itemFailureReason(item: RunningBranchItem, t: TranslateFn): string {
   }, t)
 }
 
-export function RunningBranchesSidebarTab(props: RunningBranchesSidebarTabProps): ReactElement {
+export function RunningBranchesSidebarTab(props: RunningBranchesSidebarTabProps): ReactElement | null {
   useEffect(() => {
     installCss()
     installRightSidebarCss()
   }, [])
+  const [active, setActive] = useState(() => isPluginActive())
+  useEffect(() => subscribePluginActive(setActive), [])
 
   const { api, t, openBranchInSidebar } = props
   const { hubSessionId, cwd } = useResolvedContext(props)
@@ -527,7 +533,11 @@ export function RunningBranchesSidebarTab(props: RunningBranchesSidebarTabProps)
   const selectedBranchRef = useRef('')
   useEffect(() => { selectedBranchRef.current = selectedBranchId }, [selectedBranchId])
 
-  const { snapshot, loading, refreshing, lastRefreshedAt, error, refresh } = useRunningBranches(api, cwd, hubSessionId)
+  const { snapshot, loading, refreshing, lastRefreshedAt, error, refresh } = useRunningBranches(
+    api,
+    active ? cwd : '',
+    active ? hubSessionId : '',
+  )
 
   const refreshDetailCatalog = useCallback(async () => {
     try {
@@ -764,6 +774,7 @@ export function RunningBranchesSidebarTab(props: RunningBranchesSidebarTabProps)
   }, [quickActions])
 
   const completedOpen = completedOpenOverride ?? true
+  if (!active) return null
 
   // ---- Shared Branch Detail mode (matches SuperMemory main panel's branch detail) ----
   if (selectedBranchId) {
@@ -1130,7 +1141,7 @@ function registerIntoScope(
   tabs: SidebarRightTabsLike,
   sidebarRight: SidebarRightLike,
   options: AttachRightSidebarOptions,
-): void {
+): () => void {
   const { api, t, resolveCwd, selectPanel } = options
   const openTab = (): void => {
     try {
@@ -1143,7 +1154,12 @@ function registerIntoScope(
     api.openNativeBranch(branchSessionId)
   }
 
-  scope.effect(() => tabs.register({
+  const disposers: Array<() => void> = []
+  const track = (disposer: unknown): void => {
+    if (typeof disposer === 'function') disposers.push(disposer as () => void)
+  }
+
+  track(tabs.register({
     id: RIGHT_BRANCHES_ID,
     kind: RIGHT_BRANCHES_KIND,
     multiple: false,
@@ -1156,44 +1172,74 @@ function registerIntoScope(
       description: () => t('rightSidebar.guideDesc'),
       icon: SupermemoryIcon,
     }],
-  }), 'supermemory: right-sidebar tab type')
+  }))
 
-  scope.effect(() => scope.slots.inject('sidebar.right.pane.tab', () => scope.slots.register({
+  track(scope.slots.inject('sidebar.right.pane.tab', () => scope.slots.register({
     name: 'sidebar.right.pane.tab',
     key: RIGHT_BRANCHES_ID,
     locale: NS,
     inject: () => ({ api, resolveCwd, selectPanel, openBranchInSidebar }),
-  }, RunningBranchesSidebarTab as never)), 'supermemory: right-sidebar tab body')
+  }, RunningBranchesSidebarTab as never)))
 
-  scope.effect(() => scope.slots.inject('conversation.session.header.utilities', () => scope.slots.register({
+  track(scope.slots.inject('conversation.session.header.utilities', () => scope.slots.register({
     name: 'conversation.session.header.utilities',
     id: 'supermemory-running-branches',
     order: 20,
     locale: NS,
     inject: () => ({ api, resolveCwd, openTab }),
-  }, RunningBranchesHeaderButton as never)), 'supermemory: right-sidebar header utility')
+  }, RunningBranchesHeaderButton as never)))
+
+  let disposed = false
+  const disposeAll = (): void => {
+    if (disposed) return
+    disposed = true
+    for (let i = disposers.length - 1; i >= 0; i -= 1) {
+      try { disposers[i]() } catch { /* isolated disposer */ }
+    }
+    disposers.length = 0
+  }
+  if (typeof scope.effect === 'function') {
+    scope.effect(() => disposeAll, 'supermemory: right-sidebar bundle')
+  }
+  return disposeAll
 }
 
 /**
  * Mount the right-sidebar tab and session-header utility button when running on
  * a DSH 0.3 shell that provides `sidebarRight` and `sidebarRightTabs`.
  * On DSH 0.2 (where those services do not exist), this is a clean no-op.
+ * Returns a disposer that tears down the scope and every registered surface.
  */
-export function attachRightSidebar(ctx: Context, options: AttachRightSidebarOptions): void {
+export function attachRightSidebar(ctx: Context, options: AttachRightSidebarOptions): () => void {
   const injectable = ctx as unknown as {
     inject?: (deps: readonly string[], callback: (scope: Context) => void) => unknown
   }
+  let disposed = false
+  const disposers: Array<() => void> = []
   if (typeof injectable.inject === 'function') {
-    injectable.inject(['sidebarRight', 'sidebarRightTabs'], (scope) => {
+    const handle = injectable.inject(['sidebarRight', 'sidebarRightTabs'], (scope) => {
+      if (disposed) return
       const tabs = (scope.get('sidebarRightTabs') ?? scope.sidebarRightTabs) as SidebarRightTabsLike | undefined
       const sidebarRight = (scope.get('sidebarRight') ?? scope.sidebarRight) as SidebarRightLike | undefined
       if (!tabs || !sidebarRight) return
-      registerIntoScope(scope, tabs, sidebarRight, options)
+      disposers.push(registerIntoScope(scope, tabs, sidebarRight, options))
     })
-    return
+    return () => {
+      if (disposed) return
+      disposed = true
+      for (let i = disposers.length - 1; i >= 0; i -= 1) {
+        try { disposers[i]() } catch { /* isolated disposer */ }
+      }
+      disposers.length = 0
+      if (typeof handle === 'function') {
+        try { (handle as () => void)() } catch { /* isolated disposer */ }
+      } else if (handle && typeof (handle as { dispose?: () => unknown }).dispose === 'function') {
+        try { void Promise.resolve((handle as { dispose: () => unknown }).dispose()).catch(() => {}) } catch { /* isolated disposer */ }
+      }
+    }
   }
   const tabs = (ctx.get('sidebarRightTabs') ?? ctx.sidebarRightTabs) as SidebarRightTabsLike | undefined
   const sidebarRight = (ctx.get('sidebarRight') ?? ctx.sidebarRight) as SidebarRightLike | undefined
-  if (!tabs || !sidebarRight) return
-  registerIntoScope(ctx, tabs, sidebarRight, options)
+  if (!tabs || !sidebarRight) return () => {}
+  return registerIntoScope(ctx, tabs, sidebarRight, options)
 }

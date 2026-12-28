@@ -4,6 +4,7 @@
  */
 import { createElement as h, type ReactNode } from 'react'
 import { BranchList, Button, tagChips } from './primitives.ts'
+import { workspaceIdentityOf } from './row-helpers.ts'
 import type {
   AgentPresetView,
   HubBranchView,
@@ -18,8 +19,10 @@ export interface HubTabProps {
   t: TranslateFn
   sessionId: string
   isSelectedFromRail?: boolean
-  workspaces: Array<{ id: string; path: string; title?: string }>
+  workspaces: Array<{ workspaceId?: string; id?: string; path: string; title?: string }>
   launchCwd: string
+  /** Stable selected Workspace key (workspaceId on 0.4+, legacy id/path otherwise). */
+  launchWorkspaceKey: string
   changeWorkspace: (path: string) => void
   presets: AgentPresetView[]
   catalog?: ModelCatalogView
@@ -87,18 +90,24 @@ export function renderHubTab(p: HubTabProps): ReactNode {
       h('label', { key: 'ws', className: 'sm-opt' },
         h('span', { key: 'label', className: 'sm-opt-label' }, t('launch.workspace')),
         h('select', {
-          key: 'select', className: 'sm-opt-select', value: p.launchCwd,
+          key: 'select', className: 'sm-opt-select', value: p.launchWorkspaceKey,
           onChange: (event: { target: { value: string } }) => p.changeWorkspace(event.target.value),
         },
           p.workspaces.length === 0
-            ? h('option', { key: 'current', value: p.launchCwd }, p.launchCwd || '—')
+            ? h('option', { key: 'current', value: p.launchWorkspaceKey }, p.launchCwd || '—')
             : [
-                ...(p.launchCwd && !p.workspaces.some((workspace) => workspace.path === p.launchCwd)
-                  ? [h('option', { key: 'current', value: p.launchCwd }, p.launchCwd)]
+                ...(p.launchCwd && !p.workspaces.some((workspace) =>
+                  workspaceIdentityOf(workspace) === p.launchWorkspaceKey || workspace.path === p.launchCwd)
+                  ? [h('option', { key: 'current', value: p.launchWorkspaceKey }, p.launchCwd)]
                   : []),
-                ...p.workspaces.map((workspace) =>
-                  h('option', { key: workspace.id, value: workspace.path }, workspace.title || workspace.path),
-                ),
+                ...p.workspaces.map((workspace) => {
+                  const key = workspaceIdentityOf(workspace)
+                  return h('option', {
+                    key,
+                    value: key,
+                    title: workspace.path,
+                  }, workspace.title || workspace.path)
+                }),
               ],
         ),
       ),

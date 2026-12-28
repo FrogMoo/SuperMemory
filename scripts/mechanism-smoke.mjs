@@ -6593,15 +6593,15 @@ const { collectBranchRestoreTargets, restoreBranchSessions, renderBranchRestoreS
   }
   assert.ok(ahs.CAPABILITY_PROFILES.minimal.deny.includes('document_render'), 'minimal still denies document_render')
   assert.ok(ahs.CAPABILITY_PROFILES.read.deny.includes('document_convert') && ahs.CAPABILITY_PROFILES.read.deny.includes('document_recalculate'), 'read still denies document convert/recalculate')
-  // b) engines.dsh closes the 0.4 prerelease leak
+  // b) engines.dsh covers 0.2/0.3/0.4 (incl. 0.4.0-alpha.1) and closes the 0.5 prerelease leak
   const pkg = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'))
-  assert.equal(pkg.engines.dsh, '>=0.2.0 <0.4.0-0', 'engines.dsh upper bound is -0 (excludes 0.4.0 alpha/rc)')
+  assert.equal(pkg.engines.dsh, '>=0.2.0 <0.5.0-0', 'engines.dsh upper bound is <0.5.0-0 (covers 0.4.x, excludes 0.5.0 alpha/rc)')
   for (const f of ['README.md', 'INSTALL.md', 'docs/architecture.md', 'docs/release.md']) {
     const doc = readFileSync(new URL('../' + f, import.meta.url), 'utf8')
-    assert.ok(doc.includes('>=0.2.0 <0.4.0-0'), f + ' quotes the -0 upper bound')
-    assert.ok(!doc.includes('>=0.2.0 <0.4.0`') && !doc.includes('>=0.2.0 <0.4.0（'), f + ' has no stale open upper bound')
+    assert.ok(doc.includes('>=0.2.0 <0.5.0-0'), f + ' quotes the <0.5.0-0 upper bound')
+    assert.ok(!doc.includes('>=0.2.0 <0.5.0`') && !doc.includes('>=0.2.0 <0.5.0（'), f + ' has no stale open upper bound')
   }
-  ok('DSH0.3-2h 旧名/engines：office_* 从能力与中枢执行清单移除（document_* 保留）；engines.dsh=<0.4.0-0 且文档一致')
+  ok('DSH0.4 engines 与旧名：office_* 已清除（document_* 保留）；engines.dsh=>=0.2.0 <0.5.0-0 且文档一致')
 }
 
 {
@@ -6627,6 +6627,1046 @@ const { collectBranchRestoreTargets, restoreBranchSessions, renderBranchRestoreS
   assert.ok(team.description.includes('dsh-base 全局行'), 'team_task_* evidence names the dsh-base global line: ' + team.description)
   assert.ok(!team.description.includes('由 preset 挂载'), 'team_task_* evidence no longer claims preset mount')
   ok('DSH0.3-2i 证据文案：team_task_* 说明为 dsh-base 全局行挂载，不再声称 preset 挂载')
+}
+
+// ---- DSH 0.4.0-alpha.1 compatibility regressions ----
+{
+  const { forkFromParent } = await import('../src/dispatch.ts')
+  const { attachWebui } = await import('../src/webui.ts')
+  const { attachBranchToWorkspace, unarchiveLegacyBranches } = await import('../src/workspace.ts')
+  const { resolveWorkspaceCwdFromSnapshot } = await import('../src/client/panel/row-helpers.ts')
+  const ahs = await import('../src/capabilities.ts')
+  const hp = await import('../src/hub-policy.ts')
+
+  // 1) forkFromParent uses readonlyView().fork(childId, { at: cut - 1, meta }) + agents.createFromData() on DSH 0.4+
+  const forkCalls = []
+  const createFromDataCalls = []
+  let legacyCreateCalled = 0
+  const forkedModelState = { selected: undefined }
+  const fakeDsh04ForkCtx = {
+    agents: {
+      get: (id) => (id === 'parent-04'
+        ? {
+            session: {
+              readonlyView: () => ({
+                fork: async (childId, opts) => {
+                  forkCalls.push({ childId, opts })
+                  return { header: { id: childId }, close: async () => {} }
+                },
+              }),
+            },
+          }
+        : undefined),
+      turnBoundaryOf: () => ({ openTurnStartSeq: 4, lastTurn: 1 }),
+      create: async () => {
+        legacyCreateCalled++
+        throw new Error('AGENT_INVALID_OPTIONS: ctx.agents.create() starts an empty Session')
+      },
+      createFromData: async (data, opts) => {
+        createFromDataCalls.push({ data, opts })
+        return {
+          agent: {
+            id: data.header.id,
+            ctx: {},
+            session: { header: { cwd: '/tmp' } },
+            model: {
+              current: () => forkedModelState.selected,
+              select: (s) => { forkedModelState.selected = s },
+            },
+          },
+          dispose: async () => {},
+        }
+      },
+    },
+  }
+  const forkWarns04 = []
+  const forkResult04 = await forkFromParent(
+    fakeDsh04ForkCtx,
+    { dispatches: table(), topicsets: table(), modelDefaults: table() },
+    'parent-04',
+    '/tmp',
+    { provider: 'deepseek-official', model: 'deepseek-flash' },
+    { presetId: 'standard' },
+    ahs.resolveCapabilities('read'),
+    { warn: (m) => forkWarns04.push(m) },
+  )
+  assert.ok(forkResult04 && forkResult04.sessionId.startsWith('fork-'), 'DSH 0.4 fork succeeds via readonlyView().fork + createFromData')
+  assert.equal(legacyCreateCalled, 0, 'DSH 0.4 fork never calls ctx.agents.create with seed/isSeeded')
+  assert.equal(forkCalls.length, 1, 'readonlyView().fork called once')
+  assert.equal(forkCalls[0].opts.at, 3, 'inclusive fork seq is openTurnStartSeq - 1')
+  assert.equal(forkCalls[0].opts.meta.origin, 'side', 'fork meta carries origin=side')
+  assert.equal('isSeeded' in forkCalls[0].opts.meta, false, 'fork meta does not pass isSeeded')
+  assert.equal(forkCalls[0].opts.meta.agentPreset, 'standard', 'fork meta carries agentPreset')
+  assert.equal(createFromDataCalls.length, 1, 'agents.createFromData called once')
+  assert.equal(createFromDataCalls[0].opts.mode, 'create', 'createFromData passes mode=create (0.3 compat, 0.4 ignores)')
+  assert.equal(forkWarns04.length, 0, 'DSH 0.4 fork produces zero warnings')
+
+  // 1b) openTurnStartSeq === 0 skips fork cleanly without calling fork(-1)
+  const zeroForkWarns = []
+  let zeroForkCalls = 0
+  const zeroForkRes = await forkFromParent(
+    {
+      agents: {
+        get: () => ({ session: { readonlyView: () => ({ fork: async () => { zeroForkCalls++; return {} } }) } }),
+        turnBoundaryOf: () => ({ openTurnStartSeq: 0, lastTurn: 0 }),
+        createFromData: async () => { throw new Error('must not be called') },
+      },
+    },
+    { dispatches: table(), topicsets: table(), modelDefaults: table() },
+    'parent-zero',
+    '/tmp',
+    { provider: 'deepseek-official', model: 'deepseek-flash' },
+    { presetId: undefined },
+    ahs.resolveCapabilities('read'),
+    { warn: (m) => zeroForkWarns.push(m) },
+  )
+  assert.equal(zeroForkRes, undefined, 'cut === 0 skips fork cleanly')
+  assert.equal(zeroForkCalls, 0, 'fork() is never invoked with negative seq')
+  assert.ok(zeroForkWarns.some((m) => m.includes('no completed events')), 'cut === 0 logs explicit skip warning')
+
+  // 2) webui carrier=auto registers route with auth='anonymous' for DSH 0.4+ WebServer
+  const registeredRoutes = []
+  const fakeWebServer = {
+    port: 3999,
+    protocol: 'http:',
+    register: (route) => { registeredRoutes.push(route); return () => {} },
+  }
+  const disposeWeb = attachWebui(
+    {
+      get: (name) => (name === 'webServer' ? fakeWebServer : undefined),
+      effect: (fn) => { const cleanup = fn(); return () => { if (typeof cleanup === 'function') cleanup() } },
+    },
+    { memories: table(), topicsets: table(), dispatches: table(), hubs: table(), meta: table() },
+    { enabled: true, token: 'test-key', carrier: 'auto' },
+    { warn: () => {}, info: () => {} },
+  )
+  assert.equal(registeredRoutes.length, 1, 'carrier=auto registers one prefix route on host webServer')
+  assert.equal(registeredRoutes[0].auth, 'anonymous', 'host webServer route declares auth=anonymous for ?k= token gate')
+  disposeWeb()
+
+  // 3) workspace.ts prefers resolveBySession(parentSessionId) and scans findByMainDirectory() in DSH 0.4+
+  const attachedTo = []
+  const wsA = { id: 'ws-a', sessionIds: ['branch-a1'], attachSession: async (sid) => { attachedTo.push({ ws: 'ws-a', sid }) } }
+  const wsB = { id: 'ws-b', sessionIds: ['hub-b1', 'branch-b1'], attachSession: async (sid) => { attachedTo.push({ ws: 'ws-b', sid }) } }
+  const multiWsRegistry = {
+    resolveByPath: async () => wsA,
+    resolveBySession: (sid) => (sid === 'hub-b1' ? wsB : undefined),
+    findByMainDirectory: async () => [wsA, wsB],
+    create: async () => wsA,
+    archivedSessionIds: ['branch-a1', 'branch-b1'],
+    unarchiveSession: async (sid) => { unarchivedIds.push(sid) },
+  }
+  const unarchivedIds = []
+  await attachBranchToWorkspace(
+    { get: (name) => (name === 'workspaceRegistry' ? multiWsRegistry : undefined) },
+    'branch-new',
+    '/shared/dir',
+    { warn: () => {}, info: () => {} },
+    'hub-b1',
+  )
+  assert.deepEqual(attachedTo, [{ ws: 'ws-b', sid: 'branch-new' }], 'attachBranchToWorkspace attaches to parent session workspace when multiple workspaces share main directory')
+
+  // 3b) explicit workspaceId wins over path lookup (panel-created sessions); an
+  // invalid explicit target must fail rather than silently attach to another
+  // shared-directory workspace, and a parent attach failure must not fall back.
+  const explicitAttached = []
+  const exactWsA = { id: 'ws-a', attachSession: async (sid) => { explicitAttached.push({ ws: 'ws-a', sid }) } }
+  const exactWsB = { id: 'ws-b', attachSession: async (sid) => { explicitAttached.push({ ws: 'ws-b', sid }) } }
+  const exactRegistry = {
+    resolveByPath: async () => exactWsA,
+    get: (id) => (id === 'ws-a' ? exactWsA : id === 'ws-b' ? exactWsB : undefined),
+    resolveBySession: () => exactWsA,
+    create: async () => exactWsA,
+  }
+  const exactCtx = { get: (name) => (name === 'workspaceRegistry' ? exactRegistry : undefined) }
+  await attachBranchToWorkspace(exactCtx, 'branch-exact', '/shared/dir', { warn: () => {}, info: () => {} }, undefined, 'ws-b')
+  assert.deepEqual(explicitAttached, [{ ws: 'ws-b', sid: 'branch-exact' }], 'explicit workspaceId attaches to the exact workspace, not resolveByPath first')
+  let invalidPathLookups = 0
+  const invalidRegistry = {
+    resolveByPath: async () => { invalidPathLookups += 1; return exactWsA },
+    get: () => undefined,
+    create: async () => exactWsA,
+  }
+  await assert.rejects(
+    () => attachBranchToWorkspace({ get: (name) => (name === 'workspaceRegistry' ? invalidRegistry : undefined) }, 'branch-missing', '/shared/dir', { warn: () => {}, info: () => {} }, undefined, 'ws-missing'),
+    /workspace ws-missing not found/,
+    'unknown explicit workspaceId is reported',
+  )
+  assert.equal(invalidPathLookups, 0, 'unknown explicit workspaceId never falls back to a path guess')
+  let parentFailurePathLookups = 0
+  const parentFailureRegistry = {
+    resolveByPath: async () => { parentFailurePathLookups += 1; return exactWsA },
+    resolveBySession: () => ({ id: 'ws-b', attachSession: async () => { throw new Error('owned elsewhere') } }),
+    create: async () => exactWsA,
+  }
+  await assert.rejects(
+    () => attachBranchToWorkspace({ get: (name) => (name === 'workspaceRegistry' ? parentFailureRegistry : undefined) }, 'branch-owned', '/shared/dir', { warn: () => {}, info: () => {} }, 'hub-b'),
+    /owned elsewhere/,
+    'parent-workspace attach failure is surfaced',
+  )
+  assert.equal(parentFailurePathLookups, 0, 'parent-workspace attach failure never falls back to a shared-directory path guess')
+
+  // 3c) panel-created hub/topic-set sessions forward options.workspaceId to the
+  // exact workspace attachment (DSH 0.4 shared main directories).
+  const panelAttached = []
+  const panelWsA = { id: 'ws-a', attachSession: async (sid) => { panelAttached.push({ ws: 'ws-a', sid }) } }
+  const panelWsB = { id: 'ws-b', attachSession: async (sid) => { panelAttached.push({ ws: 'ws-b', sid }) } }
+  const panelRegistry = {
+    resolveByPath: async () => panelWsA,
+    get: (id) => (id === 'ws-a' ? panelWsA : id === 'ws-b' ? panelWsB : undefined),
+    resolveBySession: () => panelWsA,
+    create: async () => panelWsA,
+  }
+  const panelServices = {
+    agents: {
+      create: async (opts) => ({ agent: modelAgent(opts.sessionId, opts.agentOptions) }),
+      get: () => undefined,
+    },
+    agentDefaultModel: { currentSelection: () => ({ provider: 'qa', model: 'qa-model' }) },
+    sessions: { get: () => undefined },
+    workspaceRegistry: panelRegistry,
+  }
+  const sharedCwd = 'F:\\shared-dir'
+  const hubSvc = new SupermemoryPanelService(fakeStore(), serviceCtx(panelServices))
+  const exactHub = await hubSvc.createHubSession(sharedCwd, { workspaceId: 'ws-b' }, '')
+  assert.equal(exactHub.status, 'ok', 'panel createHubSession accepts options.workspaceId')
+  assert.deepEqual(panelAttached.at(-1), { ws: 'ws-b', sid: exactHub.id }, 'panel-created hub attaches to the selected workspaceId')
+  const tsStore = fakeStore({
+    topicsets: [['ts-exact', {
+      workspaceKey: sharedCwd, title: '精确工作区', summary: '', keywords: [], status: 'active', members: [], createdAt: 1, updatedAt: 1,
+    }]],
+  })
+  const tsSvc = new SupermemoryPanelService(tsStore, serviceCtx(panelServices))
+  const exactTs = await tsSvc.createTopicSetSession(sharedCwd, ['ts-exact'], { workspaceId: 'ws-b' }, '')
+  assert.equal(exactTs.status, 'ok', 'panel createTopicSetSession accepts options.workspaceId')
+  assert.deepEqual(panelAttached.at(-1), { ws: 'ws-b', sid: exactTs.id }, 'panel-created topic-set session attaches to the selected workspaceId')
+
+  const unarchRes = await unarchiveLegacyBranches(
+    { get: (name) => (name === 'workspaceRegistry' ? multiWsRegistry : undefined) },
+    { cwd: '/shared/dir', store: { meta: table(), topicsets: table(), dispatches: table(), hubs: table(), sessionTitles: table() } },
+  )
+  assert.deepEqual(unarchRes.unarchived.sort(), ['branch-a1', 'branch-b1'], 'unarchiveLegacyBranches scans all workspaces via findByMainDirectory')
+
+  // 4) row-helpers resolves workspace by exact session ownership / recentWorkspace (real DSH 0.4 WorkspaceSnapshot has no activeId)
+  const { recentWorkspaceOf } = await import('../src/client/panel/row-helpers.ts')
+  assert.equal(
+    resolveWorkspaceCwdFromSnapshot('s-04', {
+      items: [
+        { workspaceId: 'ws-01', path: '/other', sessionIds: ['s-01'] },
+        { workspaceId: 'ws-04', path: '/target-04', sessionIds: ['s-04'] },
+      ],
+    }),
+    '/target-04',
+    'resolveWorkspaceCwdFromSnapshot matches exact session ownership in DSH 0.4 WorkspaceView',
+  )
+  assert.equal(
+    resolveWorkspaceCwdFromSnapshot('missing-session', {
+      items: [
+        { workspaceId: 'ws-01', path: '/other', sessionIds: ['s-01'] },
+        { workspaceId: 'ws-04', path: '/target-04', sessionIds: ['s-04'] },
+      ],
+    }),
+    '',
+    'resolveWorkspaceCwdFromSnapshot refuses to guess when multiple workspaces exist and session is unknown',
+  )
+  assert.deepEqual(
+    recentWorkspaceOf(
+      [
+        { workspaceId: 'ws-01', path: '/other', sessionIds: ['s-01'] },
+        { workspaceId: 'ws-04', path: '/target-04', sessionIds: ['s-04'] },
+      ],
+      { 's-01': { updatedAt: 100 }, 's-04': { updatedAt: 500 } },
+    ),
+    { workspaceId: 'ws-04', path: '/target-04' },
+    'recentWorkspaceOf resolves most recently active workspace without activeId',
+  )
+
+  // 5) capabilities + hub-policy DSH 0.4 tool catalog updates
+  assert.ok(ahs.CAPABILITY_PROFILES.minimal.deny.includes('cordis_inspect'), 'minimal denies cordis_inspect')
+  assert.ok(ahs.CAPABILITY_PROFILES.minimal.deny.includes('session_send_message'), 'minimal denies session_send_message')
+  assert.ok(ahs.CAPABILITY_PROFILES.read.deny.includes('session_send_message'), 'read denies session_send_message')
+  assert.ok(ahs.CAPABILITY_PROFILES.read.deny.includes('load_workspace_dependencies'), 'read denies load_workspace_dependencies')
+  assert.ok(ahs.CAPABILITY_PROFILES.read.deny.includes('plugin_manager'), 'read denies plugin_manager')
+  assert.ok(ahs.CAPABILITY_PROFILES['read-write'].deny.includes('plugin_manager'), 'read-write denies plugin_manager')
+  assert.ok(!ahs.CAPABILITY_PROFILES.minimal.deny.includes('workflow'), 'retired workflow removed from minimal deny')
+  assert.ok(hp.HOST_SESSION_TOOLS.includes('cordis_inspect'), 'cordis_inspect in HOST_SESSION_TOOLS')
+  const builtinNames = hp.BUILTIN_HUB_CATALOG.flatMap((g) => g.items.map((i) => i.name))
+  assert.ok(builtinNames.includes('cordis_inspect'), 'cordis_inspect in BUILTIN_HUB_CATALOG')
+  assert.ok(!builtinNames.includes('cordis_inspect_list') && !builtinNames.includes('cordis_inspect_query'), 'old split cordis_inspect_* names replaced')
+  assert.ok(!builtinNames.includes('ralph') && !hp.HUB_EXECUTION_TOOLS.includes('workflow'), 'retired ralph/workflow removed from hub catalog')
+
+  ok('DSH 0.4.0-alpha.1 兼容回归：readonlyView().fork+createFromData / webui auth=anonymous / 多工作区 resolveBySession+findByMainDirectory / workspaceId / cordis_inspect 等工具目录')
+}
+
+// ---- DSH 0.4.0-rc.1 compatibility regression tests ----
+{
+  const { sessionPersistenceOf } = await import('../src/services.ts')
+  const {
+    attachSessionDeletion, extractSessionIds, purgeDeletedSessions, releaseStoppedBranches,
+  } = await import('../src/session-cleanup.ts')
+  const { branchHandles } = await import('../src/dispatch.ts')
+  const { trackOwnedHandle, ownedHandleOf, untrackOwnedHandle } = await import('../src/owned-handles.ts')
+
+  // 1) sessionPersistenceOf structural reader
+  const fakePersistence = { open: async () => ({ read: async () => ({ events: [] }), close: async () => {} }) }
+  assert.equal(sessionPersistenceOf({ get: (k) => (k === 'sessionPersistence' ? fakePersistence : undefined) }), fakePersistence)
+  assert.equal(sessionPersistenceOf({ sessionPersistence: fakePersistence }), fakePersistence)
+  assert.equal(sessionPersistenceOf({}), undefined)
+
+  // 2) extractSessionIds handles both 0.4.0-rc.1 `{ sessionIds }` and 0.4.0-alpha.1 `{ sessionId }`
+  assert.deepEqual(extractSessionIds({ sessionIds: ['s-1', ' s-2 ', 's-1', ''] }), ['s-1', 's-2'])
+  assert.deepEqual(extractSessionIds({ sessionId: 's-legacy' }), ['s-legacy'])
+  assert.deepEqual(extractSessionIds(undefined), [])
+
+  // 3) workspace/session-stop releases plugin-held branchHandles (cancels running + disposes handle)
+  let cancelled = false
+  let disposed = false
+  let keptDisposed = false
+  branchHandles.set('branch-del', {
+    agent: { status: 'running', cancel: () => { cancelled = true } },
+    dispose: async () => { disposed = true },
+  })
+  branchHandles.set('branch-keep', {
+    agent: { status: 'idle', cancel: () => {} },
+    dispose: async () => { keptDisposed = true },
+  })
+  let hubCancelled = false
+  let hubDisposed = false
+  let hubKeptDisposed = false
+  trackOwnedHandle('hub-del', {
+    agent: { status: 'running', cancel: () => { hubCancelled = true } },
+    dispose: async () => { hubDisposed = true },
+  })
+  trackOwnedHandle('hub-keep', {
+    agent: { status: 'idle', cancel: () => {} },
+    dispose: async () => { hubKeptDisposed = true },
+  })
+
+  // 4) attachSessionDeletion + purgeDeletedSessions cleans runtime state and preserves durable knowledge
+  const listeners = new Map()
+  const mockCtx = {
+    on(event, fn) {
+      listeners.set(event, fn)
+      return () => { listeners.delete(event) }
+    },
+  }
+  const delStore = {
+    hubs: table([
+      ['hub-del', { workspaceKey: 'ws', sessionId: 'hub-del', title: '被删中枢', source: 'panel', lastSource: 'panel', createdAt: 1, updatedAt: 1 }],
+      ['hub-keep', { workspaceKey: 'ws', sessionId: 'hub-keep', title: '保留中枢', source: 'panel', lastSource: 'panel', createdAt: 1, updatedAt: 1 }],
+    ]),
+    sessionTitles: table([
+      ['hub-del', { workspaceKey: 'ws', sessionId: 'hub-del', kind: 'hub', state: 'named', desiredTitle: '中枢', autoTitle: '', desiredFull: '', topic: '', lastWrittenTitle: '', source: '', attempts: 0, lastError: '', lockedReason: '', createdAt: 1, updatedAt: 1 }],
+      ['branch-del', { workspaceKey: 'ws', sessionId: 'branch-del', kind: 'branch', state: 'named', desiredTitle: '分支', autoTitle: '', desiredFull: '', topic: '', lastWrittenTitle: '', source: '', attempts: 0, lastError: '', lockedReason: '', createdAt: 1, updatedAt: 1 }],
+      ['branch-keep', { workspaceKey: 'ws', sessionId: 'branch-keep', kind: 'branch', state: 'named', desiredTitle: '保留分支', autoTitle: '', desiredFull: '', topic: '', lastWrittenTitle: '', source: '', attempts: 0, lastError: '', lockedReason: '', createdAt: 1, updatedAt: 1 }],
+    ]),
+    routing: table([
+      ['hub-del', { activeTopicSetId: 'ts-1', driftCount: 0, updatedAt: 1 }],
+      ['hub-keep', { activeTopicSetId: 'ts-1', driftCount: 0, updatedAt: 1 }],
+    ]),
+    hotcache: table([
+      ['branch-del', { recentRelevant: { episodes: [], reqIds: [], memoryIds: [], toolNames: [] }, updatedAt: 1 }],
+      ['hub-keep', { recentRelevant: { episodes: [], reqIds: [], memoryIds: [], toolNames: [] }, updatedAt: 1 }],
+    ]),
+    topicsets: table([
+      ['ts-1', {
+        workspaceKey: 'ws', title: '话题集', summary: '保留', keywords: ['k'], status: 'active',
+        members: [
+          { sessionId: 'hub-del', kind: 'root', title: '', summary: '', status: 'live', modelOverridden: false, lastActiveAt: 1 },
+          { sessionId: 'branch-del', kind: 'fork', title: '被删分支', summary: '', status: 'live', modelOverridden: false, lastActiveAt: 1 },
+          { sessionId: 'branch-keep', kind: 'fork', title: '保留分支', summary: '', status: 'idle', modelOverridden: false, lastActiveAt: 1 },
+        ],
+        shapeFingerprint: '', shapeGeneratedAt: 0, createdAt: 1, updatedAt: 1, lastActiveAt: 1,
+      }],
+    ]),
+    dispatches: table([
+      ['dsp-del', { topicSetId: 'ts-1', groupId: 'grp-del', branchSessionId: 'branch-del', hubSessionId: 'hub-del', task: 't', startSeq: 0, status: 'dispatched', title: '', tags: [], capability: '', createdAt: 1, updatedAt: 1 }],
+      ['dsp-keep', { topicSetId: 'ts-1', branchSessionId: 'branch-keep', hubSessionId: 'hub-keep', task: 'k', startSeq: 0, status: 'delivered', title: '', tags: [], capability: '', createdAt: 1, updatedAt: 1 }],
+    ]),
+    outbox: table([
+      ['ob-del-dsp', { dispatchId: 'dsp-del', kind: 'single', payload: 'p', status: 'pending', enqueuedAt: 1, task: '', topicSetTitle: '', capability: '' }],
+      ['ob-del-grp', { groupId: 'grp-del', kind: 'group', payload: 'g', status: 'pending', enqueuedAt: 1, task: '', topicSetTitle: '', capability: '' }],
+      ['ob-keep', { dispatchId: 'dsp-keep', kind: 'single', payload: 'ok', status: 'confirmed', enqueuedAt: 1, task: '', topicSetTitle: '', capability: '' }],
+    ]),
+    questions: table([
+      ['q-del', { dispatchId: 'dsp-del', branchSessionId: 'branch-del', hubSessionId: 'hub-del', branchTask: '', title: 'q', question: '?', options: [], severity: 'medium', blocking: false, progress: '', defaultPlan: '', status: 'open', createdAt: 1, updatedAt: 1 }],
+      ['q-keep', { dispatchId: 'dsp-keep', branchSessionId: 'branch-keep', hubSessionId: 'hub-keep', branchTask: '', title: 'k', question: '?', options: [], severity: 'low', blocking: false, progress: '', defaultPlan: '', status: 'open', createdAt: 1, updatedAt: 1 }],
+    ]),
+    memories: table([
+      ['mem-1', { workspaceKey: 'ws', title: '用户记忆', text: '永久保留', keywords: [], sourceSessionId: 'branch-del', sourceSeq: 1, status: 'active', version: 1, createdAt: 1, updatedAt: 1 }],
+    ]),
+    meta: table([
+      ['session-titles', { sessionTitlesPendingIds: ['hub-del', 'branch-keep'], sessionTitlesProcessedIds: ['hub-del'] }],
+      ['hub-titles', { hubTitlesPendingIds: ['branch-del', 'hub-keep'] }],
+    ]),
+    signals: table([
+      ['task:del', { workspaceKey: 'ws', pattern: 'task:del', count: 3, lastSeen: 1, examples: [], sequence: [], samples: [JSON.stringify({ sessionId: 'branch-del', dispatchId: 'dsp-del' }), JSON.stringify({ sessionId: 'branch-keep', dispatchId: 'dsp-keep' })], sessions: ['branch-del', 'branch-keep'], dispatches: ['dsp-del', 'dsp-keep'] }],
+      ['task:only-del', { workspaceKey: 'ws', pattern: 'task:only-del', count: 2, lastSeen: 1, examples: [], sequence: [], samples: [JSON.stringify({ sessionId: 'hub-del' })], sessions: ['hub-del'], dispatches: [] }],
+    ]),
+  }
+
+  const detach = attachSessionDeletion(mockCtx, delStore, { info() {}, warn() {} })
+  await listeners.get('workspace/session-stop')({ sessionIds: ['hub-del', 'branch-del'] })
+  assert.equal(cancelled, true, 'running branch must be cancelled on workspace/session-stop')
+  assert.equal(disposed, true, 'branch handle must be disposed to release persistence lock')
+  assert.equal(branchHandles.has('branch-del'), false, 'stopped branch removed from branchHandles')
+  assert.equal(keptDisposed, false, 'unrelated branch handle untouched')
+  assert.equal(branchHandles.has('branch-keep'), true, 'unrelated branch stays in branchHandles')
+  assert.equal(hubCancelled, true, 'running plugin-owned hub must be cancelled on workspace/session-stop')
+  assert.equal(hubDisposed, true, 'plugin-owned hub handle must be disposed to release its persistence write lock')
+  assert.equal(ownedHandleOf('hub-del'), undefined, 'stopped hub removed from owned handles')
+  assert.equal(hubKeptDisposed, false, 'unrelated owned hub handle untouched')
+  assert.ok(ownedHandleOf('hub-keep'), 'unrelated owned hub stays tracked')
+
+  await listeners.get('workspace/session-deleted')({ sessionIds: ['hub-del', 'branch-del'] })
+  assert.equal(delStore.hubs.get('hub-del'), undefined, 'deleted hub removed')
+  assert.ok(delStore.hubs.get('hub-keep'), 'other hub kept')
+  assert.equal(delStore.sessionTitles.get('hub-del'), undefined, 'deleted hub title removed')
+  assert.equal(delStore.sessionTitles.get('branch-del'), undefined, 'deleted branch title removed')
+  assert.ok(delStore.sessionTitles.get('branch-keep'), 'other title kept')
+  assert.equal(delStore.routing.get('hub-del'), undefined, 'deleted routing removed')
+  assert.ok(delStore.routing.get('hub-keep'), 'other routing kept')
+  assert.equal(delStore.hotcache.get('branch-del'), undefined, 'deleted hotcache removed')
+  assert.ok(delStore.hotcache.get('hub-keep'), 'other hotcache kept')
+  assert.deepEqual(delStore.topicsets.get('ts-1').members.map((m) => m.sessionId), ['branch-keep'], 'deleted members stripped while preserving topic set')
+  assert.equal(delStore.dispatches.get('dsp-del'), undefined, 'deleted dispatch removed')
+  assert.ok(delStore.dispatches.get('dsp-keep'), 'other dispatch kept')
+  assert.equal(delStore.outbox.get('ob-del-dsp'), undefined, 'deleted dispatch outbox removed')
+  assert.equal(delStore.outbox.get('ob-del-grp'), undefined, 'deleted hub group outbox removed')
+  assert.ok(delStore.outbox.get('ob-keep'), 'other outbox kept')
+  assert.equal(delStore.questions.get('q-del'), undefined, 'deleted question removed')
+  assert.ok(delStore.questions.get('q-keep'), 'other question kept')
+  assert.ok(delStore.memories.get('mem-1'), 'durable user memories MUST be preserved on session deletion')
+  assert.deepEqual(delStore.signals.get('task:del').sessions, ['branch-keep'], 'deleted session removed from task signal sessions')
+  assert.deepEqual(delStore.signals.get('task:del').dispatches, ['dsp-keep'], 'deleted dispatch removed from task signal dispatches')
+  assert.deepEqual(delStore.signals.get('task:del').samples, [JSON.stringify({ sessionId: 'branch-keep', dispatchId: 'dsp-keep' })], 'deleted session/dispatch samples pruned from task signal')
+  assert.equal(delStore.signals.get('task:only-del'), undefined, 'task signal with no surviving session/sample is removed')
+  assert.deepEqual(delStore.meta.get('session-titles').sessionTitlesPendingIds, ['branch-keep'], 'deleted session removed from session-title pending marker')
+  assert.deepEqual(delStore.meta.get('session-titles').sessionTitlesProcessedIds, ['hub-del'], 'historical processed marker stays untouched')
+  assert.deepEqual(delStore.meta.get('hub-titles').hubTitlesPendingIds, ['hub-keep'], 'deleted session removed from hub-title pending marker')
+
+  // Cleanup test fixture from global branchHandles and detach listeners
+  branchHandles.delete('branch-keep')
+  untrackOwnedHandle('hub-keep')
+  detach()
+  assert.equal(listeners.size, 0, 'detach removes both workspace/session-* listeners')
+  // Verify direct helpers remain idempotent on empty input
+  assert.deepEqual(await releaseStoppedBranches([], { info() {}, warn() {} }), [])
+  const emptyPurge = await purgeDeletedSessions(delStore, [], { info() {}, warn() {} })
+  assert.equal(emptyPurge.sessions, 0)
+  assert.equal(emptyPurge.signals, 0)
+  assert.equal(emptyPurge.metaMarkers, 0)
+
+
+  // 5) panel-created hub handles and chat-resumed handles are tracked and released on stop
+  const panelHubDisposed = []
+  const hubAgents = {
+    create: async (opts) => ({
+      agent: modelAgent(opts.sessionId, opts.agentOptions),
+      dispose: async () => { panelHubDisposed.push(opts.sessionId) },
+    }),
+    get: () => undefined,
+  }
+  const hubSvc = new SupermemoryPanelService(fakeStore(), serviceCtx({
+    agents: hubAgents,
+    agentDefaultModel: { currentSelection: () => ({ provider: 'qa', model: 'qa-model' }) },
+    sessions: { get: () => undefined },
+  }))
+  const createdHub = await hubSvc.createHubSession('F:\\rc1-hub', {}, '')
+  assert.equal(createdHub.status, 'ok', 'rc.1 panel hub creation succeeds')
+  assert.ok(ownedHandleOf(createdHub.id), 'panel-created hub handle is tracked for stop release')
+  await releaseStoppedBranches([createdHub.id], { info() {}, warn() {} })
+  assert.deepEqual(panelHubDisposed, [createdHub.id], 'workspace/session-stop disposes the panel-created hub handle')
+  assert.equal(ownedHandleOf(createdHub.id), undefined, 'released hub handle is untracked')
+
+  const { setPanelMessageFactory } = await import('../src/panel.ts')
+  setPanelMessageFactory((input) => input)
+  try {
+    let chatDisposed = false
+    const chatAgents = {
+      get: () => undefined,
+      resume: async (opts) => {
+        await opts.setup?.({ tools: { restrict: () => () => {} } }, { id: opts.resumeSessionId, session: { id: opts.resumeSessionId, header: { cwd: 'F:\\rc1-chat' }, append: () => {} }, ctx: {} })
+        return {
+          agent: {
+            id: opts.resumeSessionId,
+            session: { id: opts.resumeSessionId, header: { cwd: 'F:\\rc1-chat' }, append: () => {} },
+            model: { current: () => ({ provider: 'qa', model: 'qa-model' }), select: () => {} },
+            followup: () => {},
+          },
+          dispose: async () => { chatDisposed = true },
+        }
+      },
+    }
+    const chatSvc = new SupermemoryPanelService(fakeStore(), serviceCtx({
+      agents: chatAgents,
+      sessions: { get: () => undefined },
+      agentPresets: { defaultId: 'ptc', presetForSession: () => null, mount: async () => {}, resolve: async (id) => ({ id }) },
+      permissionPresets: { set: () => {} },
+      workspaceRegistry: { resolveByPath: async () => ({ attachSession: async () => {} }) },
+    }))
+    const sent = await chatSvc.sendSessionMessage('session-cold-chat', '继续')
+    assert.equal(sent.status, 'ok', 'cold chat resume succeeds: ' + sent.message)
+    assert.ok(ownedHandleOf('session-cold-chat'), 'chat-resumed handle is tracked for stop release')
+    await releaseStoppedBranches(['session-cold-chat'], { info() {}, warn() {} })
+    assert.equal(chatDisposed, true, 'workspace/session-stop disposes the chat-resumed handle')
+    assert.equal(ownedHandleOf('session-cold-chat'), undefined, 'released chat handle is untracked')
+  } finally {
+    setPanelMessageFactory(undefined)
+  }
+
+  ok('DSH 0.4.0-rc.1 兼容回归：sessionPersistenceOf / workspace/session-stop 释放分支句柄 / workspace/session-deleted 级联清理运行态并保留持久记忆')
+}
+
+// ---- Fix 1 & Fix 3: panel ping() + workspace hub default model on new tabs ----
+{
+  const { attachDefaultModelOnCreate } = await import('../src/model-resolve.ts')
+  const { writeModelDefaults } = await import('../src/model-defaults.ts')
+  const { workspaceKeyOf } = await import('../src/store.ts')
+
+  const wsCwd = 'F:\\ws-new-tab-defaults'
+  const wsKey = workspaceKeyOf(wsCwd)
+  const store = fakeStore()
+  await writeModelDefaults(store, wsKey, {
+    hub: { provider: 'step', model: 'step-5-pro', reasoningEffort: 'high' },
+    branch: { provider: 'step', model: 'step-4' },
+  })
+
+  // 1) SupermemoryPanelService.ping() returns { enabled: true } when host is active.
+  const listeners = new Map()
+  const hostDefault = { provider: 'deepseek', model: 'deepseek-flash' }
+  const hostCtx = {
+    ...serviceCtx({
+      agentDefaultModel: { currentSelection: () => hostDefault },
+    }),
+    on: (event, fn) => {
+      const arr = listeners.get(event) ?? []
+      arr.push(fn)
+      listeners.set(event, arr)
+      return () => {
+        const cur = listeners.get(event) ?? []
+        const idx = cur.indexOf(fn)
+        if (idx >= 0) cur.splice(idx, 1)
+      }
+    },
+  }
+  const pingSvc = new SupermemoryPanelService(store, hostCtx)
+  assert.deepEqual(pingSvc.ping(), { enabled: true }, 'host panel service exposes ping() for client liveness check')
+
+  // 2) Native new tab (`agent/created` with source='startup') inherits SuperMemory hub default model
+  //    even when the host factory pre-populated agent.model.current() with the host default.
+  const disposeHook = attachDefaultModelOnCreate(hostCtx, store, { info() {}, warn() {} })
+  const emitCreated = (payload) => {
+    for (const fn of [...(listeners.get('agent/created') ?? [])]) fn(payload)
+  }
+
+  const makeTabAgent = ({ id, cwd, initial, recordedEvents = [], headerExtra = {} }) => {
+    let selected = undefined
+    const recorded = [...recordedEvents]
+    return {
+      get selected() { return selected },
+      agent: {
+        id,
+        session: {
+          id,
+          header: { cwd, delegationDepth: 0, ...headerExtra },
+          snapshotEvents: () => recorded,
+        },
+        model: {
+          current: () => selected ?? initial,
+          select: (sel) => { selected = { ...sel }; recorded.push({ type: 'model/selection', data: sel }) },
+        },
+      },
+    }
+  }
+
+  // Case A: native new tab inheriting host default -> upgraded to SuperMemory workspace hub default!
+  const nativeTab = makeTabAgent({ id: 'session-native-1', cwd: wsCwd, initial: hostDefault })
+  emitCreated({ agent: nativeTab.agent, source: 'startup' })
+  assert.deepEqual(nativeTab.selected, { provider: 'step', model: 'step-5-pro', reasoningEffort: 'high' },
+    'native new tab gets workspace hub default model (with reasoningEffort)')
+
+  // Case B: resumed session -> untouched!
+  const resumedTab = makeTabAgent({ id: 'session-resumed-1', cwd: wsCwd, initial: hostDefault })
+  emitCreated({ agent: resumedTab.agent, source: 'resume' })
+  assert.equal(resumedTab.selected, undefined, 'resumed session is never overwritten by default model hook')
+
+  // Case C: subagent / side / branch-* -> untouched!
+  const subTab = makeTabAgent({ id: 'session-sub-1', cwd: wsCwd, initial: hostDefault, headerExtra: { origin: 'subagent', delegationDepth: 1 } })
+  emitCreated({ agent: subTab.agent, source: 'startup' })
+  assert.equal(subTab.selected, undefined, 'subagent is untouched')
+
+  const branchTab = makeTabAgent({ id: 'branch-abc123', cwd: wsCwd, initial: hostDefault, headerExtra: { origin: 'side' } })
+  emitCreated({ agent: branchTab.agent, source: 'startup' })
+  assert.equal(branchTab.selected, undefined, 'branch/side session is untouched')
+
+  // Case D: tab with explicit non-host-default model -> preserved!
+  const explicitTab = makeTabAgent({ id: 'session-explicit-1', cwd: wsCwd, initial: { provider: 'openai', model: 'gpt-5' } })
+  emitCreated({ agent: explicitTab.agent, source: 'startup' })
+  assert.equal(explicitTab.selected, undefined, 'explicit per-tab model selection is preserved')
+
+  // Case D2: explicit per-tab model is ALSO preserved when hostDefault is undefined!
+  const noHostListeners = new Map()
+  const noHostCtx = {
+    ...serviceCtx({}),
+    on: (event, fn) => {
+      const arr = noHostListeners.get(event) ?? []
+      arr.push(fn)
+      noHostListeners.set(event, arr)
+      return () => { noHostListeners.set(event, (noHostListeners.get(event) ?? []).filter((x) => x !== fn)) }
+    },
+  }
+  const offNoHost = attachDefaultModelOnCreate(noHostCtx, store, { info() {}, warn() {} })
+  const explicitNoHost = makeTabAgent({ id: 'session-explicit-nohost', cwd: wsCwd, initial: { provider: 'openai', model: 'gpt-5' } })
+  for (const fn of [...(noHostListeners.get('agent/created') ?? [])]) fn({ agent: explicitNoHost.agent, source: 'startup' })
+  assert.equal(explicitNoHost.selected, undefined, 'explicit model is preserved even when host default is absent')
+  const blankNoHost = makeTabAgent({ id: 'session-blank-nohost', cwd: wsCwd, initial: undefined })
+  for (const fn of [...(noHostListeners.get('agent/created') ?? [])]) fn({ agent: blankNoHost.agent, source: 'startup' })
+  assert.deepEqual(blankNoHost.selected, { provider: 'step', model: 'step-5-pro', reasoningEffort: 'high' },
+    'blank new tab still receives workspace hub default when host default is absent')
+  offNoHost()
+
+  // Case G: agent/disposed evicts disposed handles and plugin teardown clears branchHandles + ownedHandles
+  const { attachSessionDeletion } = await import('../src/session-cleanup.ts')
+  const { trackOwnedHandle, ownedHandleOf } = await import('../src/owned-handles.ts')
+  const { branchHandles } = await import('../src/dispatch.ts')
+  const lifecycleListeners = new Map()
+  const lifecycleCtx = {
+    on: (event, fn) => {
+      const arr = lifecycleListeners.get(event) ?? []
+      arr.push(fn)
+      lifecycleListeners.set(event, arr)
+      return () => { lifecycleListeners.set(event, (lifecycleListeners.get(event) ?? []).filter((x) => x !== fn)) }
+    },
+  }
+  const offLifecycle = attachSessionDeletion(lifecycleCtx, store, { info() {}, warn() {} })
+  const fakeBranchAgent = { id: 'branch-disposed-1' }
+  const fakeOwnedAgent = { id: 'session-disposed-1' }
+  branchHandles.set('branch-disposed-1', { agent: fakeBranchAgent, dispose: async () => {} })
+  trackOwnedHandle('session-disposed-1', { agent: fakeOwnedAgent, dispose: async () => {} })
+  for (const fn of [...(lifecycleListeners.get('agent/disposed') ?? [])]) {
+    fn({ agent: fakeBranchAgent })
+    fn({ agent: fakeOwnedAgent })
+  }
+  assert.equal(branchHandles.has('branch-disposed-1'), false, 'agent/disposed evicts disposed branch handle')
+  assert.equal(ownedHandleOf('session-disposed-1'), undefined, 'agent/disposed evicts disposed owned handle')
+  branchHandles.set('branch-teardown-1', { agent: { id: 'branch-teardown-1' }, dispose: async () => {} })
+  trackOwnedHandle('session-teardown-1', { agent: { id: 'session-teardown-1' }, dispose: async () => {} })
+  offLifecycle()
+  assert.equal(branchHandles.size, 0, 'plugin teardown clears branchHandles so re-enable never reuses disposed handles')
+  assert.equal(ownedHandleOf('session-teardown-1'), undefined, 'plugin teardown clears ownedHandles')
+
+  // Case E: tab with already-recorded model/selection -> preserved!
+  const recordedTab = makeTabAgent({
+    id: 'session-recorded-1',
+    cwd: wsCwd,
+    initial: hostDefault,
+    recordedEvents: [{ type: 'model/selection', data: hostDefault }],
+  })
+  emitCreated({ agent: recordedTab.agent, source: 'startup' })
+  assert.equal(recordedTab.selected, undefined, 'already-recorded model/selection is preserved')
+
+  // Case F: createHubSession with a host factory that ignores agentOptions and defaults to hostDefault ->
+  //         guardCreatedModel(force:true) STILL records SuperMemory's configured hub default!
+  const forcedCalls = []
+  const hubSvcForce = new SupermemoryPanelService(store, serviceCtx({
+    agentDefaultModel: { currentSelection: () => hostDefault },
+    sessions: { get: () => undefined },
+    agents: {
+      get: () => undefined,
+      create: async (opts) => {
+        const fake = makeTabAgent({ id: opts.sessionId, cwd: wsCwd, initial: hostDefault })
+        forcedCalls.push(fake)
+        return { agent: fake.agent, dispose: async () => {} }
+      },
+    },
+  }))
+  const forcedHub = await hubSvcForce.createHubSession(wsCwd, {}, '')
+  assert.equal(forcedHub.status, 'ok')
+  assert.deepEqual(forcedCalls[0]?.selected, { provider: 'step', model: 'step-5-pro', reasoningEffort: 'high' },
+    'createHubSession forces configured hub default even if host factory pre-populated host default')
+
+  disposeHook()
+  ok('新页签默认模型 + 宿主活性 ping：原生新建页签/createHubSession 均自动应用工作区中枢默认模型，不覆盖续跑/分支/显式选择')
+}
+
+// ---- Regressions #1, #2, #3 & Pre-existing #1 (DSH 0.4.0-rc.1 audit fixes) ----
+{
+  const { followupTopicSet } = await import('../src/panel/sessions.ts')
+  const { setPanelMessageFactory } = await import('../src/panel.ts')
+  const { purgeDeletedSessions } = await import('../src/session-cleanup.ts')
+  const { branchHandles, forkFromParent } = await import('../src/dispatch.ts')
+  const { resolveCapabilities } = await import('../src/capabilities.ts')
+  const { workspaceKeyOf } = await import('../src/store.ts')
+
+  // 1) Regression #1: followupTopicSet fresh branch keeps origin:'side' (hidden from sidebar)
+  //    but NEVER sets parentSession (prevents DSH 0.4 collectDeletionSet cascade delete).
+  const createdMetas = []
+  const attachedPairs = []
+  const wsA = { id: 'ws-a', attachSession: async (sid) => { attachedPairs.push({ ws: 'ws-a', sid }) } }
+  const wsB = { id: 'ws-b', attachSession: async (sid) => { attachedPairs.push({ ws: 'ws-b', sid }) } }
+  const fCwd = 'F:\\ws-followup-no-cascade'
+  const fStore = fakeStore({
+    topicsets: [['ts-fu', {
+      workspaceKey: workspaceKeyOf(fCwd),
+      title: '跟进不级联',
+      summary: '',
+      keywords: [],
+      status: 'active',
+      members: [{ sessionId: 'old-root-1', kind: 'root', title: '旧根会话', summary: '', status: 'offline', lastActiveAt: 1 }],
+      createdAt: 1,
+      updatedAt: 1,
+    }]],
+  })
+  const fCtx = serviceCtx({
+    agentDefaultModel: { currentSelection: () => ({ provider: 'qa', model: 'qa-model' }) },
+    agentPresets: { defaultId: 'ptc', presetForSession: () => null, mount: async () => {}, resolve: async (id) => ({ id }) },
+    workspaceRegistry: {
+      resolveByPath: async () => wsA,
+      resolveBySession: (sid) => (sid === 'old-root-1' ? wsB : undefined),
+      create: async () => wsA,
+    },
+    agents: {
+      get: () => undefined,
+      resume: async () => { throw new Error('old root unavailable') },
+      create: async (opts) => {
+        createdMetas.push(opts.meta)
+        return {
+          agent: {
+            id: opts.sessionId,
+            session: { id: opts.sessionId, header: { cwd: fCwd, ...opts.meta }, append: () => {} },
+            model: { current: () => opts.agentOptions, select: () => {} },
+            followup: () => {},
+          },
+          dispose: async () => {},
+        }
+      },
+    },
+  })
+  setPanelMessageFactory((input) => input)
+  let fuRes
+  try {
+    fuRes = await followupTopicSet({ store: fStore, ctx: fCtx }, fCwd, 'ts-fu', '继续推进')
+  } finally {
+    setPanelMessageFactory(undefined)
+  }
+  assert.equal(fuRes.status, 'ok', 'followupTopicSet creates fresh branch cleanly')
+  assert.equal(createdMetas.length, 1)
+  assert.equal(createdMetas[0].origin, 'side', 'fresh followup branch keeps origin:side to stay hidden from left sidebar')
+  assert.equal(createdMetas[0].parentSession, undefined, 'fresh followup branch MUST NOT set parentSession (avoids DSH 0.4 cascade delete)')
+  assert.equal(attachedPairs[0]?.ws, 'ws-b', 'fresh followup branch still attaches to ownerSessionId workspace')
+  branchHandles.delete(fuRes.id)
+
+  // 2) Regression #2: hub-only deletion preserves live branch dispatch ledger & questions
+  //    (with hubSessionId detached) while dropping undeliverable outbox rows targeting the deleted hub.
+  const hubOnlyStore = {
+    hubs: table([
+      ['hub-gone', { workspaceKey: 'ws', sessionId: 'hub-gone', title: '已删中枢', source: 'panel', lastSource: 'panel', createdAt: 1, updatedAt: 1 }],
+      ['hub-alive', { workspaceKey: 'ws', sessionId: 'hub-alive', title: '存活中枢', source: 'panel', lastSource: 'panel', createdAt: 1, updatedAt: 1 }],
+    ]),
+    sessionTitles: table([
+      ['hub-gone', { workspaceKey: 'ws', sessionId: 'hub-gone', kind: 'hub', state: 'named', desiredTitle: '已删中枢', autoTitle: '', desiredFull: '', topic: '', lastWrittenTitle: '', source: '', attempts: 0, lastError: '', lockedReason: '', createdAt: 1, updatedAt: 1 }],
+      ['branch-alive', { workspaceKey: 'ws', sessionId: 'branch-alive', kind: 'branch', state: 'named', desiredTitle: '活分支', autoTitle: '', desiredFull: '', topic: '', lastWrittenTitle: '', source: '', attempts: 0, lastError: '', lockedReason: '', createdAt: 1, updatedAt: 1 }],
+    ]),
+    routing: table([['hub-gone', { activeTopicSetId: 'ts-h', driftCount: 0, updatedAt: 1 }]]),
+    hotcache: table(),
+    topicsets: table([['ts-h', {
+      workspaceKey: 'ws', title: '话题集', summary: '', keywords: [], status: 'active',
+      members: [
+        { sessionId: 'hub-gone', kind: 'root', title: '', summary: '', status: 'idle', modelOverridden: false, lastActiveAt: 1 },
+        { sessionId: 'branch-alive', kind: 'fork', title: '活分支', summary: '', status: 'idle', modelOverridden: false, lastActiveAt: 2 },
+      ],
+      shapeFingerprint: '', shapeGeneratedAt: 0, createdAt: 1, updatedAt: 1, lastActiveAt: 2,
+    }]]),
+    dispatches: table([
+      ['dsp-hub-gone', { topicSetId: 'ts-h', groupId: 'grp-gone', branchSessionId: 'branch-alive', hubSessionId: 'hub-gone', task: '保留任务台账', startSeq: 0, status: 'delivered', title: '任务标题', tags: ['tag1'], capability: 'read-write', createdAt: 1, updatedAt: 1 }],
+      ['dsp-hub-alive', { topicSetId: 'ts-h', branchSessionId: 'branch-alive', hubSessionId: 'hub-alive', task: '另一中枢任务', startSeq: 5, status: 'dispatched', title: '任务二', tags: [], capability: 'read', createdAt: 2, updatedAt: 2 }],
+    ]),
+    outbox: table([
+      ['ob-dead-hub', { dispatchId: 'dsp-hub-gone', kind: 'single', payload: 'p1', status: 'pending', enqueuedAt: 1, fromSessionId: 'branch-alive', task: '', topicSetTitle: '', capability: '' }],
+      ['ob-dead-grp', { groupId: 'grp-gone', kind: 'group', payload: 'g1', status: 'pending', enqueuedAt: 1, task: '', topicSetTitle: '', capability: '' }],
+      ['ob-live-hub', { dispatchId: 'dsp-hub-alive', kind: 'single', payload: 'p2', status: 'pending', enqueuedAt: 2, fromSessionId: 'branch-alive', task: '', topicSetTitle: '', capability: '' }],
+    ]),
+    questions: table([
+      ['q-hub-gone', { dispatchId: 'dsp-hub-gone', branchSessionId: 'branch-alive', hubSessionId: 'hub-gone', branchTask: '保留任务台账', title: '待回答', question: '选A还是B？', options: ['A', 'B'], severity: 'medium', blocking: true, progress: '', defaultPlan: '', status: 'open', createdAt: 1, updatedAt: 1 }],
+    ]),
+    signals: table([
+      // Bad sample + deleted session -> entire row MUST be deleted (not retained by 'not-json')
+      ['task:bad-sample', { workspaceKey: 'ws', pattern: 'task:bad-sample', count: 2, lastSeen: 9000, examples: [], sequence: [], samples: ['not-json', '{"tools":["read"]}', JSON.stringify({ sessionId: 'hub-gone', at: 9000 })], sessions: ['hub-gone'], dispatches: [] }],
+      // Samples-only reference (sessions: []) -> deleted cleanly
+      ['task:samples-only', { workspaceKey: 'ws', pattern: 'task:samples-only', count: 1, lastSeen: 8000, examples: [], sequence: [], samples: [JSON.stringify({ sessionId: 'hub-gone', at: 8000 })], sessions: [], dispatches: [] }],
+      // Small count recomputation + lastSeen recomputation: 3 occurrences (1 live at=1000, 2 deleted at=9000) -> count=1, lastSeen=1000
+      ['task:small-recalc', { workspaceKey: 'ws', pattern: 'task:small-recalc', count: 3, lastSeen: 9000, examples: [], sequence: [], samples: [JSON.stringify({ sessionId: 'branch-alive', at: 1000 }), JSON.stringify({ sessionId: 'hub-gone', at: 8000 }), JSON.stringify({ sessionId: 'hub-gone', at: 9000 })], sessions: ['branch-alive', 'hub-gone'], dispatches: [] }],
+      // High-frequency conservative deduction: count=12 across 5 live + 1 deleted -> count=11 (not truncated to 5!), lastSeen=4000
+      ['task:high-freq', { workspaceKey: 'ws', pattern: 'task:high-freq', count: 12, lastSeen: 9500, examples: [], sequence: [], samples: [JSON.stringify({ sessionId: 's1', at: 1000 }), JSON.stringify({ sessionId: 's2', at: 2000 }), JSON.stringify({ sessionId: 's3', at: 3000 }), JSON.stringify({ sessionId: 's4', at: 4000 }), JSON.stringify({ sessionId: 'hub-gone', at: 9500 })], sessions: ['s1', 's2', 's3', 's4', 's5', 'hub-gone'], dispatches: [] }],
+    ]),
+    meta: table(),
+  }
+  const hubOnlySummary = await purgeDeletedSessions(hubOnlyStore, ['hub-gone'], { info() {}, warn() {} }, 12345)
+  assert.ok(hubOnlyStore.dispatches.get('dsp-hub-gone'), 'live branch dispatch ledger is KEPT when only hub is deleted')
+  assert.equal(hubOnlyStore.dispatches.get('dsp-hub-gone').hubSessionId, '', 'deleted hub is detached from live branch dispatch row')
+  assert.equal(hubOnlyStore.dispatches.get('dsp-hub-gone').title, '任务标题', 'live branch dispatch metadata stays intact')
+  assert.ok(hubOnlyStore.dispatches.get('dsp-hub-alive'), 'unrelated live hub dispatch stays intact')
+  assert.equal(hubOnlyStore.outbox.get('ob-dead-hub'), undefined, 'undeliverable outbox row targeting deleted hub is removed')
+  assert.equal(hubOnlyStore.outbox.get('ob-dead-grp'), undefined, 'undeliverable group outbox row targeting deleted hub is removed')
+  assert.ok(hubOnlyStore.outbox.get('ob-live-hub'), 'outbox row for live branch targeting another live hub is KEPT')
+  assert.ok(hubOnlyStore.questions.get('q-hub-gone'), 'live branch question is KEPT when only hub is deleted')
+  assert.equal(hubOnlyStore.questions.get('q-hub-gone').hubSessionId, undefined, 'deleted hubSessionId is detached from live branch question')
+  // 3) Regression #3 assertions:
+  assert.equal(hubOnlyStore.signals.get('task:bad-sample'), undefined, 'malformed non-JSON & unattributed samples do not keep a dead signal alive')
+  assert.equal(hubOnlyStore.signals.get('task:samples-only'), undefined, 'signal referenced only via samples is removed when that session is deleted')
+  assert.equal(hubOnlyStore.signals.get('task:small-recalc')?.count, 1, 'small signal count deducts deleted samples (3 -> 1)')
+  assert.equal(hubOnlyStore.signals.get('task:small-recalc')?.lastSeen, 1000, 'signal lastSeen recomputes from surviving samples max at')
+  assert.equal(hubOnlyStore.signals.get('task:high-freq')?.count, 11, 'high-frequency signal uses conservative deduction (12 -> 11) without truncating to 5')
+  assert.equal(hubOnlyStore.signals.get('task:high-freq')?.lastSeen, 4000, 'high-frequency signal lastSeen recomputes to max surviving sample at')
+  assert.equal(hubOnlySummary.signals, 4)
+
+  // 4) Pre-existing #1: forkFromParent works when parent is IDLE (openTurnStartSeq === null, lastTurn >= 1)
+  //    AND when parent is MID-TURN (openTurnStartSeq > 0), and skips when lastTurn === 0.
+  const forkAts = []
+  const makeForkCtx = (parentSession, boundary) => ({
+    get: () => undefined,
+    agents: {
+      get: (id) => (id === 'parent-branch' ? { id, session: parentSession } : undefined),
+      turnBoundaryOf: () => boundary,
+      createFromData: async (data) => ({
+        agent: {
+          id: data.childId,
+          session: { id: data.childId, header: { cwd: 'F:\\ws-fork' }, append: () => {} },
+          model: { current: () => ({ provider: 'qa', model: 'qa-model' }), select: () => {} },
+        },
+        dispose: async () => {},
+      }),
+    },
+  })
+  const makeParentSession = (seq, persistedEventCount) => ({
+    id: 'parent-branch',
+    ...(seq !== undefined ? { seq } : {}),
+    readonlyView: () => ({
+      ...(persistedEventCount !== undefined ? { persistedEventCount } : {}),
+      fork: async (childId, opts) => {
+        forkAts.push({ childId, at: opts.at })
+        return { childId, opts }
+      },
+    }),
+  })
+  // Case A: Idle parent (DSH 0.4 sets openTurnStartSeq=null after turn/end!) with session.seq=6 -> forks at 5!
+  const idleFork = await forkFromParent(
+    makeForkCtx(makeParentSession(6, 6), { openTurnStartSeq: null, lastTurn: 1 }),
+    fakeStore(),
+    'parent-branch',
+    'F:\\ws-fork',
+    { provider: 'qa', model: 'qa-model' },
+    {},
+    resolveCapabilities('read-write'),
+    { warn: () => {} },
+  )
+  assert.ok(idleFork?.sessionId, 'idle parent with openTurnStartSeq=null and lastTurn=1 MUST fork cleanly')
+  assert.equal(forkAts.at(-1)?.at, 5, 'idle parent forks inclusively at session.seq - 1')
+  branchHandles.delete(idleFork.sessionId)
+
+  // Case B: Idle parent without session.seq falls back to readonlyView().persistedEventCount
+  const persistedFork = await forkFromParent(
+    makeForkCtx(makeParentSession(undefined, 8), { openTurnStartSeq: null, lastTurn: 2 }),
+    fakeStore(),
+    'parent-branch',
+    'F:\\ws-fork',
+    { provider: 'qa', model: 'qa-model' },
+    {},
+    resolveCapabilities('read-write'),
+    { warn: () => {} },
+  )
+  assert.ok(persistedFork?.sessionId, 'idle parent falls back to persistedEventCount when session.seq is absent')
+  assert.equal(forkAts.at(-1)?.at, 7, 'persistedEventCount fallback forks at persistedEventCount - 1')
+  branchHandles.delete(persistedFork.sessionId)
+
+  // Case C: Mid-turn parent (openTurnStartSeq=4, session.seq=7) -> forks strictly before open turn (at: 3)
+  const midTurnFork = await forkFromParent(
+    makeForkCtx(makeParentSession(7, 7), { openTurnStartSeq: 4, lastTurn: 2 }),
+    fakeStore(),
+    'parent-branch',
+    'F:\\ws-fork',
+    { provider: 'qa', model: 'qa-model' },
+    {},
+    resolveCapabilities('read-write'),
+    { warn: () => {} },
+  )
+  assert.ok(midTurnFork?.sessionId, 'mid-turn parent forks cleanly before open turn')
+  assert.equal(forkAts.at(-1)?.at, 3, 'mid-turn parent forks inclusively at openTurnStartSeq - 1')
+  branchHandles.delete(midTurnFork.sessionId)
+
+  // Case D: Brand-new parent with zero completed turns (openTurnStartSeq=null, lastTurn=0) -> skips fork
+  const emptyFork = await forkFromParent(
+    makeForkCtx(makeParentSession(0, 0), { openTurnStartSeq: null, lastTurn: 0 }),
+    fakeStore(),
+    'parent-branch',
+    'F:\\ws-fork',
+    { provider: 'qa', model: 'qa-model' },
+    {},
+    resolveCapabilities('read-write'),
+    { warn: () => {} },
+  )
+  assert.equal(emptyFork, undefined, 'parent with zero completed turns skips fork cleanly')
+
+  // 5) DSH 0.4 host-rule mirror (collectDeletionSet + sessionVisible) & Issue A end-to-end:
+  //    hub deleted while branch is in-flight -> branch finishes single + group turns ->
+  //    episodes & terminal dispatches saved, ZERO permanent pending outbox, branch releasable.
+  const collectDeletionSet04 = (rootId, headers) => {
+    const children = new Map()
+    for (const h of headers) {
+      if (h.parentSession === undefined) continue
+      if (h.origin !== 'subagent' && h.origin !== 'side') continue
+      const list = children.get(h.parentSession) ?? []
+      if (!list.includes(h.id)) list.push(h.id)
+      children.set(h.parentSession, list)
+    }
+    const out = [rootId]
+    const seen = new Set(out)
+    for (let i = 0; i < out.length; i += 1) {
+      for (const child of children.get(out[i]) ?? []) {
+        if (!seen.has(child)) { seen.add(child); out.push(child) }
+      }
+    }
+    return out
+  }
+  const followupHeaders = [
+    { id: 'old-root-1', origin: undefined, parentSession: undefined },
+    { id: fuRes.id, origin: createdMetas[0].origin, parentSession: createdMetas[0].parentSession },
+  ]
+  assert.deepEqual(
+    collectDeletionSet04('old-root-1', followupHeaders),
+    ['old-root-1'],
+    'DSH 0.4 collectDeletionSet does NOT cascade-delete followupTopicSet branch when old root is deleted',
+  )
+  const isNativeSidebarVisible04 = (header) => header.origin !== 'subagent' && header.origin !== 'side'
+  assert.equal(isNativeSidebarVisible04(followupHeaders[1]), false, 'origin:side keeps branch hidden from native left sidebar (§1.5)')
+
+  const { settleOpenDispatches, flushObserve } = await import('../src/observe.ts')
+  const { releasableBranches } = await import('../src/dispatch.ts')
+  const inflightStore = {
+    hubs: table([['hub-inflight-gone', { workspaceKey: 'ws', sessionId: 'hub-inflight-gone', title: '运行中被删中枢', source: 'panel', lastSource: 'panel', createdAt: 1, updatedAt: 1 }]]),
+    sessionTitles: table(),
+    routing: table(),
+    hotcache: table(),
+    topicsets: table([['ts-inflight', {
+      workspaceKey: 'ws', title: '中枢被删后分支完成', summary: '', keywords: [], status: 'active',
+      members: [{ sessionId: 'branch-inflight', kind: 'fork', title: '运行中分支', summary: '', status: 'live', modelOverridden: false, lastActiveAt: 1000 }],
+      shapeFingerprint: '', shapeGeneratedAt: 0, createdAt: 1, updatedAt: 1, lastActiveAt: 1000,
+    }]]),
+    dispatches: table([
+      ['dsp-inflight-single', { topicSetId: 'ts-inflight', branchSessionId: 'branch-inflight', hubSessionId: 'hub-inflight-gone', task: '单发任务', startSeq: 0, status: 'dispatched', title: '单发任务', tags: [], capability: 'read-write', createdAt: 10, updatedAt: 10 }],
+      ['dsp-inflight-group', { topicSetId: 'ts-inflight', groupId: 'grp-inflight', branchSessionId: 'branch-inflight', hubSessionId: 'hub-inflight-gone', task: '组内任务', startSeq: 4, status: 'dispatched', title: '组内任务', tags: [], capability: 'read-write', createdAt: 20, updatedAt: 20 }],
+    ]),
+    outbox: table(),
+    episodes: table(),
+    questions: table(),
+    signals: table(),
+    meta: table(),
+  }
+  // Step A: permanently delete the hub while branch-inflight is still running.
+  await purgeDeletedSessions(inflightStore, ['hub-inflight-gone'], { info() {}, warn() {} }, 2000)
+  assert.equal(inflightStore.dispatches.get('dsp-inflight-single')?.hubSessionId, '')
+  assert.equal(inflightStore.dispatches.get('dsp-inflight-group')?.hubSessionId, '')
+
+  // Step B: branch finishes both turns and settleOpenDispatches runs.
+  const inflightEvents = [
+    { seq: 1, type: 'user/message', data: { content: [{ type: 'text', text: '[supermemory-dispatch]\n单发任务' }], source: { kind: 'user' } } },
+    { seq: 2, type: 'assistant/message', data: { message: { content: [{ type: 'text', text: '单发任务已完成。' }] } } },
+    { seq: 3, type: 'turn/end', data: { reason: { kind: 'completed' } } },
+    { seq: 5, type: 'user/message', data: { content: [{ type: 'text', text: '[supermemory-dispatch]\n组内任务' }], source: { kind: 'user' } } },
+    { seq: 6, type: 'assistant/message', data: { message: { content: [{ type: 'text', text: '组内任务已完成。' }] } } },
+    { seq: 7, type: 'turn/end', data: { reason: { kind: 'completed' } } },
+  ]
+  const inflightCtx = {
+    get: (k) => (k === 'sessionPersistence'
+      ? { open: async () => ({ read: async () => ({ events: inflightEvents }), close: async () => {} }) }
+      : undefined),
+    agents: { get: () => undefined },
+  }
+  await settleOpenDispatches(
+    { ctx: inflightCtx, store: inflightStore, config: { enabled: true, maxTokensPolicy: 'deliver-partial' }, logger: { info() {}, warn() {} } },
+    'branch-inflight',
+  )
+  await flushObserve({ ctx: inflightCtx, store: inflightStore, config: { enabled: true, maxTokensPolicy: 'deliver-partial' }, logger: { info() {}, warn() {} } })
+  assert.equal(inflightStore.dispatches.get('dsp-inflight-single')?.status, 'delivered', 'detached single dispatch still settles to delivered')
+  assert.equal(inflightStore.dispatches.get('dsp-inflight-group')?.status, 'delivered', 'detached group dispatch still settles to delivered')
+  assert.equal(inflightStore.episodes.size, 2, 'episodes are still archived for both completed dispatches')
+  assert.equal(inflightStore.outbox.size, 0, 'no permanent pending outbox row is created when destination hub was deleted')
+
+  // Step C: releasableBranches can release the idle branch (and is not blocked even by a pre-existing orphan outbox row).
+  branchHandles.set('branch-inflight', { agent: { id: 'branch-inflight' }, dispose: async () => {} })
+  try {
+    const memberNow = inflightStore.topicsets.get('ts-inflight').members[0].lastActiveAt
+    assert.deepEqual(
+      releasableBranches(inflightStore, memberNow + 60_000, 10_000),
+      ['branch-inflight'],
+      'idle branch with detached hub is cleanly releasable',
+    )
+    await inflightStore.outbox.put('dlv-legacy-orphan', {
+      dispatchId: 'dsp-inflight-single', kind: 'single', payload: 'orphan', status: 'pending', enqueuedAt: 1, task: '', topicSetTitle: '', capability: '',
+    })
+    assert.deepEqual(
+      releasableBranches(inflightStore, memberNow + 60_000, 10_000),
+      ['branch-inflight'],
+      'even a legacy orphan pending outbox row for a detached hub does not block branch release',
+    )
+  } finally {
+    branchHandles.delete('branch-inflight')
+  }
+
+  // Step D (N2): detached branch failing with `aborted` (no outbox & no episode)
+  // still persists `partialSummary` on the dispatch row so getBranchDetail surfaces 「已完成部分」.
+  const { getBranchDetail: getDetailN2 } = await import('../src/panel/sessions.ts')
+  const cwdN2 = 'F:\\ws-detached-abort'
+  const wsN2 = workspaceKeyOf(cwdN2)
+  const abortStore = {
+    hubs: table(),
+    sessionTitles: table(),
+    routing: table(),
+    hotcache: table(),
+    topicsets: table([['ts-n2', {
+      workspaceKey: wsN2, title: '解绑中止保留部分成果', summary: '', keywords: [], status: 'active',
+      members: [{ sessionId: 'branch-abort-n2', kind: 'fork', title: '中止分支', summary: '', status: 'live', modelOverridden: false, lastActiveAt: 1000 }],
+      shapeFingerprint: '', shapeGeneratedAt: 0, createdAt: 1, updatedAt: 1, lastActiveAt: 1000,
+    }]]),
+    dispatches: table([
+      ['dsp-abort-n2', { topicSetId: 'ts-n2', branchSessionId: 'branch-abort-n2', hubSessionId: '', task: '重构配置解析', startSeq: 0, status: 'dispatched', title: '重构配置解析', tags: [], capability: 'read-write', createdAt: 10, updatedAt: 10 }],
+    ]),
+    outbox: table(),
+    episodes: table(),
+    questions: table(),
+    signals: table(),
+    meta: table(),
+  }
+  const abortEvents = [
+    { seq: 1, type: 'user/message', data: { content: [{ type: 'text', text: '[supermemory-dispatch]\n重构配置解析' }], source: { kind: 'user' } } },
+    { seq: 2, type: 'assistant/message', data: { message: { content: [{ type: 'text', text: '已完成前两步配置迁移，第三步中途被中止。' }] } } },
+    { seq: 3, type: 'turn/end', data: { reason: { kind: 'aborted' } } },
+  ]
+  const abortCtx = {
+    get: (k) => (k === 'sessionPersistence'
+      ? { open: async () => ({ read: async () => ({ events: abortEvents }), close: async () => {} }) }
+      : undefined),
+    agents: { get: () => undefined },
+  }
+  await settleOpenDispatches(
+    { ctx: abortCtx, store: abortStore, config: { enabled: true, maxTokensPolicy: 'deliver-partial' }, logger: { info() {}, warn() {} } },
+    'branch-abort-n2',
+  )
+  assert.equal(abortStore.dispatches.get('dsp-abort-n2')?.status, 'failed')
+  assert.equal(abortStore.outbox.size, 0, 'detached aborted dispatch writes zero pending outbox rows')
+  assert.equal(abortStore.episodes.size, 0, 'aborted turn does not pollute completed episodes archive')
+  assert.ok(
+    abortStore.dispatches.get('dsp-abort-n2')?.partialSummary?.includes('已完成前两步配置迁移'),
+    'aborted turn persists bounded partialSummary directly on the dispatch row',
+  )
+  const abortDetail = getDetailN2({ store: abortStore, ctx: undefined }, cwdN2, 'branch-abort-n2')
+  assert.ok(
+    abortDetail?.failure?.partial?.includes('已完成前两步配置迁移'),
+    'getBranchDetail surfaces partial work even when no outbox or episode row exists (N2)',
+  )
+
+  ok('DSH 0.4.0-rc.1 审计修复回归：followupTopicSet 无 parentSession（镜像 collectDeletionSet）/ 删中枢保活分支台账+完成后无永久 pending outbox+可释放+中止保留 partialSummary / signal 坏样本剔除+重算 / forkFromParent 空闲与运行中父分支')
 }
 
 console.log(String.fromCharCode(10) + passed + ' checks passed')

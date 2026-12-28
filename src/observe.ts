@@ -12,6 +12,7 @@ import type { Context } from '@deepseek-ai/cordis'
 import type { SessionEventLike, UserMessageLike } from './events.ts'
 import { groupComplete, groupEpisodeSummaries, groupMembers, groupRelayExists, groupRelayText } from './group.ts'
 import { loadHostModule } from './host.ts'
+import { sessionPersistenceOf } from './services.ts'
 import type { Dispatch, Episode, Question } from './schema.ts'
 import type { Store } from './store.ts'
 import { newId } from './store.ts'
@@ -78,12 +79,8 @@ async function messageFactory(): Promise<MessageFactory> {
 
 /** Read one session's durable log range through the persistence seam. */
 async function coldRead(ctx: Context, sessionId: string, afterSeq: number, untilSeq?: number): Promise<ColdEvent[]> {
-  const persistence = ctx.sessionPersistence as unknown as {
-    open(id: string, access: 'read'): Promise<{
-      read(offset?: number, length?: number): Promise<{ events: SessionEventLike[] }>
-      close(): Promise<void>
-    }>
-  }
+  const persistence = sessionPersistenceOf(ctx)
+  if (!persistence) throw new Error('sessionPersistence unavailable')
   const handle = await persistence.open(sessionId, 'read')
   try {
     const { events } = await handle.read(afterSeq + 1)
@@ -441,6 +438,7 @@ async function settleBranch(deps: ObserveDeps, branchSessionId: string, turnEndS
         const partial = owned.length > 0
           ? buildEpisode(owned, dispatchId, record.topicSetId ?? '', branchSessionId)
           : undefined
+        const partialText = partial ? clipRelayResult(episodeResult(partial), branchSessionId).trim() : ''
         let failure = reason === 'max-tokens' ? '输出达到上限被截断' : `分支终态 ${reason}`
         let errorFields: ReturnType<typeof branchErrorPatch> | undefined
         if (reason !== 'max-tokens') {
@@ -470,7 +468,12 @@ async function settleBranch(deps: ObserveDeps, branchSessionId: string, turnEndS
           })
         }
         await store.dispatches.update(dispatchId, (r) => ({
-          ...r, status: 'failed', turnEndReason: reason, ...(errorFields ?? {}), updatedAt: Date.now(),
+          ...r,
+          status: 'failed',
+          turnEndReason: reason,
+          ...(errorFields ?? {}),
+          ...(partialText ? { partialSummary: partialText } : {}),
+          updatedAt: Date.now(),
         }))
         await updateMember(store, record.topicSetId ?? '', branchSessionId, { status: 'idle' })
         logger.info(`supermemory: dispatch ${dispatchId} failed (${reason})`)
@@ -609,6 +612,15 @@ async function deliver(
   const existing = store.outbox.get(deliveryId)
   if (existing && (existing.status === 'relayed' || existing.status === 'confirmed')) {
     logger.info(`supermemory: delivery ${deliveryId} already ${existing.status}; not re-sending`)
+    return
+  }
+  // If the destination hub was permanently deleted and detached (`hubSessionId === ''`),
+  // there is no hub left to relay to. Do NOT enqueue a permanent `pending` outbox row
+  // (which would never drain and would block `releasableBranches` forever); the branch's
+  // episode and terminal dispatch ledger remain intact in the panel.
+  const hubSessionId = String(input.record.hubSessionId ?? '').trim()
+  if (!hubSessionId) {
+    logger.info(`supermemory: delivery ${deliveryId} skipped — destination hub was deleted/detached`)
     return
   }
   // R32 需求③ / R33 需求⑦: the card fields are resolved NOW (while the branch
@@ -928,6 +940,7 @@ export async function settleInterruptedDispatches(
     const twinOf = announced.get(logicalKey)
     try {
       const partial = await partialSummary(deps, record)
+      const partialText = partial ? clipRelayResult(episodeResult(partial), record.branchSessionId).trim() : ''
       // 投递失败（例如 dispose 期间宿主服务已不可用）绝不能把派发留在 open：
       // outbox 行已先行落账，标记 interrupted 之后由 flushObserve 自愈重投，
       // 回执永远不会丢（D 兜底与 E 续跑共同的前提）。
@@ -947,6 +960,7 @@ export async function settleInterruptedDispatches(
           ...r,
           status: 'interrupted',
           turnEndReason: r.turnEndReason ?? (options.reason ?? 'silent'),
+          ...(partialText ? { partialSummary: partialText } : {}),
           updatedAt: Date.now(),
         }))
       }

@@ -20,6 +20,7 @@ import type { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import type { UserMessage, createUserMessage as CreateUserMessage } from '@deepseek-ai/dsh-llm'
 import type { SessionEventLike } from './events.ts'
+import { sessionPersistenceOf } from './services.ts'
 import { branchHandles, compositionSetup, hubComposition, parseMemberModel, runDispatch } from './dispatch.ts'
 import { deliverRelay, type ObserveConfig, type ObserveDeps } from './observe.ts'
 import { resolveCapabilities, type CapabilityProfile } from './capabilities.ts'
@@ -244,12 +245,8 @@ async function messageFactory(): Promise<typeof CreateUserMessage> {
 
 /** Read one session's durable log range through the persistence seam. */
 async function coldRead(ctx: Context, sessionId: string, afterSeq: number): Promise<SessionEventLike[]> {
-  const persistence = ctx.sessionPersistence as unknown as {
-    open(id: string, access: 'read'): Promise<{
-      read(offset?: number, length?: number): Promise<{ events: SessionEventLike[] }>
-      close(): Promise<void>
-    }>
-  }
+  const persistence = sessionPersistenceOf(ctx)
+  if (!persistence) throw new Error('sessionPersistence unavailable')
   const handle = await persistence.open(sessionId, 'read')
   try {
     const { events } = await handle.read(afterSeq + 1)

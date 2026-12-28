@@ -335,6 +335,10 @@ export async function buildSchemas() {
     errorProvider: z.string().optional(),
     errorModel: z.string().optional(),
     errorAt: z.number().int().optional(),
+    // Bounded partial output captured when a failed/interrupted branch turn
+    // produced work before stopping (survives even when no outbox row is written,
+    // e.g. detached hub or group member). Optional, domain stays compatible.
+    partialSummary: z.string().optional(),
     // Timestamp when the user explicitly ignored/dismissed this failure in the
     // panel so the branch returns to idle and remains reusable by future hubs.
     failureIgnoredAt: z.number().int().optional(),
